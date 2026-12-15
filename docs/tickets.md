@@ -58,7 +58,7 @@
 ## Wave 2: Types, Utilities & Auth (Parallel)
 
 ### `WKR-002`: Shared Domain & API Contract Types
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 2
 - **Depends On:** `WKR-001`
 - **Files:**
