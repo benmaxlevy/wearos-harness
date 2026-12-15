@@ -129,7 +129,7 @@
 ---
 
 ### `WKR-004`: Per-Key Auth Middleware, Google OAuth Flow & User-Namespaced KV Tokens
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 2
 - **Depends On:** `WKR-001`, `WKR-002`, `WKR-003`
 - **Files:**
