@@ -101,7 +101,7 @@
 ---
 
 ### `WKR-003`: Utilities — Chunked Base64, Display Formatter & HTTP Helper
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 2
 - **Depends On:** `WKR-001`
 - **Files:**
