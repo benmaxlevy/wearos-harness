@@ -1,0 +1,413 @@
+import { getGoogleAccessToken } from "./auth";
+import type { Env } from "./types/env";
+import type {
+  AgentInput,
+  AgentResult,
+  AgentStatus,
+  GeminiContent,
+  GeminiGenerateResponse,
+  GeminiPart,
+  GeminiSchema,
+} from "./types/gemini";
+import type { CaptureAction } from "./types/capture";
+import type {
+  UndoEntry,
+  SinkMutationResult,
+  TaskListEntry,
+  ListTasksInput,
+  CreateTaskInput,
+  UpdateTaskInput,
+  DeleteTaskInput,
+  ListEventsInput,
+  CreateEventInput,
+  UpdateEventInput,
+  DeleteEventInput,
+  SearchNotesInput,
+  CreateNoteInput,
+  UpdateNoteInput,
+  DeleteNoteInput,
+} from "./types/sinks";
+import * as tasks from "./sinks/googleTasks";
+import * as calendar from "./sinks/googleCalendar";
+import * as keep from "./sinks/googleKeep";
+import { TOOL_DECLARATIONS, buildSystemPrompt } from "./tools";
+import { arrayBufferToBase64 } from "./utils/base64";
+import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
+import { fetchJson, UpstreamError } from "./utils/http";
+
+type Call = Extract<GeminiPart, { functionCall: unknown }>["functionCall"];
+type Evidence = { domain: string; container: string; ids: string[] };
+function valid(value: unknown, schema: GeminiSchema): boolean {
+  if (schema.type === "STRING")
+    return (
+      typeof value === "string" && (!schema.enum || schema.enum.includes(value))
+    );
+  if (schema.type === "BOOLEAN") return typeof value === "boolean";
+  if (schema.type === "ARRAY")
+    return (
+      Array.isArray(value) &&
+      value.every((v) => !!schema.items && valid(v, schema.items))
+    );
+  return false;
+}
+function validate(call: Call): void {
+  const schema = TOOL_DECLARATIONS.find(
+    (d) => d.name === call.name,
+  )?.parameters;
+  if (
+    !schema ||
+    !call.args ||
+    typeof call.args !== "object" ||
+    Array.isArray(call.args)
+  )
+    throw new UpstreamError(502, "gemini");
+  if (schema.required?.some((key) => !(key in call.args)))
+    throw new UpstreamError(502, "gemini");
+  for (const [key, value] of Object.entries(call.args)) {
+    if (!schema.properties?.[key] || !valid(value, schema.properties[key]))
+      throw new UpstreamError(502, "gemini");
+  }
+}
+export async function runCaptureAgent(
+  env: Env,
+  userId: string,
+  input: AgentInput,
+): Promise<AgentResult> {
+  const actions: CaptureAction[] = [];
+  const undoEntries: UndoEntry[] = [];
+  const evidence: Evidence[] = [];
+  const transcript = input.kind === "text" ? input.transcript : "";
+  const result = (
+    status: AgentStatus,
+    summary = "",
+    subtitle = "",
+    text = transcript,
+  ): AgentResult => ({
+    status,
+    transcript: text,
+    actions,
+    undoEntries,
+    display_summary: formatDisplaySummary(summary),
+    display_subtitle: formatDisplaySubtitle(subtitle),
+  });
+  if (input.kind === "text" && !transcript.trim())
+    return result("empty_transcript", "Nothing heard");
+  let names: string[] = [];
+  try {
+    names = (
+      (await env.PIPELINE_KV.get<TaskListEntry[]>(
+        `cache:gtasks:lists:${userId}`,
+        "json",
+      )) ?? []
+    ).map((x) => x.title);
+  } catch {
+    /* cache is optional */
+  }
+  const contents: GeminiContent[] = [
+    {
+      role: "user",
+      parts: [
+        input.kind === "text"
+          ? { text: input.transcript }
+          : {
+              inlineData: {
+                mimeType:
+                  input.mimeType === "audio/mp4" ? "audio/m4a" : input.mimeType,
+                data: arrayBufferToBase64(input.buffer),
+              },
+            },
+      ],
+    },
+  ];
+  const synthesize = () =>
+    result("ok", actions.map((a) => a.title).join(", ") || "No changes");
+  const run = async (): Promise<AgentResult> => {
+    for (let turn = 0; turn < 3; turn++) {
+      const response = await fetchJson<GeminiGenerateResponse>(
+        `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY,
+          },
+          body: JSON.stringify({
+            contents,
+            systemInstruction: {
+              parts: [
+                {
+                  text: buildSystemPrompt(
+                    input.recordedAt,
+                    input.timezone,
+                    names,
+                  ),
+                },
+              ],
+            },
+            tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+            generationConfig: { temperature: 0.1 },
+          }),
+        },
+        "gemini",
+      );
+      const content = Array.isArray(response?.candidates)
+        ? response.candidates[0]?.content
+        : undefined;
+      if (
+        !Array.isArray(content?.parts) ||
+        content.parts.some((part) => !part || typeof part !== "object")
+      )
+        throw new UpstreamError(502, "gemini");
+      if (
+        content.parts.some(
+          (part) =>
+            "functionCall" in part &&
+            (!part.functionCall ||
+              typeof part.functionCall !== "object" ||
+              Array.isArray(part.functionCall)),
+        )
+      )
+        throw new UpstreamError(502, "gemini");
+      const calls = content.parts
+        .filter(
+          (p): p is GeminiPart & { functionCall: Call } => "functionCall" in p,
+        )
+        .map((p) => ({ ...p.functionCall, args: p.functionCall.args ?? {} }));
+      const text = content.parts
+        .filter((p) => "text" in p && !p.thought)
+        .map((p) => ("text" in p ? p.text : ""))
+        .join("");
+      const final = () => {
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (
+            typeof parsed.status !== "string" ||
+            ![
+              "ok",
+              "target_not_found",
+              "ambiguous_target",
+              "empty_transcript",
+            ].includes(parsed.status) ||
+            typeof parsed.transcript !== "string" ||
+            typeof parsed.display_summary !== "string" ||
+            typeof parsed.display_subtitle !== "string"
+          )
+            throw new Error();
+          return result(
+            parsed.status as AgentStatus,
+            parsed.display_summary,
+            parsed.display_subtitle,
+            parsed.transcript,
+          );
+        } catch {
+          throw new UpstreamError(502, "gemini");
+        }
+      };
+      if (!calls.length) return final();
+      for (const call of calls) validate(call);
+      const targets = new Set<string>();
+      for (const { name, args } of calls) {
+        if (!/^(update|delete)_/.test(name)) continue;
+        const domain = name.endsWith("task")
+          ? "tasks"
+          : name.endsWith("event")
+            ? "calendar"
+            : "keep";
+        const id = String(
+          args[
+            domain === "tasks"
+              ? "task_id"
+              : domain === "calendar"
+                ? "event_id"
+                : "note_id"
+          ],
+        );
+        const container =
+          domain === "tasks"
+            ? String(args.list_id)
+            : domain === "calendar"
+              ? String(args.calendar_id ?? env.DEFAULT_CALENDAR_ID)
+              : "";
+        const target = `${domain}:${container}:${id}`;
+        if (targets.has(target))
+          return result("ambiguous_target", "Multiple mutations");
+        targets.add(target);
+        const matching = evidence.filter(
+          (e) =>
+            e.domain === domain &&
+            (domain === "tasks" || e.container === container) &&
+            e.ids.includes(domain === "tasks" ? `${container}\0${id}` : id),
+        );
+        if (!matching.length)
+          return result("target_not_found", "Target not found");
+        if (matching.some((e) => e.ids.length !== 1))
+          return result("ambiguous_target", "Multiple matches");
+      }
+      const googleCalls = calls.filter((call) =>
+        /_(task|event)s?$/.test(call.name),
+      );
+      if (googleCalls.length >= 2) {
+        const token = await getGoogleAccessToken(env, userId);
+        const listCalls = calls.filter(
+          (call) => call.name === "list_tasks" || call.name === "create_task",
+        );
+        if (listCalls.length >= 2) {
+          try {
+            await tasks.resolveTaskListId(
+              env,
+              userId,
+              token,
+              listCalls[0]?.args.list_name as string | undefined,
+            );
+          } catch {
+            /* Dispatch surfaces underlying errors. */
+          }
+        }
+      }
+      const settled = await Promise.allSettled(
+        calls.map(async (call) => {
+          const args = call.args;
+          switch (call.name) {
+            case "list_tasks":
+              return tasks.listTasks(env, userId, args as ListTasksInput);
+            case "create_task":
+              return tasks.createTask(env, userId, args as CreateTaskInput);
+            case "update_task":
+              return tasks.updateTask(env, userId, args as UpdateTaskInput);
+            case "delete_task":
+              return tasks.deleteTask(env, userId, args as DeleteTaskInput);
+            case "list_events":
+              return calendar.listEvents(
+                env,
+                userId,
+                input.recordedAt,
+                args as ListEventsInput,
+              );
+            case "create_event":
+              return calendar.createEvent(
+                env,
+                userId,
+                args as CreateEventInput,
+              );
+            case "update_event":
+              return calendar.updateEvent(
+                env,
+                userId,
+                args as UpdateEventInput,
+              );
+            case "delete_event":
+              return calendar.deleteEvent(
+                env,
+                userId,
+                args as DeleteEventInput,
+              );
+            case "search_notes":
+              return keep.searchNotes(env, userId, args as SearchNotesInput);
+            case "create_note":
+              return keep.createNote(env, userId, args as CreateNoteInput);
+            case "update_note":
+              return keep.updateNote(env, userId, args as UpdateNoteInput);
+            case "delete_note":
+              return keep.deleteNote(env, userId, args as DeleteNoteInput);
+            default:
+              throw new UpstreamError(502, "gemini");
+          }
+        }),
+      );
+      const successes = settled.flatMap((x) =>
+        x.status === "fulfilled" && !Array.isArray(x.value)
+          ? [x.value as SinkMutationResult]
+          : [],
+      );
+      const failed = settled.find((x) => x.status === "rejected");
+      if (failed) {
+        for (const success of successes) {
+          actions.push(success.action);
+          undoEntries.push(success.undoEntry);
+        }
+        throw failed.reason instanceof UpstreamError
+          ? failed.reason
+          : new UpstreamError(502, "sink");
+      }
+      const parts: GeminiPart[] = [];
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        const item = settled[i];
+        if (!call || !item || item.status !== "fulfilled") continue;
+        const value = item.value;
+        if (Array.isArray(value)) {
+          const domain =
+            call.name === "list_tasks"
+              ? "tasks"
+              : call.name === "list_events"
+                ? "calendar"
+                : "keep";
+          if (domain === "tasks")
+            evidence.push({
+              domain,
+              container: "",
+              ids: value.map(
+                (x) => `${"list_id" in x ? x.list_id : ""}\0${x.id}`,
+              ),
+            });
+          else
+            evidence.push({
+              domain,
+              container:
+                domain === "calendar"
+                  ? String(call.args.calendar_id ?? env.DEFAULT_CALENDAR_ID)
+                  : "",
+              ids: value.map((x) => x.id),
+            });
+        } else {
+          actions.push(value.action);
+          undoEntries.push(value.undoEntry);
+        }
+        parts.push({
+          functionResponse: {
+            name: call.name,
+            ...(call.id ? { id: call.id } : {}),
+            response: { result: value },
+          },
+        });
+      }
+      contents.push(content, { role: "user", parts });
+      if (text && !calls.some((call) => /^(list_|search_)/.test(call.name))) {
+        try {
+          return final();
+        } catch {
+          /* commentary is not a summary */
+        }
+      }
+      if (calls.every((c) => c.name.startsWith("create_")) || turn === 2)
+        return synthesize();
+    }
+    return synthesize();
+  };
+  const compensate = async () => {
+    for (let index = undoEntries.length - 1; index >= 0; index--) {
+      const entry = undoEntries[index];
+      if (!entry) continue;
+      try {
+        if (entry.domain === "tasks")
+          await tasks.revertTaskEntry(env, userId, entry);
+        else if (entry.domain === "calendar")
+          await calendar.revertEventEntry(env, userId, entry);
+        else await keep.revertNoteEntry(env, userId, entry);
+        undoEntries.splice(index, 1);
+        actions.splice(index, 1);
+      } catch {
+        /* retain failed compensation for the caller */
+      }
+    }
+  };
+  let outcome: AgentResult;
+  try {
+    outcome = await run();
+  } catch (error) {
+    await compensate();
+    throw error;
+  }
+  if (outcome.status !== "ok") await compensate();
+  return outcome;
+}

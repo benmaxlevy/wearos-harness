@@ -290,7 +290,7 @@
 ## Wave 5: Bounded Agentic Loop
 
 ### `WKR-009`: Bounded 3-Turn Gemini Loop & Parallel Tool Dispatcher
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 5
 - **Depends On:** `WKR-005`, `WKR-006`, `WKR-007`, `WKR-008`
 - **Files:**
