@@ -259,7 +259,7 @@
 ## Wave 4: Gemini Tools & System Prompt
 
 ### `WKR-008`: Gemini 12-Tool Declarations & System Prompt
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 4
 - **Depends On:** `WKR-002`
 - **Files:**
