@@ -230,7 +230,7 @@
 ---
 
 ### `WKR-007`: Google Keep HTTP Adapter Sink
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 3
 - **Depends On:** `WKR-002`, `WKR-003`, `WKR-004`
 - **Files:**
