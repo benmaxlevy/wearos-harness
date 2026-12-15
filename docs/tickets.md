@@ -323,7 +323,7 @@
 ## Wave 6: HTTP API, Idempotency & Snapshot Undo
 
 ### `WKR-010`: Router, `/admin/keys`, `/v1/capture`, Idempotency & Snapshot Undo
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 6
 - **Depends On:** `WKR-004`, `WKR-009`
 - **Files:**
