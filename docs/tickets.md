@@ -175,7 +175,7 @@
 ## Wave 3: Sinks (Parallel)
 
 ### `WKR-005`: Google Tasks Sink
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 3
 - **Depends On:** `WKR-002`, `WKR-003`, `WKR-004`
 - **Files:**
