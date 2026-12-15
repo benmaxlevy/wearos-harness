@@ -10,7 +10,7 @@
 ## Wave 1: Foundation
 
 ### `WKR-001`: Project Scaffold, Tooling, TypeScript Config & Test Harness
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Wave:** 1
 - **Depends On:** None
 - **Files:**
