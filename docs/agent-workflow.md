@@ -1,0 +1,198 @@
+# Agentic Loop Workflow: WearOS Remember (`worker/` API)
+
+**Purpose:** Autonomous, walk-away execution protocol for an **Orchestrator** managing **6.1 Terra Subagents** via Codex to implement and test the `worker/` Cloudflare Worker API locally on PC.
+
+---
+
+## 1. Roles & Responsibilities
+
+### Orchestrator (Runs on `master`)
+- Owns the integration branch (`master`), `docs/tickets.md`, and git worktree lifecycle.
+- Never writes feature code directly on `master`.
+- Dispatches ready tickets in parallel **waves** based on the dependency DAG.
+- Creates one isolated git worktree per active ticket.
+- Runs automated verification gates (`tsc --noEmit`, `vitest run`) and performs a strict code-quality review (**KISS**, **DRY**, **TypeScript conventions**, **Acceptance Criteria**) on every subagent submission.
+- Drives the **feedback loop** (up to 3 attempts per ticket) and merges passing tickets to `master` with **one commit per ticket**.
+- **No remote push:** All commits stay local (`master`).
+
+### 6.1 Terra Subagents (Run in `.worktrees/<ticket-id>`)
+- Each subagent is assigned **exactly one ticket** in an isolated git worktree (`feat/<ticket-id>`).
+- Reads `docs/tickets.md`, the Design Doc (`Wear OS Voice-to-AI Capture Pipeline v2 — Full CRUD`), and existing `worker/src/types/` files before coding.
+- Implements only the files scoped to its ticket, writes unit/integration tests using mocks (zero live network calls), and runs `npm run typecheck && npm test` before reporting completion.
+- Responds to Orchestrator review feedback in the same worktree until `PASS` or `BLOCKED`.
+
+---
+
+## 2. Repository Layout & Git Rules
+
+```text
+wearos-remember/                  # Monorepo root (branch: master)
+├── docs/
+│   ├── design-doc.md             # Wear OS Voice-to-AI Capture Pipeline (v2)
+│   ├── agent-workflow.md         # This document
+│   └── tickets.md                # Ticket backlog & acceptance criteria
+├── worker/                       # Milestone 1 (Active scope)
+│   ├── wrangler.toml
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vitest.config.ts
+│   ├── .dev.vars.example
+│   ├── src/
+│   │   ├── types/                # ALL shared & domain types live here
+│   │   ├── utils/
+│   │   ├── sinks/
+│   │   ├── auth.ts
+│   │   ├── tools.ts
+│   │   ├── agent.ts
+│   │   ├── undo.ts
+│   │   └── index.ts
+│   └── test/
+└── .worktrees/                   # Ephemeral git worktrees (gitignored)
+```
+
+### Git Hygiene
+- **Base branch:** `master` (local only; never `git push`).
+- **Worktree naming:** `.worktrees/<TICKET-ID>` on branch `feat/<TICKET-ID>`.
+- **Commit convention:** One squash/merge commit per passed ticket on `master`:
+  `feat(worker): <TICKET-ID> <short summary>`
+- **Cleanup:** Always `git worktree remove .worktrees/<TICKET-ID>` and `git branch -D feat/<TICKET-ID>` after merging.
+
+---
+
+## 3. Non-Negotiable Engineering Standards
+
+The Orchestrator **must reject** any submission that violates these rules:
+
+1. **TypeScript & Types Isolation:**
+   - Strict mode enabled (`strict: true`, `noImplicitAny: true`, `noUncheckedIndexedAccess: true`).
+   - **All shared/domain types must live in `worker/src/types/`** (never define API contracts, sink payloads, or Gemini schemas inline inside implementation files).
+   - **Use `type` over `interface`** everywhere unless `interface` is strictly required (e.g., module augmentation).
+2. **KISS & DRY:**
+   - Keep functions small, single-purpose, and readable without deep nesting.
+   - Extract shared HTTP/JSON/error-mapping helpers (`src/utils/http.ts`) rather than duplicating `fetch()` + status-check + `502` wrapping across `auth.ts`, `googleTasks.ts`, `googleCalendar.ts`, and `googleKeep.ts`.
+   - No speculative abstractions, unused parameters, or over-engineered class hierarchies.
+3. **Cloudflare Workers Constraints:**
+   - Web Standards APIs only (`fetch`, `Request`, `Response`, `FormData`, `crypto.subtle`, `KVNamespace`). Zero Node.js-only runtime imports (`fs`, `path`, `Buffer`, `process`).
+   - **Base64 rule:** Audio buffers must be encoded in **8 KB chunks** (`src/utils/base64.ts`). Never use `String.fromCharCode(...new Uint8Array(buf))`.
+   - **Multi-User-Ready Plain KV Auth & Namespacing:**
+     - Issued Watch API keys are stored in `PIPELINE_KV` by SHA-256 hash: `apikey:<sha256(apiKey)>` -> `{ userId, label, active, createdAt }`. Never store plaintext API keys in KV.
+     - Per-user OAuth tokens and state are namespaced by `userId` in `PIPELINE_KV`: `oauth:google:refresh_token:<userId>`, `oauth:google:access_token:<userId>`, `cache:gtasks:lists:<userId>`, `idem:<userId>:<client_capture_id>`, and `undo:<userId>:<capture_id>`.
+     - Static secrets (`AUTH_SETUP_SECRET`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `KEEP_BRIDGE_TOKEN`) live in Worker Secrets / `.dev.vars`.
+   - **Bounded loop:** Hard cap of **3 Gemini turns** per capture request.
+4. **Testing Policy (Local PC, Zero Live Calls):**
+   - All automated tests run via `vitest` using Hono's `app.request()`, an in-memory `KVNamespace` mock, and mocked `globalThis.fetch` (or injected `fetch`).
+   - **Zero real HTTP calls** to Google, Gemini, or Keep Bridge during `npm test`.
+
+---
+
+## 4. Orchestrator Execution Loop
+
+```text
+  [Read tickets.md]
+         │
+         ▼
+  [Find Wave of Ready Tickets] ──(None left)──► [Run Final Full Suite & Summary]
+         │
+         ▼
+  [Create Worktrees & Dispatch 6.1 Terra Subagents in Parallel]
+         │
+         ▼
+  [Subagent Implements + Self-Tests in .worktrees/<ID>]
+         │
+         ▼
+  [Orchestrator Review Gate]
+    ├── 1. npm run typecheck (tsc --noEmit)
+    ├── 2. npm test (vitest run)
+    ├── 3. Diff Audit: Acceptance Criteria, Types in src/types/, `type` > `interface`, KISS & DRY
+    │
+    ├── PASS ──────────────────► [Merge to master (1 commit), Remove Worktree, Mark DONE]
+    │
+    └── FAIL (attempt < 3) ────► [Send Exact Feedback to Subagent] ──► (Loop back to Subagent)
+         │
+         └── (attempt == 3) ───► [Mark BLOCKED, Log Reason, Park/Clean Worktree]
+```
+
+### Step-by-Step Orchestrator Protocol
+
+1. **Wave Selection:**
+   - Scan `docs/tickets.md` for tickets with `Status: TODO` whose `Depends On` tickets are all `DONE`.
+   - Dispatch all tickets in the current wave concurrently (their file scopes are disjoint to prevent merge conflicts).
+2. **Worktree Creation:**
+   ```bash
+   git worktree add .worktrees/<TICKET-ID> -b feat/<TICKET-ID> master
+   ```
+3. **Subagent Dispatch:**
+   - Pass the Subagent Prompt Template (Section 6) with the exact ticket block and relevant `src/types/` paths.
+4. **Verification Gate (Run by Orchestrator inside `.worktrees/<TICKET-ID>`):**
+   ```bash
+   cd .worktrees/<TICKET-ID>/worker
+   npm run typecheck
+   npm test
+   ```
+   - Inspect `git diff master...feat/<TICKET-ID>` against the Review Checklist (Section 7).
+5. **Feedback Loop (Max 3 Attempts):**
+   - If any gate or checklist item fails, reply to the subagent with:
+     - The exact failing command/test output or diff line.
+     - The specific rule violated (e.g., *"DRY violation: `googleCalendar.ts` duplicates the Bearer+JSON fetch wrapper in `utils/http.ts`"* or *"Type `CalendarEventRecord` was defined inline instead of `src/types/sinks.ts`"*).
+   - After 3 failed attempts on the same ticket, mark it `BLOCKED` and halt dependent waves.
+6. **Merge & Commit (On `PASS`):**
+   ```bash
+   git checkout master
+   git merge --squash feat/<TICKET-ID>
+   git commit -m "feat(worker): <TICKET-ID> <ticket title>"
+   git worktree remove .worktrees/<TICKET-ID>
+   git branch -D feat/<TICKET-ID>
+   ```
+   - Update `docs/tickets.md` status to `DONE` and advance to the next wave.
+
+---
+
+## 5. Parallel Execution Waves (DAG)
+
+| Wave | Tickets (Run in Parallel within Wave) | Depends On | Focus |
+| :--- | :--- | :--- | :--- |
+| **Wave 1** | `WKR-001` | — | Repo scaffold, Hono, Vitest, `KVNamespace` mock, `types/env.ts` |
+| **Wave 2** | `WKR-002`, `WKR-003`, `WKR-004` | `WKR-001` | Domain/API types · Base64/Format/HTTP utils · Per-key Auth & Google OAuth |
+| **Wave 3** | `WKR-005`, `WKR-006`, `WKR-007` | `WKR-002`, `WKR-003`, `WKR-004` | Google Tasks sink · Google Calendar sink · Google Keep adapter |
+| **Wave 4** | `WKR-008` | `WKR-002` | 12 Gemini FunctionDeclarations & system prompt |
+| **Wave 5** | `WKR-009` | `WKR-005`, `WKR-006`, `WKR-007`, `WKR-008` | Bounded 3-turn Gemini loop & parallel tool dispatcher |
+| **Wave 6** | `WKR-010` | `WKR-004`, `WKR-009` | Router wiring, `/admin/keys`, `/v1/capture`, idempotency, snapshot `DELETE` undo |
+| **Wave 7** | `WKR-011` | `WKR-010` | Full mocked E2E acceptance test suite (incl. multi-user isolation) |
+
+---
+
+## 6. Subagent Prompt Template
+
+```markdown
+You are a 6.1 Terra Subagent working in an isolated git worktree: `.worktrees/<TICKET-ID>` (branch `feat/<TICKET-ID>`).
+
+Read:
+1. `docs/design-doc.md` (Worker sections)
+2. `docs/agent-workflow.md` (Engineering Standards)
+3. Ticket `<TICKET-ID>` in `docs/tickets.md`
+4. Existing files in `worker/src/types/`
+
+Rules:
+- Stay strictly within the files specified by `<TICKET-ID>`.
+- Put all new/shared types in `worker/src/types/` and use `type` (not `interface`).
+- Follow KISS and DRY; reuse `worker/src/utils/` helpers.
+- Write comprehensive Vitest tests using mocks only (zero real HTTP calls).
+- Before finishing, run `cd worker && npm run typecheck && npm test` and verify 100% pass.
+
+Report back with:
+1. Files created/modified
+2. Output of `npm run typecheck` and `npm test`
+3. Line-by-line confirmation of each Acceptance Criterion
+```
+
+---
+
+## 7. Orchestrator Review Checklist
+
+Before merging any ticket to `master`, verify all 6 items:
+- [ ] `npm run typecheck` exits `0` with zero errors.
+- [ ] `npm test` exits `0` with all tests passing and zero live network calls.
+- [ ] Every acceptance criterion in `docs/tickets.md` has both implementation and test coverage.
+- [ ] All types are in `worker/src/types/` and use `type` over `interface`.
+- [ ] No duplicated fetch/auth/error boilerplate (DRY) and no unnecessary complexity (KISS).
+- [ ] No Node.js-only APIs or unsafe `String.fromCharCode(...bytes)` patterns.

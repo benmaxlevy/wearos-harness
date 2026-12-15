@@ -1,0 +1,3 @@
+.worktrees/
+worker/node_modules/
+worker/.dev.vars
