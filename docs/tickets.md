@@ -1,9 +1,10 @@
-# Implementation Tickets: wearos-harness (`worker/` API)
+# Implementation Tickets: wearos-harness
 
-**Scope:** Milestone 1 — Cloudflare Worker (`worker/`) v2 Full CRUD API + Local Mocked Test Suites  
-**Stack:** Cloudflare Workers · TypeScript (strict) · Hono · Vitest · Plain KV (`PIPELINE_KV`)  
-**Auth Model:** Multi-user-ready per-API-key mapping (`apikey:<sha256(apiKey)>` -> `userId`) + `userId`-namespaced KV keys for OAuth tokens, caches, idempotency, and Undo snapshots.  
-**Conventions:** All types in `worker/src/types/` using `type` over `interface`. Follow KISS & DRY. Zero live API calls in `npm test`.
+The tickets cover the Worker capture API, mocked test suites, and the planned browser setup and watch pairing rollout. The stack is Cloudflare Workers, TypeScript, Hono, Vitest, KV (`PIPELINE_KV`), D1 for planned auth state, and Kotlin with Jetpack Compose for Wear OS.
+
+Waves 1–8 cover the current manual key and OAuth flow. Wave 9 adds Google sign-in, the setup page, and runtime pairing. The first deployment admits one owner through a configurable enrollment restriction. Account and device records support self-service signup later without an application-level user-count cap.
+
+Put shared Worker types in `worker/src/types/` using `type` over `interface`. Follow KISS and DRY. Keep live API calls out of `npm test`.
 
 ---
 
@@ -408,3 +409,37 @@ Write a full end-to-end test suite exercising `app.request()` against in-memory 
 - **Status:** `TODO`
 - **Depends On:** `WKR-012`
 - Use the configured Google account to complete the Postman Task and Calendar tests, check the saved schedule and popup against the expected time, and verify notification delivery on Android and the paired Galaxy Watch. Verify Undo in Google, including the approval response when the serving policy requires it. Record account and device results separately from the mocked tests.
+
+## Wave 9 — Web Setup and Watch Pairing
+
+The first release is for the owner. Build and test the account and device boundaries with multiple fixture accounts so opening enrollment later uses the same sign-in and pairing flows. [Authentication design](design-doc.md#32-authentication--security) · [Rollout and migration](design-doc.md#7-planned-rollout-and-migration)
+
+### `WKR-014` — Google Sign-in and Setup Page
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-012`
+- Serve `/setup` from the Worker with Google sign-in, Tasks and Calendar connection status, and **Connect Google** or **Reconnect Google**. Add D1 migrations for account mappings, browser sessions, and OAuth transactions. Derive ownership from the session and use Google's verified subject as the stable identity.
+- Enforce an operator-configured allowlist of Google subjects in restricted mode. Make self-service account creation a deployment setting. Bind consent callbacks to the initiating session and accept the Tasks and Calendar grant only from the same Google account.
+- Repeat sign-ins resolve to the same internal `userId`. Restricted enrollment admits only configured accounts. With enrollment open in the test environment, two fixture accounts can sign in independently and see only their own connection status. Invalid, expired, or mismatched callbacks leave existing grants intact. Reconnecting keeps device credentials valid.
+
+### `WKR-015` — Worker Pairing and Device Management
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-014`
+- Add short-lived pairing attempts with a displayed code and a separate polling secret. Rate-limit starts and approval attempts, and make approval and credential issuance safe under concurrent requests. Add **Link watch**, a device list, and **Remove** to the setup page. Use the device's credential hash to resolve the account for `/v1/*`.
+- Expired codes and invalid polling secrets cannot issue a credential. Concurrent approval and a retried delivery produce one device credential for one account. A user can link multiple watches and revoke one without affecting the others. A second account cannot view or remove those devices or use its own key to Undo the first account's captures.
+
+### `WEAR-001` — First-Run Pairing and Relinking
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-015`
+- Add a **Link watch** screen with the Worker setup page address, pairing code, and approval status. Retrieve and save the device credential at runtime using Keystore-backed encrypted storage. Use the saved credential for foreground capture, background uploads, and Undo.
+- Install one APK, link, capture, revoke, and relink with that APK. A device auth failure prompts relinking and pauses any queued uploads. After relinking, queued captures resume only for their original account. A Google grant failure directs the user to reconnect Google from the browser.
+
+### `WKR-016` — Owner Migration, Documentation, and Rollout Verification
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-015`, `WEAR-001`
+- Bind the owner's verified Google subject to the existing `userId` and import legacy device credential hashes and status. Have the owner reconnect Google to bind the grant to their verified account. Verify the migration before retiring legacy lookup and provisioning endpoints. Keep the first enrollment restricted to the owner.
+- Update the design and setup walkthrough with local D1 and OAuth configuration, owner setup, watch pairing and revocation, reconnecting Google, migration, and the steps needed before opening enrollment. Keep the existing Postman instructions labeled for the manual flow until it is retired.
+- Migration is repeatable, preserves the existing account's KV records, and keeps revoked keys inactive. Mocked verification includes two accounts and multiple devices. Record the live owner sign-in, Google grant, pairing, capture, Undo, and relink results. Document OAuth verification, usage limits, and service isolation as requirements for broader enrollment.

@@ -1,6 +1,6 @@
 # Design Doc: Wear OS Voice-to-AI Capture Pipeline (v2 — Full CRUD)
 
-**Status:** Worker implemented and mock-tested. Live Google and watch verification pending.
+**Status:** The Worker capture pipeline and manual auth flow are implemented and mock-tested. The setup page and watch pairing are planned. The first rollout is for one owner, using the same account and device model intended for self-service signup later.
 
 **Target Audience:** Coding Agents (Backend & Wear OS)  
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
@@ -17,6 +17,7 @@ Default Wear OS voice assistants use lightweight models that fail on compound ut
 Decouple voice capture from AI reasoning and tool execution:
 1. **Wear OS App (Thin Client):** Launches instantly via hardware shortcut or complication, records a small compressed audio clip (`.m4a`) with the local capture timestamp, uploads it directly to a Cloudflare Worker (over Wi-Fi or Bluetooth-proxied HTTPS), and renders a brief confirmation card with an **Undo** button.
 2. **Cloudflare Worker (Bounded Agentic Brain):** Authenticates the watch, runs a short bounded Gemini API tool-calling loop (max 3 turns) over the raw audio + `recorded_at` timestamp, executes full **Read / Create / Modify / Delete** operations across **Google Tasks**, **Google Calendar**, and **Google Keep**, saves a reversible Undo snapshot in KV, and returns a concise summary to the watch.
+3. **Setup page (planned):** A page served by the Worker lets users sign in with Google, connect Tasks and Calendar, and link or remove watches. The first rollout admits the owner's Google account. The data model supports additional accounts and multiple watches per account.
 
 ### Capabilities Matrix
 | Domain | Target Service | Read / Resolve | Create | Modify | Delete |
@@ -28,7 +29,7 @@ Decouple voice capture from AI reasoning and tool execution:
 ### Explicit Non-Goals
 * **No companion Android phone app:** Wear OS automatically proxies HTTPS requests over Bluetooth when paired. Do not implement the Wear OS Data Layer API.
 * **No note/task/calendar browsing or editing UI on the watch:** Google Tasks, Google Calendar, and Google Keep remain the reading surfaces.
-* **No OAuth flow on the watch:** Google OAuth runs once in a desktop browser against the Worker; the watch authenticates with a static bearer token.
+* **No OAuth flow on the watch:** Google sign-in and consent happen in a phone or desktop browser. The linked watch stores its own Worker bearer credential and can link again without rebuilding the app.
 * **No conversational follow-up on the watch:** Ambiguous destructive commands fail with a clear response. Google approval is a distinct confirmation of a specific pending action.
 
 ---
@@ -36,7 +37,7 @@ Decouple voice capture from AI reasoning and tool execution:
 ## 2. End-to-End Request Lifecycle
 
 1. **Trigger:** User double-presses the Galaxy Watch Ultra Home button (or taps a Watch Face Complication).
-2. **Capture:** App launches straight into `RECORDING` state, vibrates briefly, and records mono AAC audio while saving `recorded_at` (ISO-8601 with an offset), the IANA `timezone`, and a UUID `client_capture_id`.
+2. **Capture:** A linked watch launches straight into `RECORDING`, vibrates briefly, and records mono AAC audio while saving `recorded_at` (ISO-8601 with an offset), the IANA `timezone`, and a UUID `client_capture_id`. An unlinked watch opens **Link watch** first.
 3. **Stop:** User taps anywhere on screen (or 2.0s of silence / 60s max duration triggers auto-stop).
 4. **Transport:**
    * **Online:** App sends `POST /v1/capture` (`multipart/form-data`) directly to the Cloudflare Worker.
@@ -51,7 +52,8 @@ Decouple voice capture from AI reasoning and tool execution:
 ### 3.1 Stack & Cloudflare Bindings
 * **Runtime:** Cloudflare Workers (Free Tier: 100k req/day, 10 ms CPU limit, 50 subrequests/req; `fetch()` I/O does not count toward CPU).
 * **Language:** TypeScript (strict mode, `type` over `interface`, all shared/domain types in `src/types/`), using Web Standards (`fetch`, `FormData`, `crypto.subtle`) and **Hono**.
-* **KV Namespace:** `PIPELINE_KV` (stores hashed API keys, per-user Google OAuth `refresh_token` and cached `access_token`, Google TaskList ID cache, idempotency keys, and Undo snapshots).
+* **KV Namespace:** `PIPELINE_KV` stores per-user Google OAuth tokens, caches, idempotency records, and Undo snapshots. The current Worker also stores legacy key hashes and OAuth state there.
+* **D1 binding (planned):** Store account mappings, browser sessions, OAuth transactions, pairing attempts, and device credential hashes. Use transactional state changes for pairing and primary reads for device authentication so a removed watch loses access on its next authenticated request. [D1 Worker API](https://developers.cloudflare.com/d1/worker-api/d1-database/) · [D1 read routing](https://developers.cloudflare.com/d1/best-practices/read-replication/)
 
 #### Environment Variables & Secrets (`wrangler.toml` + `wrangler secret put`)
 | Name | Type | Description |
@@ -61,7 +63,7 @@ Decouple voice capture from AI reasoning and tool execution:
 | `DEFAULT_CALENDAR_ID` | `vars` | Default Google Calendar ID (`"primary"`). |
 | `KEEP_BRIDGE_URL` | `vars` | Base URL for the Google Keep HTTP sidecar bridge. |
 | `GOOGLE_REDIRECT_URI` | `vars` | Exact callback URL: `https://<worker-domain>/auth/callback`. |
-| `AUTH_SETUP_SECRET` | `secret` | Secret gating `POST /admin/keys` and `GET /auth/login?secret=...`. |
+| `AUTH_SETUP_SECRET` | `secret` | Legacy operator secret for manual key issuance and Google authorization. |
 | `GEMINI_API_KEY` | `secret` | Gemini API key. |
 | `GOOGLE_CLIENT_ID` | `secret` | OAuth 2.0 Web Client ID from Google Cloud Console. |
 | `GOOGLE_CLIENT_SECRET` | `secret` | OAuth 2.0 Client Secret from Google Cloud Console. |
@@ -71,13 +73,23 @@ Decouple voice capture from AI reasoning and tool execution:
 
 ### 3.2 Authentication & Security
 
+#### Planned browser setup and device linking
+
+1. **Sign in to the setup page.** Serve a small, responsive page at `/setup` from the Hono Worker. Verify the Google OpenID Connect ID token and bind the callback to the initiating browser using OAuth state and an OpenID Connect nonce. Map the verified Google subject (`sub`) to an internal `userId`. Use an HTTP-only, secure session cookie and protect state-changing actions against CSRF. The Worker derives the account for each action from the session. Emails can change, so use them for display and use the Google subject for account ownership. [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)
+2. **Connect Google Tasks and Calendar.** From the signed-in page, request offline access to the two existing scopes. Bind the authorization attempt to the browser session and verify that the Google account granting access matches the signed-in account before saving tokens. Reuse the Worker's per-user token refresh flow. Show connection status for the signed-in account, and offer **Reconnect Google** when the grant has expired or been revoked. Reconnecting uses the same account and device records.
+3. **Link a watch.** The watch starts a pairing attempt over HTTPS and displays a short-lived code. The user enters the code on the signed-in page and confirms the link. The watch polls using a separate, high-entropy secret. Rate-limit attempts, expire unclaimed codes, and use a D1 transaction to bind the attempt to one account and issue one device credential. Allow the same watch to retry delivery until the attempt expires without creating another credential. Store the device credential by hash and keep any temporary delivery data protected. [Device authorization flow](https://www.rfc-editor.org/rfc/rfc8628.html)
+4. **Manage watches.** Show a device label and link date for each of the signed-in user's watches. **Remove** revokes that device's credential. Each `/v1/*` request still uses `Authorization: Bearer <token>`, and the Worker resolves the account from the active credential. Keep Google tokens, captures, cached data, and Undo scoped by the same internal `userId`. Return `401` for invalid or revoked device credentials.
+5. **Start with a private rollout.** Restrict enrollment to an operator-configured allowlist of verified Google subjects and add only the owner's account initially. Use that same account model when opening self-service signup later, with one account per Google subject and no application-level user-count cap. See [rollout and migration](#7-planned-rollout-and-migration).
+
+#### Current manual setup
+
 1. **API Key Provisioning & Watch-to-Worker Auth:**
    * `POST /admin/keys` (gated by `AUTH_SETUP_SECRET` via constant-time comparison) generates a high-entropy API key for a `user_id` and stores only its SHA-256 hash in KV at `apikey:<sha256(apiKey)>` → `{ userId, label, active, createdAt }`.
    * Every `/v1/*` route MUST extract `Authorization: Bearer <token>`, compute `sha256(token)`, look up `apikey:<hash>` in `PIPELINE_KV`, verify `active === true`, and attach `userId` to the Hono request context. Return `401 Unauthorized` on missing, invalid, or inactive keys.
 2. **One-Time Google OAuth Flow (Desktop Browser):**
    * Enable Tasks MCP API, Calendar MCP API and Google Calendar API in the OAuth client's project. Use a Web application OAuth client with **Use this client for an AI-powered agent** enabled. See [local setup](#6-local-google-oauth-and-postman-verification) for consent and legacy Undo requirements.
    * **Scopes:** `https://www.googleapis.com/auth/tasks` and `https://www.googleapis.com/auth/calendar.events`.
-   * `GET /auth/login?secret=<AUTH_SETUP_SECRET>&user_id=<userId>`: Verifies `secret` in constant time, generates a random `state` nonce stored at `oauth:state:<nonce>` = `{ userId }` in KV (TTL: 10 min), and redirects (`302`) to `https://accounts.google.com/o/oauth2/v2/auth` with `access_type=offline`, `prompt=consent`, `response_type=code`, `scope`, `state`, and `redirect_uri`.
+   * The current Postman setup sends `GET /auth/login?user_id=<userId>` with `X-Admin-Secret` and `Accept: application/json`. The Worker validates the secret, stores a random `state` nonce at `oauth:state:<nonce>` with `{ userId }` and a 10-minute TTL, and returns the Google authorization URL.
    * `GET /auth/callback?code=...&state=...`: Validates and immediately deletes `oauth:state:<nonce>` from KV, exchanges `code` at `https://oauth2.googleapis.com/token`, stores `refresh_token` at `oauth:google:refresh_token:<userId>` and `access_token` at `oauth:google:access_token:<userId>` (TTL: `expires_in - 120` seconds), and returns a minimal `200 OK` HTML confirmation page.
    * **Token Refresh Helper:** Before any Google API call for `userId`, read `oauth:google:access_token:<userId>`. On cache miss, exchange `oauth:google:refresh_token:<userId>` for a new `access_token` and cache it in KV.
 
@@ -204,6 +216,8 @@ The Worker hosts the official Google MCP connections at `https://tasksmcp.google
 
 ### 3.5 KV Key Schema (Per-User Namespaced)
 
+The first two rows describe the current manual auth flow. In the planned setup, D1 will hold device credential hashes and OAuth transactions.
+
 | Key Pattern | Value | TTL |
 | :--- | :--- | :--- |
 | `apikey:<sha256(apiKey)>` | JSON `{ userId, label, active, createdAt }` | None |
@@ -274,6 +288,7 @@ worker/
 ### 4.4 UI State Machine (`CaptureActivity`)
 | State | Visuals (Dark AMOLED) | Haptic & Behavior |
 | :--- | :--- | :--- |
+| `LINK_REQUIRED` | **Link watch**, followed by the setup page address and pairing code | Wait for browser approval and offer a fresh code if the attempt expires. Open this screen again if the Worker rejects the saved credential. |
 | `RECORDING` | Pulsing mic ring + elapsed timer + `"Tap to send"` + `Cancel` chip. | Short buzz on start; `FLAG_KEEP_SCREEN_ON`. |
 | `UPLOADING` | Circular progress indicator + `"Working..."`. | Immediate `OkHttp` upload (20s connect/read timeout to allow up to 3 tool turns). |
 | `CONFIRMED` | Green check + `display_summary` + `display_subtitle` + **Undo** chip. | Double-tick haptic; 4s countdown ring; auto-`finish()`. |
@@ -286,9 +301,10 @@ worker/
 * Persist every recording to Room (`PendingCaptureEntity` with `recordedAtIso` captured at **recording start**) before attempting upload.
 * Foreground upload if `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; otherwise enqueue `UploadCaptureWorker` (`NetworkType.CONNECTED`, 15s exponential backoff).
 * Treat invalid input and unmatched targets as permanent errors. An approval-aware client retains the original capture for `409 approval_required` and waits for the user's decision. For `write_outcome_unknown`, surface the need to check Google before starting a new capture.
+* On device `401`, pause uploads and prompt the user to link the watch again. Resume queued captures only when the watch links to the same account that recorded them. For `google_authorization_required`, direct the user to **Reconnect Google** on the setup page.
 
 ### 4.6 Watch Configuration & Sideloading
-* Inject `WORKER_BASE_URL` and `WATCH_API_TOKEN` from gitignored `local.properties` into `BuildConfig`.
+* Configure `WORKER_BASE_URL` via gitignored `local.properties`. At runtime, store the paired device credential in app-private storage encrypted with a key held in Android Keystore. The same APK can link again after revocation or reinstall. [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
 * Sideload over Wireless Debugging (`adb pair` / `adb connect` / `./gradlew :wear-app:installDebug`).
 
 ---
@@ -307,14 +323,21 @@ worker/
   7. **MCP timing and approval:** Mock delayed uploads around midnight UTC and DST, timed Tasks, Calendar popups, capture and Undo approvals, and retry using stored checkpoints within the KV retention window.
 
 ### Milestone 2: Wear OS App (`wear-app/`)
-* **Deliverables:** Installable APK configured via `local.properties` pointing at the deployed Worker.
+* **Deliverables:** Installable APK pointing at the deployed Worker, with runtime watch pairing and relinking through the setup page.
 * **Acceptance Tests:**
   1. **Online CRUD flow:** Double-press Home → speak create/modify command → tap screen → confirmation card appears → change reflected in Tasks / Calendar / Keep.
   2. **Undo flow:** Tap **Undo** → created item removed or modified/deleted item restored.
   3. **Error display:** Delete non-existent item → watch shows `"Item not found"` cleanly without retrying.
   4. **Offline flow:** Airplane Mode → speak *"Remind me in 2 hours to stretch"* → `"Saved offline"` → reconnect 10 min later → the Worker resolves time relative to `recorded_at` and `timezone`, syncs, and leaves 0 `.m4a` files.
+  5. **Pairing and recovery:** Link a fresh install, capture and undo, revoke the watch from the page, then link it again using the same APK. Verify that the revoked key cannot make new requests, a second watch keeps working, and queued recordings cannot move to another account.
+
+### Planned account and pairing work
+
+Implement the setup page and Google account connection, then the Worker pairing endpoints and Wear OS link screen. Verify with the owner's live Google account and two isolated accounts in automated tests. See [implementation tickets](tickets.md#wave-9--web-setup-and-watch-pairing).
 
 ## 6. Local Google OAuth and Postman verification
+
+This walkthrough applies to the current Worker. See [owner setup](#first-rollout--owner-only) for the browser and watch flow planned for the next rollout.
 
 ### Google Cloud Console
 
@@ -362,7 +385,7 @@ cd C:\Users\Ben\Documents\wearos-harness\worker
 npm run dev -- --port 8787
 ```
 
-Open `http://localhost:8787/auth/login?secret=<URL_ENCODED_SETUP_SECRET>&user_id=<URL_ENCODED_WATCH_USER_ID>` in your browser, using the exact Worker `user_id` originally passed to `POST /admin/keys`. Sign in to the intended Google account and grant both scopes. The callback should show **Authorization complete.** Send `GET http://localhost:8787/health` without authentication and check `oauth_configured: true`. The health flag means that a refresh token exists in KV. Successful authenticated captures in both Google services verify that the new grant works. Keep `.dev.vars`, `.wrangler/`, and any custom persistence directory containing OAuth and API key state out of Git. Use a local secret variable for the watch bearer in Postman.
+Start Google authorization from Postman as described below, then open its returned URL in your browser. Sign in to the intended Google account and grant both scopes. The callback should show **Authorization complete.** Send `GET http://localhost:8787/health` and check `oauth_configured: true`. The health flag means that a refresh token exists in KV. Successful authenticated captures in both Google services verify that the new grant works. Keep `.dev.vars`, `.wrangler/`, and any custom persistence directory containing OAuth and API key state out of Git. Use a local secret variable for the watch bearer in Postman.
 
 ### Postman live test
 
@@ -490,3 +513,22 @@ Authorization: Bearer {{watch_key}}
 ```
 
 4. Refresh Google Tasks and Calendar and confirm both test items are gone. Repeat either DELETE and expect `200` with `reverted_count: 0`. To check live update Undo, make a fresh capture that reschedules the same test Task or changes the test event popup before deleting the test items, then Undo that update and compare the restored schedule/reminder in Google. The automated suite already exercises update and delete restoration, including older REST captures. The live test covers provider behavior and notification delivery on the account and devices.
+
+## 7. Planned rollout and migration
+
+### First rollout — owner only
+
+1. Configure the Google OAuth client and register the exact sign-in and Google connection callback URLs for each Worker environment. Apply the D1 migrations and configure restricted enrollment with the owner's verified Google subject. Use separate development and deployed bindings so local testing uses its own sessions and credentials.
+2. Open `/setup` on a phone or computer, sign in as the owner, then select **Connect Google** and grant Tasks and Calendar access.
+3. Install the watch app for the Worker URL, open **Link watch**, enter the displayed code on `/setup`, and confirm. Once linked, test a capture and Undo. Use **Remove** to revoke a watch and **Link watch** to pair again from the installed app.
+
+### Migrate the current account
+
+* Use an operator-run migration to bind the owner's verified Google subject to the existing internal `userId`. This preserves access to user-scoped KV records without renaming keys. Reject conflicting mappings and make the migration safe to rerun.
+* Have the owner reconnect Google through the page before marking the migrated account connected, since the manual flow associated a grant with a supplied `userId` without verifying a Google subject. Replace the saved Google grant for that account after successful consent.
+* Import existing device credential hashes and their status into D1. Preserve existing revocations and use the same internal `userId`. Verify existing clients before retiring the legacy KV credential lookup and manual setup endpoints.
+
+### Open self-service signup later
+
+* Open enrollment through configuration once the deployment is ready. Have a separate External production Google OAuth client with the agent setting enabled and complete verification for the requested scopes where required. Google caps apps that present the unverified-app screen at 100 new users, and provider rate limits still apply after verification. The owner-only rollout can verify the full setup flow while enrollment stays restricted. [Workspace MCP OAuth setup](https://developers.google.com/workspace/guides/configure-mcp-servers) · [Google OAuth user caps](https://support.google.com/cloud/answer/15549945?hl=en) · [Google authorization rate limits](https://support.google.com/cloud/answer/9028764)
+* Before opening enrollment, enforce per-account usage limits for captures and pairing, set a deployment-wide usage budget for shared Gemini capacity, and verify isolation with multiple accounts. Enable Keep for additional accounts only after verifying that the bridge keeps their data isolated.

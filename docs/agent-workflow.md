@@ -72,15 +72,15 @@ The Orchestrator **must reject** any submission that violates these rules:
    - Extract shared HTTP/JSON/error-mapping helpers (`src/utils/http.ts`) rather than duplicating `fetch()` + status-check + `502` wrapping across `auth.ts`, `googleTasks.ts`, `googleCalendar.ts`, and `googleKeep.ts`.
    - No speculative abstractions, unused parameters, or over-engineered class hierarchies.
 3. **Cloudflare Workers Constraints:**
-   - Web Standards APIs only (`fetch`, `Request`, `Response`, `FormData`, `crypto.subtle`, `KVNamespace`). Zero Node.js-only runtime imports (`fs`, `path`, `Buffer`, `process`).
+   - Use Web Standards APIs and Cloudflare bindings (`KVNamespace`, `D1Database`). Zero Node.js-only runtime imports (`fs`, `path`, `Buffer`, `process`).
    - **Base64 rule:** Audio buffers must be encoded in **8 KB chunks** (`src/utils/base64.ts`). Never use `String.fromCharCode(...new Uint8Array(buf))`.
-   - **Multi-User-Ready Plain KV Auth & Namespacing:**
-     - Issued Watch API keys are stored in `PIPELINE_KV` by SHA-256 hash: `apikey:<sha256(apiKey)>` -> `{ userId, label, active, createdAt }`. Never store plaintext API keys in KV.
-     - Per-user OAuth tokens and state are namespaced by `userId` in `PIPELINE_KV`: `oauth:google:refresh_token:<userId>`, `oauth:google:access_token:<userId>`, `cache:gtasks:mcp:lists:<userId>`, `idem:<userId>:<client_capture_id>`, and `undo:<userId>:<capture_id>`.
-     - Static secrets (`AUTH_SETUP_SECRET`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `KEEP_BRIDGE_TOKEN`) live in Worker Secrets / `.dev.vars`.
+   - **Account and device auth:**
+     - The manual flow stores watch key hashes in `PIPELINE_KV` until migration. The browser setup uses D1 for account mappings, sessions, OAuth transactions, pairing attempts, and device credential hashes. Use transactions for pairing and current primary data when checking revocation.
+     - Resolve `userId` from a verified browser session or active device credential. Keep Google tokens, caches, idempotency records, and Undo in their per-user KV namespaces. Preserve the internal `userId` during migration so existing records remain accessible to their owner.
+     - Store deployment secrets in Worker Secrets or local `.dev.vars`. The watch app stores its credential at runtime using Android Keystore-backed encryption.
    - **Bounded loop:** Hard cap of **3 Gemini turns** per capture request.
 4. **Testing Policy (Local PC, Zero Live Calls):**
-   - All automated tests run via `vitest` using Hono's `app.request()`, an in-memory `KVNamespace` mock, and mocked `globalThis.fetch` (or injected `fetch`).
+   - Run Worker tests via `vitest` with Hono's `app.request()`, an in-memory KV mock, and mocked `fetch`. Verify actual D1 migrations and transaction behavior against a local test binding. Keep the live owner and Galaxy Watch checks separate.
    - **Zero real HTTP calls** to Google, Gemini, or Keep Bridge during `npm test`.
 
 ---
@@ -159,6 +159,9 @@ The Orchestrator **must reject** any submission that violates these rules:
 | **Wave 6** | `WKR-010` | `WKR-004`, `WKR-009` | Router wiring, `/admin/keys`, `/v1/capture`, idempotency, snapshot `DELETE` undo |
 | **Wave 7** | `WKR-011` | `WKR-010` | Full mocked E2E acceptance test suite (incl. multi-user isolation) |
 | **Wave 8** | `WKR-012` | `WKR-011` | Google Tasks and Calendar MCP, approvals, and backwards-compatible Undo |
+| **Wave 9** | `WKR-014` → `WKR-015` → `WEAR-001` → `WKR-016` | `WKR-012` | Setup page, Google sign-in and consent, runtime watch pairing, and owner migration |
+
+Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-setup-and-watch-pairing). Before the owner rollout, exercise two isolated accounts in tests and verify linking, revocation, and relinking on the same watch install. Keep enrollment restricted to the owner until the public rollout work is complete. [Rollout and migration](design-doc.md#7-planned-rollout-and-migration)
 
 ---
 
