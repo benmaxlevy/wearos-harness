@@ -339,7 +339,7 @@ KEEP_BRIDGE_TOKEN=""
 Here is the local shape of `worker/wrangler.toml`. Keep the namespace ID, model, and any working Keep configuration you already have, and set the callback to the exact Google redirect URI.
 
 ```toml
-name = "wearos-remember"
+name = "wearos-harness"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
@@ -358,7 +358,7 @@ GOOGLE_REDIRECT_URI = "http://localhost:8787/auth/callback"
 Stop the old Wrangler process with **Ctrl+C**, then restart it from `worker/` using the same persistence directory as before. This preserves the watch key registration. If you already used `--persist-to`, pass that same path again. [Wrangler local data](https://developers.cloudflare.com/workers/development-testing/local-data/)
 
 ```powershell
-cd C:\Users\Ben\Documents\wearOS-Remember\worker
+cd C:\Users\Ben\Documents\wearos-harness\worker
 npm run dev -- --port 8787
 ```
 
@@ -366,7 +366,7 @@ Open `http://localhost:8787/auth/login?secret=<URL_ENCODED_SETUP_SECRET>&user_id
 
 ### Postman live test
 
-In the Postman collection, select **WearOS Remember - Local**, set the local `admin_secret` to `AUTH_SETUP_SECRET`, and set `user_id` to the ID tied to your watch key. Under **Setup**, send **Reauthorize Google**. It calls `GET /auth/login?user_id=<userId>` with `X-Admin-Secret: {{admin_secret}}` and `Accept: application/json`. The Worker returns a short-lived `authorization_url`. Open it in your browser, grant Tasks and Calendar permissions, and wait for **Authorization complete.** Keep your existing watch key for the tests below.
+Open the **wearos-harness** collection in Postman, select the **wearos-harness - Local** environment, set the local `admin_secret` to `AUTH_SETUP_SECRET`, and set `user_id` to the ID tied to your watch key. Under **Setup**, send **Reauthorize Google**. It calls `GET /auth/login?user_id=<userId>` with `X-Admin-Secret: {{admin_secret}}` and `Accept: application/json`. The Worker returns a short-lived `authorization_url`. Open it in your browser, grant Tasks and Calendar permissions, and wait for **Authorization complete.** Keep your existing watch key for the tests below.
 
 Set local Postman variables `base_url = http://localhost:8787`, `watch_key = <EXISTING_WATCH_BEARER>` and `timezone = America/New_York`. Use the IANA time zone of the phone/watch you are testing if it differs. To set representatively short times, run this pre-request script once on a throwaway `GET {{base_url}}/health` request, then remove the script or leave it only on that request. It records a single anchor at the current minute. Generate a fresh pair for each new run, and keep the same values while retrying a capture or approval.
 

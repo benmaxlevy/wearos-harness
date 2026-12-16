@@ -1,4 +1,4 @@
-# Agentic Loop Workflow: WearOS Remember (`worker/` API)
+# Agentic Loop Workflow: wearos-harness (`worker/` API)
 
 **Purpose:** Autonomous, walk-away execution protocol for an **Orchestrator** managing **6.1 Terra Subagents** via Codex to implement and test the `worker/` Cloudflare Worker API locally on PC.
 
@@ -26,7 +26,7 @@
 ## 2. Repository Layout & Git Rules
 
 ```text
-wearos-remember/                  # Monorepo root (branch: master)
+wearos-harness/                   # Monorepo root (branch: master)
 ├── docs/
 │   ├── design-doc.md             # Wear OS Voice-to-AI Capture Pipeline (v2)
 │   ├── agent-workflow.md         # This document

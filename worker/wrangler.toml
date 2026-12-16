@@ -1,12 +1,12 @@
-name = "wearos-remember"
+name = "wearos-harness"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 [[kv_namespaces]]
 binding = "PIPELINE_KV"
 id = "00000000000000000000000000000000"
 [vars]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GOOGLE_REDIRECT_URI = "http://localhost:8787/auth/callback"
 DEFAULT_TASKS_LIST = "My Tasks"
 DEFAULT_CALENDAR_ID = "primary"
 KEEP_BRIDGE_URL = ""
-GOOGLE_REDIRECT_URI = ""

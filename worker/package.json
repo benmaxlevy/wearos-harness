@@ -1,5 +1,5 @@
 {
-  "name": "wearos-remember-worker",
+  "name": "wearos-harness-worker",
   "private": true,
   "type": "module",
   "scripts": {

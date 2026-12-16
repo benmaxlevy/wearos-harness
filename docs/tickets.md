@@ -1,4 +1,4 @@
-# Implementation Tickets: WearOS Remember (`worker/` API)
+# Implementation Tickets: wearos-harness (`worker/` API)
 
 **Scope:** Milestone 1 — Cloudflare Worker (`worker/`) v2 Full CRUD API + Local Mocked Test Suites  
 **Stack:** Cloudflare Workers · TypeScript (strict) · Hono · Vitest · Plain KV (`PIPELINE_KV`)  

@@ -82,7 +82,7 @@ async function sendRpc(
       ...params,
       _meta: {
         "io.modelcontextprotocol/protocolVersion": protocol,
-        "io.modelcontextprotocol/clientInfo": { name: "WearOS Remember", version: "1.0.0" },
+        "io.modelcontextprotocol/clientInfo": { name: "wearos-harness", version: "1.0.0" },
         "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } },
       },
     },
