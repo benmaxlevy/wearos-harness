@@ -1,7 +1,7 @@
 import { getGoogleAccessToken } from "./auth";
 import type { Env } from "./types/env";
 import type {
-  ApprovalDecision, ApprovalPrompt, McpArguments, McpEnvelope, McpReply, McpService, McpTool,
+  ApprovalDecision, ApprovalPrompt, McpArguments, McpEnvelope, McpReply, McpRequest, McpService, McpTool,
 } from "./types/mcp";
 import { checkedFetch, jsonRequest, UpstreamError } from "./utils/http";
 
@@ -70,9 +70,10 @@ async function rpcResponse(response: Response, id: string): Promise<McpEnvelope>
 }
 
 async function sendRpc(
-  service: McpService, token: string, method: "tools/list" | "tools/call", params: McpArguments,
+  service: McpService, token: string, rpcRequest: McpRequest,
 ): Promise<McpEnvelope> {
   const id = crypto.randomUUID();
+  const { method, params } = rpcRequest;
   const request = jsonRequest({
     jsonrpc: "2.0",
     id,
@@ -90,6 +91,8 @@ async function sendRpc(
   headers.set("Accept", "application/json, text/event-stream");
   headers.set("Accept-Language", "en-US");
   headers.set("MCP-Protocol-Version", protocol);
+  headers.set("Mcp-Method", method);
+  if (method === "tools/call") headers.set("Mcp-Name", params.name);
   const response = await checkedFetch(`https://${service}mcp.googleapis.com/mcp/v1`, {
     ...request, headers, method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
   }, "google_mcp");
@@ -105,7 +108,7 @@ async function discover(env: Env, userId: string, service: McpService, token: st
   const tools: McpTool[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 8; page++) {
-    const { result, error } = await sendRpc(service, token, "tools/list", { cursor });
+    const { result, error } = await sendRpc(service, token, { method: "tools/list", params: { cursor } });
     if (error || !Array.isArray(result?.tools) ||
       result.tools.some(tool => typeof tool?.name !== "string" || !tool.inputSchema))
       throw new UpstreamError(502, "google_mcp_discovery");
@@ -132,7 +135,7 @@ async function call<T>(
 ): Promise<McpReply<T>> {
   let rpc: McpEnvelope;
   try {
-    rpc = await sendRpc(service, token, "tools/call", { name, arguments: args, ...continuation });
+    rpc = await sendRpc(service, token, { method: "tools/call", params: { ...continuation, name, arguments: args } });
   } catch (error) {
     if (error instanceof UpstreamError && [401, 403].includes(error.status))
       return { refused: "google_authorization_required" };

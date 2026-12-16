@@ -1,5 +1,8 @@
 export type McpService = "tasks" | "calendar";
 export type McpArguments = Record<string, unknown>;
+export type McpRequest =
+  | { method: "tools/list"; params: { cursor?: string } }
+  | { method: "tools/call"; params: McpArguments & { name: string; arguments: McpArguments } };
 export type ApprovalDecision = { id: string; choice: "allow_once" | "deny" };
 export type ApprovalPrompt = {
   id: string;

@@ -31,6 +31,8 @@ export function mockMcp(
       expect(request.headers.get("Accept")).toBe("application/json, text/event-stream");
       expect(request.headers.get("MCP-Protocol-Version")).toBe("2026-07-28");
       const rpc = await request.json() as MockCall;
+      expect(request.headers.get("Mcp-Method")).toBe(rpc.method);
+      expect(request.headers.get("Mcp-Name")).toBe(rpc.method === "tools/call" ? rpc.params.name : null);
       expect(rpc.params._meta).toMatchObject({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } },
