@@ -57,12 +57,29 @@ describe("authentication", () => {
     env.AUTH_SETUP_SECRET = "";
     expect((await request("/auth/login?secret=")).status).toBe(401);
   });
-  it("binds OAuth state, consumes it before exchange and caches scoped tokens", async () => {
+  it.each(["browser", "JSON"])("binds %s OAuth state, consumes it before exchange and caches scoped tokens", async (format) => {
     const put = vi.spyOn(kv, "put");
     expect((await request("/auth/login?secret=bad")).status).toBe(401);
-    const login = await request("/auth/login?secret=secret&user_id=alice");
-    expect(login.status).toBe(302);
-    const url = new URL(login.headers.get("Location")!);
+    const json = format === "JSON";
+    const headers = { Accept: "application/json", "X-Admin-Secret": "secret" };
+    expect((await request("/auth/login?user_id=alice", { headers: { ...headers, "X-Admin-Secret": "bad" } })).status).toBe(401);
+    const login = json
+      ? await request("/auth/login?user_id=alice", { headers })
+      : await request("/auth/login?secret=secret&user_id=alice");
+    expect(login.status).toBe(json ? 200 : 302);
+    expect(login.headers.get("Cache-Control")).toBe("no-store");
+    let authorizationUrl: string;
+    if (json) {
+      expect(login.headers.get("Location")).toBeNull();
+      const body = await login.json() as { authorization_url: string; user_id: string };
+      expect(body.user_id).toBe("alice");
+      authorizationUrl = body.authorization_url;
+    } else {
+      authorizationUrl = login.headers.get("Location")!;
+    }
+    const url = new URL(authorizationUrl);
+    expect(url.origin).toBe("https://accounts.google.com");
+    expect(url.searchParams.has("secret")).toBe(false);
     const state = url.searchParams.get("state")!;
     expect(url.searchParams.get("scope")).toContain("calendar.events");
     expect(url.searchParams.get("scope")).toContain("/auth/tasks");

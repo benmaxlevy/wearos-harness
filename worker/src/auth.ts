@@ -48,13 +48,17 @@ export async function handleIssueApiKey(c: Context<App>) {
   return c.json(response, 201);
 }
 export async function handleAuthLogin(c: Context<App>) {
-  if (!validSecret(c.req.query("secret"), c.env)) return unauthorized(c);
+  if (!validSecret(c.req.header("X-Admin-Secret") ?? c.req.query("secret"), c.env)) return unauthorized(c);
   const userId = c.req.query("user_id") ?? "default";
   if (!userId.trim()) return invalid(c);
   const state = crypto.randomUUID();
   await c.env.PIPELINE_KV.put(`oauth:state:${state}`, JSON.stringify({ userId }), { expirationTtl: 600 });
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID, redirect_uri: c.env.GOOGLE_REDIRECT_URI, response_type: "code", access_type: "offline", prompt: "consent", scope: scopes.join(" "), state }).toString();
+  c.header("Cache-Control", "no-store");
+  if (c.req.header("Accept") === "application/json")
+    return c.json({ authorization_url: url.toString(), user_id: userId });
+  c.header("Referrer-Policy", "no-referrer");
   return c.redirect(url.toString(), 302);
 }
 async function exchange(env: Env, fields: Record<string, string>): Promise<GoogleTokenResponse> {
