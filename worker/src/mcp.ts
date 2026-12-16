@@ -93,8 +93,9 @@ async function sendRpc(
   headers.set("MCP-Protocol-Version", protocol);
   headers.set("Mcp-Method", method);
   if (method === "tools/call") headers.set("Mcp-Name", params.name);
+  // Manual keeps redirects from forwarding the bearer and works on older Workers compatibility dates.
   const response = await checkedFetch(`https://${service}mcp.googleapis.com/mcp/v1`, {
-    ...request, headers, method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
+    ...request, headers, method: "POST", redirect: "manual", signal: AbortSignal.timeout(20000),
   }, "google_mcp");
   const rpc = await rpcResponse(response, id);
   if (rpc?.jsonrpc !== "2.0" || rpc.id !== id) throw new UpstreamError(502, "google_mcp");

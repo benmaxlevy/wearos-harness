@@ -59,3 +59,18 @@ it.each([
   await expect(client("delete_task", { taskId: "task" }, true)).rejects.toMatchObject({ code });
   mock.assertCalls(2);
 });
+
+it("rejects redirects without following them on the Worker's configured compatibility date", async () => {
+  const env = await testEnv();
+  const mock = mockFetch([{
+    method: "POST", url: endpoint, response: request => {
+      expect(request.redirect).toBe("manual");
+      return new Response(null, { status: 307, headers: { Location: "https://redirect.example" } });
+    },
+  }]);
+  await expect(googleMcp(env, "u", "tasks")("list_tasks", {})).rejects.toMatchObject({
+    service: "google_mcp",
+    status: 307,
+  });
+  mock.assertCalls(1);
+});
