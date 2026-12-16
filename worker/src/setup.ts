@@ -126,6 +126,25 @@ function getConnectRedirectUri(c: Context<App>): string {
   );
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function canonicalLoopbackRedirect(c: Context<App>, configuredUri: string): Response | null {
+  try {
+    const current = new URL(c.req.url);
+    const configured = new URL(configuredUri);
+    if (
+      current.origin !== configured.origin &&
+      LOOPBACK_HOSTS.has(current.hostname.toLowerCase()) &&
+      LOOPBACK_HOSTS.has(configured.hostname.toLowerCase())
+    ) {
+      return c.redirect(`${configured.origin}${current.pathname}${current.search}`, 302);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function isEnrollmentOpen(env: Env): boolean {
   return env.ENROLLMENT_MODE?.trim().toLowerCase() === "open";
 }
@@ -517,6 +536,9 @@ export async function handleSetupPage(c: Context<App>): Promise<Response> {
     return renderErrorHtml(c, 503, "Setup database is not configured.");
   }
 
+  const loopbackRedirect = canonicalLoopbackRedirect(c, getSignInRedirectUri(c));
+  if (loopbackRedirect) return loopbackRedirect;
+
   const { session, hadSessionCookie } = await resolveSession(c);
   const statusKey = c.req.query("status");
   const notice = statusKey ? STATUS_NOTICES[statusKey] : undefined;
@@ -532,11 +554,15 @@ export async function handleSetupPage(c: Context<App>): Promise<Response> {
 
 /** Initiates OIDC sign-in via `GET /setup/signin`. */
 export async function handleSetupSignIn(c: Context<App>): Promise<Response> {
+  const redirectUri = getSignInRedirectUri(c);
+  const loopbackRedirect = canonicalLoopbackRedirect(c, redirectUri);
+  if (loopbackRedirect) return loopbackRedirect;
+
   return beginOAuthTransaction(c, {
     kind: "signin",
     sessionId: null,
     userId: null,
-    redirectUri: getSignInRedirectUri(c),
+    redirectUri,
     scope: "openid email",
     extraParams: { prompt: "select_account" },
   });
@@ -559,8 +585,15 @@ export async function handleSetupSignInCallback(c: Context<App>): Promise<Respon
 
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!code || !state || !txSecret) {
-    return renderErrorHtml(c, 400, "Invalid or missing sign-in state.");
+  if (!code || !state) {
+    return renderErrorHtml(c, 400, "Invalid or missing Google sign-in code or state.");
+  }
+  if (!txSecret) {
+    return renderErrorHtml(
+      c,
+      400,
+      `Missing browser sign-in cookie (${OAUTH_TX_COOKIE}). Ensure cookies are enabled and start from ${new URL(getSignInRedirectUri(c)).origin}/setup.`,
+    );
   }
 
   const nowIso = new Date().toISOString();
@@ -684,8 +717,15 @@ export async function handleSetupGoogleCallback(c: Context<App>): Promise<Respon
 
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!code || !state || !txSecret) {
-    return renderErrorHtml(c, 400, "Invalid or missing consent state.");
+  if (!code || !state) {
+    return renderErrorHtml(c, 400, "Invalid or missing Google consent code or state.");
+  }
+  if (!txSecret) {
+    return renderErrorHtml(
+      c,
+      400,
+      `Missing browser consent cookie (${OAUTH_TX_COOKIE}). Ensure cookies are enabled and start from ${new URL(getConnectRedirectUri(c)).origin}/setup.`,
+    );
   }
 
   const nowIso = new Date().toISOString();

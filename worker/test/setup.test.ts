@@ -814,4 +814,28 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     const body = (await captureRes.json()) as { error: string };
     expect(body.error).toBe("empty_transcript");
   });
+
+  it("canonicalizes loopback host mismatches (127.0.0.1 -> localhost) and explains missing cookies", async () => {
+    const localEnv: Env = {
+      ...env,
+      GOOGLE_SIGNIN_REDIRECT_URI: "http://localhost:8787/setup/callback",
+      GOOGLE_CONNECT_REDIRECT_URI: "http://localhost:8787/setup/google/callback",
+    };
+
+    const setupLoopback = await app.request("http://127.0.0.1:8787/setup", {}, localEnv);
+    expect(setupLoopback.status).toBe(302);
+    expect(setupLoopback.headers.get("Location")).toBe("http://localhost:8787/setup");
+
+    const signinLoopback = await app.request("http://127.0.0.1:8787/setup/signin", {}, localEnv);
+    expect(signinLoopback.status).toBe(302);
+    expect(signinLoopback.headers.get("Location")).toBe("http://localhost:8787/setup/signin");
+
+    const missingCookie = await app.request(
+      "http://localhost:8787/setup/callback?code=c&state=s",
+      {},
+      localEnv,
+    );
+    expect(missingCookie.status).toBe(400);
+    expect(await missingCookie.text()).toContain("Missing browser sign-in cookie (setup_oauth_tx)");
+  });
 });
