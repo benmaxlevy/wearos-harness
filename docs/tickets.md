@@ -431,7 +431,7 @@ The first release is for the owner. Build and test the account and device bounda
 
 ### `WEAR-001` — First-Run Pairing and Relinking
 
-- **Status:** `TODO`
+- **Status:** `BLOCKED`
 - **Depends on:** `WKR-015`
 - Add a **Link watch** screen with the Worker setup page address, pairing code, and approval status. Retrieve and save the device credential at runtime using Keystore-backed encrypted storage. Use the saved credential for foreground capture, background uploads, and Undo.
 - Install one APK, link, capture, revoke, and relink with that APK. A device auth failure prompts relinking and pauses any queued uploads. After relinking, queued captures resume only for their original account. A Google grant failure directs the user to reconnect Google from the browser.

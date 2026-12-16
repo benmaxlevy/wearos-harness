@@ -1,0 +1,32 @@
+package com.wearosharness.data
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+enum class CaptureSyncStatus {
+    QUEUED,
+    PAUSED_AUTH,
+    PAUSED_GOOGLE_AUTH,
+    APPROVAL_REQUIRED,
+    FAILED_PERMANENT,
+}
+
+@Entity(
+    tableName = "pending_captures",
+    indices = [
+        Index(value = ["ownerUserId", "status"]),
+    ],
+)
+data class PendingCaptureEntity(
+    @PrimaryKey
+    val clientCaptureId: String,
+    val audioFilePath: String,
+    val mimeType: String,
+    val recordedAtIso: String,
+    val timezone: String,
+    val ownerUserId: String,
+    val status: String,
+    val lastError: String? = null,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+)

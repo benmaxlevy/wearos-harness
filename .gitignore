@@ -4,3 +4,9 @@ worker/.dev.vars
 worker/.wrangler/
 worker/.dev.vars.*
 !worker/.dev.vars.example
+local.properties
+.gradle/
+build/
+wear-app/build/
+.idea/
+*.iml
