@@ -1,17 +1,26 @@
 export type Env = {
   PIPELINE_KV: KVNamespace;
+  DB?: D1Database;
   GEMINI_MODEL: string;
   DEFAULT_TASKS_LIST: string;
   DEFAULT_CALENDAR_ID: string;
   KEEP_BRIDGE_URL: string;
   GOOGLE_REDIRECT_URI: string;
+  GOOGLE_SIGNIN_REDIRECT_URI?: string;
+  GOOGLE_CONNECT_REDIRECT_URI?: string;
+  ENROLLMENT_MODE?: string;
+  ALLOWED_GOOGLE_SUBS?: string;
   AUTH_SETUP_SECRET: string;
   GEMINI_API_KEY: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   KEEP_BRIDGE_TOKEN: string;
 };
-export type AppVariables = { userId: string };
+export type AppVariables = {
+  userId: string;
+  sessionId?: string;
+  sessionUserId?: string;
+};
 export type ErrorCode =
   | "empty_transcript"
   | "target_not_found"

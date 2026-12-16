@@ -10,6 +10,14 @@ import {
   requireWatchAuth,
   sha256Hex,
 } from "./auth";
+import {
+  handleSetupGoogleCallback,
+  handleSetupGoogleConnect,
+  handleSetupLogout,
+  handleSetupPage,
+  handleSetupSignIn,
+  handleSetupSignInCallback,
+} from "./setup";
 import { runCaptureAgent } from "./agent";
 import { executeUndo } from "./undo";
 import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
@@ -72,6 +80,12 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/admin/keys", handleIssueApiKey);
 app.get("/auth/login", handleAuthLogin);
 app.get("/auth/callback", handleAuthCallback);
+app.get("/setup", handleSetupPage);
+app.get("/setup/signin", handleSetupSignIn);
+app.get("/setup/callback", handleSetupSignInCallback);
+app.post("/setup/google/connect", handleSetupGoogleConnect);
+app.get("/setup/google/callback", handleSetupGoogleCallback);
+app.post("/setup/logout", handleSetupLogout);
 app.use("/v1/*", requireWatchAuth);
 app.post("/v1/capture", async (c) => {
   const invalid = () =>

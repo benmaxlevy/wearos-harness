@@ -416,7 +416,7 @@ The first release is for the owner. Build and test the account and device bounda
 
 ### `WKR-014` — Google Sign-in and Setup Page
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-012`
 - Serve `/setup` from the Worker with Google sign-in, Tasks and Calendar connection status, and **Connect Google** or **Reconnect Google**. Add D1 migrations for account mappings, browser sessions, and OAuth transactions. Derive ownership from the session and use Google's verified subject as the stable identity.
 - Enforce an operator-configured allowlist of Google subjects in restricted mode. Make self-service account creation a deployment setting. Bind consent callbacks to the initiating session and accept the Tasks and Calendar grant only from the same Google account.

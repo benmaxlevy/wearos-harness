@@ -3,7 +3,10 @@ import type { Env, AppVariables } from "./types/env";
 import type { ApiKeyRecord, OAuthStateRecord, GoogleTokenResponse, IssueApiKeyResponse } from "./types/auth";
 import type { HealthResponse } from "./types/capture";
 import { fetchJson, UpstreamError } from "./utils/http";
-const scopes = ["https://www.googleapis.com/auth/tasks", "https://www.googleapis.com/auth/calendar.events"];
+export const GOOGLE_OAUTH_SCOPES = [
+  "https://www.googleapis.com/auth/tasks",
+  "https://www.googleapis.com/auth/calendar.events",
+] as const;
 
 type App = { Bindings: Env; Variables: AppVariables };
 const unauthorized = (c: Context<App>) => c.json({ error: "unauthorized", display_summary: "Unauthorized" }, 401);
@@ -54,7 +57,7 @@ export async function handleAuthLogin(c: Context<App>) {
   const state = crypto.randomUUID();
   await c.env.PIPELINE_KV.put(`oauth:state:${state}`, JSON.stringify({ userId }), { expirationTtl: 600 });
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-  url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID, redirect_uri: c.env.GOOGLE_REDIRECT_URI, response_type: "code", access_type: "offline", prompt: "consent", scope: scopes.join(" "), state }).toString();
+  url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID, redirect_uri: c.env.GOOGLE_REDIRECT_URI, response_type: "code", access_type: "offline", prompt: "consent", scope: GOOGLE_OAUTH_SCOPES.join(" "), state }).toString();
   c.header("Cache-Control", "no-store");
   if (c.req.header("Accept") === "application/json")
     return c.json({ authorization_url: url.toString(), user_id: userId });
@@ -66,8 +69,21 @@ async function exchange(env: Env, fields: Record<string, string>): Promise<Googl
   if (!token || typeof token.access_token !== "string" || !token.access_token || typeof token.expires_in !== "number" || !Number.isFinite(token.expires_in) || token.expires_in <= 0) throw new UpstreamError(502, "google_oauth");
   return token;
 }
+export async function exchangeGoogleCode(env: Env, code: string, redirectUri: string): Promise<GoogleTokenResponse> {
+  return exchange(env, { code, redirect_uri: redirectUri, grant_type: "authorization_code" });
+}
+export function hasRequiredGoogleScopes(scopeHeader: string | undefined): boolean {
+  if (typeof scopeHeader !== "string" || !scopeHeader.trim()) return false;
+  const granted = new Set(scopeHeader.trim().split(/\s+/));
+  return GOOGLE_OAUTH_SCOPES.every((scope) => granted.has(scope));
+}
 async function cacheToken(env: Env, userId: string, token: GoogleTokenResponse) {
   await env.PIPELINE_KV.put(`oauth:google:access_token:${userId}`, token.access_token, { expirationTtl: Math.max(60, Math.floor(token.expires_in - 120)) });
+}
+export async function saveGoogleTokens(env: Env, userId: string, token: GoogleTokenResponse): Promise<void> {
+  if (typeof token.refresh_token !== "string" || !token.refresh_token) throw new UpstreamError(502, "google_oauth");
+  await env.PIPELINE_KV.put(`oauth:google:refresh_token:${userId}`, token.refresh_token);
+  await cacheToken(env, userId, token);
 }
 export async function handleAuthCallback(c: Context<App>) {
   const code = c.req.query("code"), state = c.req.query("state");
@@ -76,13 +92,12 @@ export async function handleAuthCallback(c: Context<App>) {
   const record = await c.env.PIPELINE_KV.get<OAuthStateRecord>(key, "json");
   if (!record || typeof record.userId !== "string" || !record.userId) return invalid(c);
   await c.env.PIPELINE_KV.delete(key);
-  const token = await exchange(c.env, { code, redirect_uri: c.env.GOOGLE_REDIRECT_URI, grant_type: "authorization_code" });
-  if (typeof token.scope === "string" && scopes.some(scope => !token.scope!.split(/\s+/).includes(scope)))
+  const token = await exchangeGoogleCode(c.env, code, c.env.GOOGLE_REDIRECT_URI);
+  if (typeof token.scope === "string" && !hasRequiredGoogleScopes(token.scope))
     return c.html("<!doctype html><html><body>Authorize both Google Tasks and Calendar permissions from /auth/login.</body></html>", 400);
   if (typeof token.refresh_token !== "string" || !token.refresh_token)
     return c.html("<!doctype html><html><body>Google did not return an offline refresh token. Authorize again from /auth/login.</body></html>", 400);
-  await c.env.PIPELINE_KV.put(`oauth:google:refresh_token:${record.userId}`, token.refresh_token);
-  await cacheToken(c.env, record.userId, token);
+  await saveGoogleTokens(c.env, record.userId, token);
   return c.html("<!doctype html><html><body>Authorization complete.</body></html>");
 }
 export async function getGoogleAccessToken(env: Env, userId: string): Promise<string> {

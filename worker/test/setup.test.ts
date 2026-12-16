@@ -1,0 +1,817 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getGoogleAccessToken, sha256Hex } from "../src/auth";
+import { app } from "../src/index";
+import type { IssueApiKeyResponse } from "../src/types/auth";
+import type { Env } from "../src/types/env";
+import type { SetupUserRow } from "../src/types/setup";
+import { createMockD1 } from "./helpers/mockD1";
+import { mockFetch } from "./helpers/mockFetch";
+import { mockKv } from "./helpers/mockKv";
+import { createMockOidcSigner } from "./helpers/mockOidc";
+
+const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const TASKS_SCOPE = "https://www.googleapis.com/auth/tasks";
+const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+const BOTH_SCOPES = `openid email ${TASKS_SCOPE} ${CALENDAR_SCOPE}`;
+
+const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(
+  crypto.subtle,
+  "timingSafeEqual",
+);
+
+class CookieJar {
+  private cookies = new Map<string, string>();
+
+  updateFrom(response: Response): void {
+    const headers = response.headers as Headers & { getSetCookie?: () => string[] };
+    const rawCookies = headers.getSetCookie ? headers.getSetCookie() : [];
+    for (const entry of rawCookies) {
+      const [pair] = entry.split(";");
+      if (!pair) continue;
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (entry.includes("Max-Age=0") || !value) {
+        this.cookies.delete(name);
+      } else {
+        this.cookies.set(name, value);
+      }
+    }
+  }
+
+  header(): string {
+    return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+
+  get(name: string): string | undefined {
+    const raw = this.cookies.get(name);
+    return raw ? decodeURIComponent(raw) : undefined;
+  }
+}
+
+function extractCsrfToken(html: string, actionPath: string): string {
+  const escapedAction = actionPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    `action="${escapedAction}"[^>]*>[\\s\\S]*?name="csrf_token"\\s+value="([^"]+)"`,
+  );
+  const match = pattern.exec(html);
+  if (!match?.[1]) {
+    throw new Error(`Could not find CSRF token for ${actionPath}`);
+  }
+  return match[1];
+}
+
+describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => {
+  let kv: KVNamespace;
+  let db: D1Database;
+  let disposeD1: () => Promise<void>;
+  let env: Env;
+  let signer: Awaited<ReturnType<typeof createMockOidcSigner>>;
+
+  beforeAll(async () => {
+    signer = await createMockOidcSigner("kid-primary");
+  });
+
+  beforeEach(async () => {
+    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
+      configurable: true,
+      value: (a: Uint8Array, b: Uint8Array) =>
+        a.length === b.length && a.every((v, i) => v === b[i]),
+    });
+
+    kv = mockKv();
+    const d1 = await createMockD1();
+    db = d1.db;
+    disposeD1 = d1.dispose;
+
+    env = {
+      PIPELINE_KV: kv,
+      DB: db,
+      GEMINI_MODEL: "gemini-3.5-flash-lite",
+      DEFAULT_TASKS_LIST: "My Tasks",
+      DEFAULT_CALENDAR_ID: "primary",
+      KEEP_BRIDGE_URL: "",
+      GOOGLE_REDIRECT_URI: "https://example.test/auth/callback",
+      GOOGLE_SIGNIN_REDIRECT_URI: "https://example.test/setup/callback",
+      GOOGLE_CONNECT_REDIRECT_URI: "https://example.test/setup/google/callback",
+      ENROLLMENT_MODE: "restricted",
+      ALLOWED_GOOGLE_SUBS: "sub-owner",
+      AUTH_SETUP_SECRET: "admin-secret",
+      GEMINI_API_KEY: "gemini-key",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+      KEEP_BRIDGE_TOKEN: "",
+    };
+  });
+
+  afterEach(async () => {
+    if (originalTimingSafeEqual) {
+      Object.defineProperty(crypto.subtle, "timingSafeEqual", originalTimingSafeEqual);
+    } else {
+      Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+    }
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    await disposeD1();
+  });
+
+  afterAll(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function req(
+    path: string,
+    init: RequestInit = {},
+    jar?: CookieJar,
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    if (jar && jar.header()) {
+      headers.set("Cookie", jar.header());
+    }
+    const res = await app.request(`https://example.test${path}`, { ...init, headers }, env);
+    jar?.updateFrom(res);
+    return res;
+  }
+
+  async function signInUser(input: {
+    sub: string;
+    email: string | null;
+    jar?: CookieJar;
+  }): Promise<{ jar: CookieJar; status: number; res: Response }> {
+    const jar = input.jar ?? new CookieJar();
+    const start = await req("/setup/signin", {}, jar);
+    expect(start.status).toBe(302);
+    const authUrl = new URL(start.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
+    expect(authUrl.searchParams.get("scope")).toBe("openid email");
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(env.GOOGLE_SIGNIN_REDIRECT_URI);
+
+    const idToken = await signer.signIdToken({
+      iss: "https://accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub: input.sub,
+      email: input.email ?? undefined,
+      email_verified: true,
+      nonce,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+
+    mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: async (request) => {
+          const params = new URLSearchParams(await request.text());
+          expect(params.get("redirect_uri")).toBe(env.GOOGLE_SIGNIN_REDIRECT_URI);
+          expect(params.get("code")).toBe("signin-code");
+          return Response.json({
+            access_token: "oidc-access",
+            expires_in: 3600,
+            id_token: idToken,
+          });
+        },
+      },
+      {
+        method: "GET",
+        url: JWKS_URL,
+        response: () => signer.jwksResponse(),
+      },
+    ]);
+
+    const res = await req(`/setup/callback?code=signin-code&state=${encodeURIComponent(state)}`, {}, jar);
+    return { jar, status: res.status, res };
+  }
+
+  async function connectGoogleForUser(input: {
+    jar: CookieJar;
+    grantSub: string;
+    grantEmail?: string;
+    scope?: string;
+    refreshToken?: string;
+    accessToken?: string;
+    nonceOverride?: string;
+    idTokenOverride?: string;
+  }): Promise<Response> {
+    const setupRes = await req("/setup", {}, input.jar);
+    expect(setupRes.status).toBe(200);
+    const html = await setupRes.text();
+    const csrf = extractCsrfToken(html, "/setup/google/connect");
+
+    const connectStart = await req(
+      "/setup/google/connect",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: csrf }).toString(),
+      },
+      input.jar,
+    );
+    expect(connectStart.status).toBe(302);
+    const authUrl = new URL(connectStart.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
+    expect(authUrl.searchParams.get("access_type")).toBe("offline");
+    expect(authUrl.searchParams.get("prompt")).toBe("consent");
+    expect(authUrl.searchParams.get("scope")).toContain(TASKS_SCOPE);
+    expect(authUrl.searchParams.get("scope")).toContain(CALENDAR_SCOPE);
+
+    const idToken =
+      input.idTokenOverride ??
+      (await signer.signIdToken({
+        iss: "https://accounts.google.com",
+        aud: env.GOOGLE_CLIENT_ID,
+        sub: input.grantSub,
+        email: input.grantEmail,
+        email_verified: true,
+        nonce: input.nonceOverride ?? nonce,
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }));
+
+    mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: () =>
+          Response.json({
+            access_token: input.accessToken ?? "google-access-1",
+            expires_in: 3600,
+            refresh_token: input.refreshToken,
+            scope: input.scope ?? BOTH_SCOPES,
+            id_token: idToken,
+          }),
+      },
+      {
+        method: "GET",
+        url: JWKS_URL,
+        response: () => signer.jwksResponse(),
+      },
+    ]);
+
+    return req(
+      `/setup/google/callback?code=connect-code&state=${encodeURIComponent(state)}`,
+      {},
+      input.jar,
+    );
+  }
+
+  it("renders signed-out /setup page and enforces D1 migration constraints", async () => {
+    const res = await req("/setup");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const html = await res.text();
+    expect(html).toContain("Sign in with Google");
+    expect(html).toContain('href="/setup/signin"');
+    expect(html).not.toContain("/setup/google/connect");
+    expect(html).not.toContain("/setup/logout");
+
+    // Verify D1 schema constraints
+    await expect(
+      db
+        .prepare(
+          `INSERT INTO oauth_transactions (id, state_hash, kind, nonce_hash, expires_at, created_at)
+           VALUES ('bad', 'sh', 'invalid_kind', 'nh', '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+        )
+        .run(),
+    ).rejects.toThrow();
+  });
+
+  it("admits allowlisted owner, sets secure cookies, and resolves repeat sign-ins to the same userId", async () => {
+    const first = await signInUser({ sub: "sub-owner", email: "owner@example.com" });
+    expect(first.status).toBe(302);
+    expect(first.res.headers.get("Location")).toBe("/setup");
+
+    const setCookies = (
+      first.res.headers as Headers & { getSetCookie: () => string[] }
+    ).getSetCookie();
+    const sessionSetCookie = setCookies.find((c) => c.startsWith("setup_session="));
+    expect(sessionSetCookie).toContain("HttpOnly");
+    expect(sessionSetCookie).toContain("SameSite=Lax");
+    expect(sessionSetCookie).toContain("Secure");
+    expect(sessionSetCookie).toContain("Path=/setup");
+
+    const userRow1 = await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-owner")
+      .first<SetupUserRow>();
+    expect(userRow1).not.toBeNull();
+    expect(userRow1!.user_id).toMatch(/^usr_/);
+    expect(userRow1!.email).toBe("owner@example.com");
+
+    // Raw session token must not be stored in D1
+    const rawCookie = first.jar.get("setup_session")!;
+    const storedSession = await db
+      .prepare("SELECT * FROM sessions WHERE user_id = ?")
+      .bind(userRow1!.user_id)
+      .first<{ token_hash: string }>();
+    expect(storedSession!.token_hash).toBe(await sha256Hex(rawCookie));
+    expect(storedSession!.token_hash).not.toBe(rawCookie);
+
+    const setupHtml = await (await req("/setup", {}, first.jar)).text();
+    expect(setupHtml).toContain("owner@example.com");
+    expect(setupHtml).toContain("Not connected");
+    expect(setupHtml).toContain("Connect Google");
+
+    // Sign out
+    const logoutCsrf = extractCsrfToken(setupHtml, "/setup/logout");
+    const logoutRes = await req(
+      "/setup/logout",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: logoutCsrf }).toString(),
+      },
+      first.jar,
+    );
+    expect(logoutRes.status).toBe(302);
+    expect(first.jar.get("setup_session")).toBeUndefined();
+
+    // Repeat sign-in even with updated display email resolves to the exact same user_id
+    const second = await signInUser({ sub: "sub-owner", email: "owner-new@example.com" });
+    expect(second.status).toBe(302);
+    const userRow2 = await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-owner")
+      .first<SetupUserRow>();
+    expect(userRow2!.user_id).toBe(userRow1!.user_id);
+    expect(userRow2!.email).toBe("owner-new@example.com");
+  });
+
+  it("rejects non-allowlisted Google subjects in restricted mode (default and explicit)", async () => {
+    // Explicit restricted
+    const rejected1 = await signInUser({ sub: "sub-stranger", email: "stranger@example.com" });
+    expect(rejected1.status).toBe(403);
+    expect(rejected1.jar.get("setup_session")).toBeUndefined();
+    expect(
+      await db.prepare("SELECT COUNT(*) as cnt FROM users").first<{ cnt: number }>(),
+    ).toEqual({ cnt: 0 });
+
+    // Unset ENROLLMENT_MODE defaults to restricted
+    delete env.ENROLLMENT_MODE;
+    env.ALLOWED_GOOGLE_SUBS = "sub-alpha, sub-owner ";
+    const rejected2 = await signInUser({ sub: "sub-beta", email: "beta@example.com" });
+    expect(rejected2.status).toBe(403);
+
+    const admitted = await signInUser({ sub: "sub-alpha", email: "alpha@example.com" });
+    expect(admitted.status).toBe(302);
+  });
+
+  it("supports open enrollment with two independent fixture accounts and isolated connection status", async () => {
+    env.ENROLLMENT_MODE = "open";
+    env.ALLOWED_GOOGLE_SUBS = "";
+
+    const alice = await signInUser({ sub: "sub-alice", email: "alice@example.com" });
+    const bob = await signInUser({ sub: "sub-bob", email: "bob@example.com" });
+    expect(alice.status).toBe(302);
+    expect(bob.status).toBe(302);
+
+    const aliceUser = await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-alice")
+      .first<SetupUserRow>();
+    const bobUser = await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-bob")
+      .first<SetupUserRow>();
+    expect(aliceUser!.user_id).not.toBe(bobUser!.user_id);
+
+    // Alice connects Google Tasks and Calendar
+    const connectRes = await connectGoogleForUser({
+      jar: alice.jar,
+      grantSub: "sub-alice",
+      grantEmail: "alice@example.com",
+      refreshToken: "alice-refresh-1",
+      accessToken: "alice-access-1",
+    });
+    expect(connectRes.status).toBe(302);
+    expect(connectRes.headers.get("Location")).toBe("/setup?status=connected");
+
+    // Alice sees Connected + Reconnect Google
+    const aliceHtml = await (await req("/setup", {}, alice.jar)).text();
+    expect(aliceHtml).toContain("alice@example.com");
+    expect(aliceHtml).not.toContain("bob@example.com");
+    expect(aliceHtml).toContain("Connected");
+    expect(aliceHtml).toContain("Reconnect Google");
+
+    // Bob still sees Not connected + Connect Google and only his own account
+    const bobHtml = await (await req("/setup", {}, bob.jar)).text();
+    expect(bobHtml).toContain("bob@example.com");
+    expect(bobHtml).not.toContain("alice@example.com");
+    expect(bobHtml).toContain("Not connected");
+    expect(bobHtml).toContain("Connect Google");
+
+    // Verify per-user KV keys & health
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser!.user_id}`)).toBe("alice-refresh-1");
+    expect(await kv.get(`oauth:google:access_token:${aliceUser!.user_id}`)).toBe("alice-access-1");
+    expect(await kv.get(`oauth:google:refresh_token:${bobUser!.user_id}`)).toBeNull();
+    expect(await getGoogleAccessToken(env, aliceUser!.user_id)).toBe("alice-access-1");
+
+    const health = await (await req("/health")).json();
+    expect(health).toEqual({
+      status: "ok",
+      oauth_configured: true,
+      keep_configured: false,
+    });
+  });
+
+  it("blocks login CSRF, state replay, expired transactions, and invalid OIDC tokens", async () => {
+    // 1. Login CSRF: callback without setup_oauth_tx cookie
+    const jar = new CookieJar();
+    const start = await req("/setup/signin", {}, jar);
+    const authUrl = new URL(start.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
+
+    const fetchGuard = mockFetch([]);
+    const noCookieCallback = await req(
+      `/setup/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+    expect(noCookieCallback.status).toBe(400);
+    fetchGuard.assertCalls(0);
+
+    // 2. Tampered ID token signature
+    const badToken = await signer.signIdToken({
+      iss: "https://accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub: "sub-owner",
+      nonce,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+    const tampered = `${badToken.slice(0, -4)}AAAA`;
+    mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: Response.json({ access_token: "a", expires_in: 3600, id_token: tampered }),
+      },
+      { method: "GET", url: JWKS_URL, response: () => signer.jwksResponse() },
+    ]);
+    const badSigRes = await req(
+      `/setup/callback?code=c&state=${encodeURIComponent(state)}`,
+      {},
+      jar,
+    );
+    expect(badSigRes.status).toBe(400);
+
+    // 3. Replay of already-consumed state is rejected without calling Google
+    const replayGuard = mockFetch([]);
+    const replayRes = await req(
+      `/setup/callback?code=c&state=${encodeURIComponent(state)}`,
+      {},
+      jar,
+    );
+    expect(replayRes.status).toBe(400);
+    replayGuard.assertCalls(0);
+
+    // 4. Expired transaction (> 10 minutes) is rejected without calling Google
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const jar2 = new CookieJar();
+    const start2 = await req("/setup/signin", {}, jar2);
+    const state2 = new URL(start2.headers.get("Location")!).searchParams.get("state")!;
+    vi.advanceTimersByTime(601_000);
+    const expiredGuard = mockFetch([]);
+    const expiredRes = await req(
+      `/setup/callback?code=c&state=${encodeURIComponent(state2)}`,
+      {},
+      jar2,
+    );
+    expect(expiredRes.status).toBe(400);
+    expiredGuard.assertCalls(0);
+
+    // 5. Wrong audience / wrong nonce
+    vi.useRealTimers();
+    const jar3 = new CookieJar();
+    const start3 = await req("/setup/signin", {}, jar3);
+    const state3 = new URL(start3.headers.get("Location")!).searchParams.get("state")!;
+    const wrongAudToken = await signer.signIdToken({
+      iss: "https://accounts.google.com",
+      aud: "other-client-id",
+      sub: "sub-owner",
+      nonce: "wrong-nonce",
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+    mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: Response.json({ access_token: "a", expires_in: 3600, id_token: wrongAudToken }),
+      },
+      { method: "GET", url: JWKS_URL, response: () => signer.jwksResponse() },
+    ]);
+    const wrongAudRes = await req(
+      `/setup/callback?code=c&state=${encodeURIComponent(state3)}`,
+      {},
+      jar3,
+    );
+    expect(wrongAudRes.status).toBe(400);
+  });
+
+  it("enforces session binding, CSRF, sub match, and preserves existing grants on invalid consent callbacks", async () => {
+    env.ENROLLMENT_MODE = "open";
+
+    const alice = await signInUser({ sub: "sub-alice", email: "alice@example.com" });
+    const bob = await signInUser({ sub: "sub-bob", email: "bob@example.com" });
+    const aliceUser = (await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-alice")
+      .first<SetupUserRow>())!;
+
+    // Initial valid connection for Alice
+    const okConnect = await connectGoogleForUser({
+      jar: alice.jar,
+      grantSub: "sub-alice",
+      refreshToken: "alice-original-refresh",
+      accessToken: "alice-original-access",
+    });
+    expect(okConnect.status).toBe(302);
+    const initialUser = (await db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .bind(aliceUser.user_id)
+      .first<SetupUserRow>())!;
+    expect(initialUser.google_connected_at).not.toBeNull();
+
+    // Unauthenticated & bad CSRF checks
+    expect((await req("/setup/google/connect", { method: "POST" })).status).toBe(401);
+    expect((await req("/setup/logout", { method: "POST" })).status).toBe(401);
+    expect(
+      (
+        await req(
+          "/setup/google/connect",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ csrf_token: "wrong-csrf" }).toString(),
+          },
+          alice.jar,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await req(
+          "/setup/logout",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ csrf_token: "wrong-csrf" }).toString(),
+          },
+          alice.jar,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Mismatched Google sub during consent callback -> 403, leaves original grant intact
+    const mismatchedSubRes = await connectGoogleForUser({
+      jar: alice.jar,
+      grantSub: "sub-bob",
+      grantEmail: "bob@example.com",
+      refreshToken: "bob-refresh-should-not-save",
+      accessToken: "bob-access-should-not-save",
+    });
+    expect(mismatchedSubRes.status).toBe(403);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+    expect(await kv.get(`oauth:google:access_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-access",
+    );
+
+    // Partial scope (missing calendar.events) -> 400, leaves original grant intact
+    const missingScopeRes = await connectGoogleForUser({
+      jar: alice.jar,
+      grantSub: "sub-alice",
+      scope: `openid email ${TASKS_SCOPE}`,
+      refreshToken: "partial-refresh",
+      accessToken: "partial-access",
+    });
+    expect(missingScopeRes.status).toBe(400);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+
+    // Missing refresh_token -> 400, leaves original grant intact
+    const missingRefreshRes = await connectGoogleForUser({
+      jar: alice.jar,
+      grantSub: "sub-alice",
+      refreshToken: undefined,
+      accessToken: "new-access-ignored",
+    });
+    expect(missingRefreshRes.status).toBe(400);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+    expect(await kv.get(`oauth:google:access_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-access",
+    );
+
+    // Cross-session consent callback hijack attempt (Alice initiates, Bob submits callback)
+    const aliceHtml = await (await req("/setup", {}, alice.jar)).text();
+    const aliceCsrf = extractCsrfToken(aliceHtml, "/setup/google/connect");
+    const aliceConnectStart = await req(
+      "/setup/google/connect",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: aliceCsrf }).toString(),
+      },
+      alice.jar,
+    );
+    const aliceState = new URL(aliceConnectStart.headers.get("Location")!).searchParams.get(
+      "state",
+    )!;
+    const txCookie = alice.jar.get("setup_oauth_tx")!;
+    const crossSessionRes = await app.request(
+      `https://example.test/setup/google/callback?code=c&state=${encodeURIComponent(aliceState)}`,
+      {
+        headers: {
+          Cookie: `setup_session=${encodeURIComponent(bob.jar.get("setup_session")!)}; setup_oauth_tx=${encodeURIComponent(txCookie)}`,
+        },
+      },
+      env,
+    );
+    expect(crossSessionRes.status).toBe(400);
+
+    // Alice's original grant and timestamp are completely unchanged
+    const afterUser = (await db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .bind(aliceUser.user_id)
+      .first<SetupUserRow>())!;
+    expect(afterUser.google_connected_at).toBe(initialUser.google_connected_at);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+
+    // Expired consent callback leaves existing grant intact without exchanging code
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const aliceHtml2 = await (await req("/setup", {}, alice.jar)).text();
+    const aliceCsrf2 = extractCsrfToken(aliceHtml2, "/setup/google/connect");
+    const aliceConnectExp = await req(
+      "/setup/google/connect",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: aliceCsrf2 }).toString(),
+      },
+      alice.jar,
+    );
+    const aliceStateExp = new URL(aliceConnectExp.headers.get("Location")!).searchParams.get(
+      "state",
+    )!;
+    vi.advanceTimersByTime(601_000);
+    const expiredGuard = mockFetch([]);
+    const expiredConsentRes = await req(
+      `/setup/google/callback?code=c&state=${encodeURIComponent(aliceStateExp)}`,
+      {},
+      alice.jar,
+    );
+    expect(expiredConsentRes.status).toBe(400);
+    expiredGuard.assertCalls(0);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+    vi.useRealTimers();
+
+    // Unauthenticated consent callback returns 401 and leaves grant intact
+    expect(
+      (await req("/setup/google/callback?code=c&state=missing")).status,
+    ).toBe(401);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+
+    // Google error=access_denied on consent callback returns 400 and leaves grant intact
+    expect(
+      (await req("/setup/google/callback?error=access_denied", {}, alice.jar)).status,
+    ).toBe(400);
+    expect(await kv.get(`oauth:google:refresh_token:${aliceUser.user_id}`)).toBe(
+      "alice-original-refresh",
+    );
+  });
+
+  it("refreshes cached JWKS on key rotation and returns 503 if DB is unconfigured", async () => {
+    // Seed stale JWKS in KV cache
+    await kv.put(
+      "cache:google:oidc:jwks",
+      JSON.stringify({ keys: [{ kty: "RSA", kid: "old-kid", alg: "RS256", n: "abc", e: "AQAB" }] }),
+    );
+    const rotatedSigner = await createMockOidcSigner("kid-rotated");
+    const jar = new CookieJar();
+    const start = await req("/setup/signin", {}, jar);
+    const authUrl = new URL(start.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
+    const rotatedToken = await rotatedSigner.signIdToken({
+      iss: "accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub: "sub-owner",
+      email: "owner@example.com",
+      nonce,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+    const fetch = mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: Response.json({
+          access_token: "oidc-access",
+          expires_in: 3600,
+          id_token: rotatedToken,
+        }),
+      },
+      { method: "GET", url: JWKS_URL, response: () => rotatedSigner.jwksResponse() },
+    ]);
+
+    const res = await req(`/setup/callback?code=c&state=${encodeURIComponent(state)}`, {}, jar);
+    expect(res.status).toBe(302);
+    fetch.assertCalls(2);
+
+    // Missing DB returns 503 cleanly on /setup
+    const noDbEnv = { ...env, DB: undefined };
+    const noDbRes = await app.request("https://example.test/setup", {}, noDbEnv);
+    expect(noDbRes.status).toBe(503);
+  });
+
+  it("reconnecting updates tokens while keeping watch device credentials valid and escapes HTML", async () => {
+    const owner = await signInUser({
+      sub: "sub-owner",
+      email: '<script>alert("xss")</script>@example.com',
+    });
+    expect(owner.status).toBe(302);
+
+    const html = await (await req("/setup", {}, owner.jar)).text();
+    expect(html).not.toContain("<script>alert");
+    expect(html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;@example.com");
+
+    const user = (await db
+      .prepare("SELECT * FROM users WHERE google_sub = ?")
+      .bind("sub-owner")
+      .first<SetupUserRow>())!;
+
+    // Issue a watch API key bound to this userId
+    const keyRes = await req("/admin/keys", {
+      method: "POST",
+      headers: {
+        "X-Admin-Secret": "admin-secret",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ user_id: user.user_id, label: "Galaxy Watch Ultra" }),
+    });
+    expect(keyRes.status).toBe(201);
+    const { api_key } = (await keyRes.json()) as IssueApiKeyResponse;
+
+    // Connect Google initially
+    expect(
+      (
+        await connectGoogleForUser({
+          jar: owner.jar,
+          grantSub: "sub-owner",
+          refreshToken: "refresh-v1",
+          accessToken: "access-v1",
+        })
+      ).status,
+    ).toBe(302);
+
+    // Simulate lost/revoked KV grant while previously connected -> page offers Reconnect Google
+    await kv.delete(`oauth:google:refresh_token:${user.user_id}`);
+    const revokedHtml = await (await req("/setup", {}, owner.jar)).text();
+    expect(revokedHtml).toContain("Reconnect needed");
+    expect(revokedHtml).toContain("Reconnect Google");
+
+    // Reconnect Google
+    expect(
+      (
+        await connectGoogleForUser({
+          jar: owner.jar,
+          grantSub: "sub-owner",
+          refreshToken: "refresh-v2",
+          accessToken: "access-v2",
+        })
+      ).status,
+    ).toBe(302);
+    expect(await kv.get(`oauth:google:refresh_token:${user.user_id}`)).toBe("refresh-v2");
+    expect(await kv.get(`oauth:google:access_token:${user.user_id}`)).toBe("access-v2");
+
+    // Existing watch credential remains active and resolves to the same userId
+    const captureRes = await req("/v1/capture", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${api_key}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "550e8400-e29b-41d4-a716-446655440000",
+      },
+      body: JSON.stringify({
+        transcript: "   ",
+        recorded_at: "2026-12-16T10:00:00-05:00",
+        timezone: "America/New_York",
+        client_capture_id: "550e8400-e29b-41d4-a716-446655440000",
+      }),
+    });
+    // Reaches /v1/capture validation (400 empty_transcript), NOT 401 unauthorized
+    expect(captureRes.status).toBe(400);
+    const body = (await captureRes.json()) as { error: string };
+    expect(body.error).toBe("empty_transcript");
+  });
+});
