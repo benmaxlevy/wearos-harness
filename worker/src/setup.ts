@@ -8,22 +8,30 @@ import {
   timingSafeEqual,
 } from "./auth";
 import {
+  approvePairingAttemptAndCreateDevice,
   consumeOAuthTransaction,
+  consumeRateLimit,
   createOAuthTransaction,
   createSession,
   deleteSession,
   getActiveSession,
+  listDevicesByUserId,
   recordUserGoogleConnection,
+  revokeDeviceForUser,
   upsertUserByGoogleSub,
 } from "./db";
 import { OidcVerificationError, verifyGoogleIdToken } from "./oidc";
+import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
+import type { DeviceRow } from "./types/pairing";
 import type {
   GoogleConnectionStatus,
+  SetupDeviceView,
   SetupNotice,
   SetupPageViewModel,
   SetupSessionWithUser,
 } from "./types/setup";
+import { randomToken } from "./utils/base64";
 import { UpstreamError } from "./utils/http";
 
 type App = { Bindings: Env; Variables: AppVariables };
@@ -32,21 +40,16 @@ const SESSION_COOKIE = "setup_session";
 const OAUTH_TX_COOKIE = "setup_oauth_tx";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const OAUTH_TX_TTL_SECONDS = 600;
+const PAIRING_LINK_RATE_LIMIT = 10;
 const TASKS_SCOPE = GOOGLE_OAUTH_SCOPES[0];
 const CALENDAR_SCOPE = GOOGLE_OAUTH_SCOPES[1];
 
 const STATUS_NOTICES: Record<string, SetupNotice> = {
   connected: { kind: "success", message: "Google Tasks and Calendar connected." },
   signed_out: { kind: "success", message: "Signed out." },
+  linked: { kind: "success", message: "Watch linked." },
+  removed: { kind: "success", message: "Watch removed." },
 };
-
-function randomToken(byteLength = 32): string {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 
 function escapeHtml(value: string): string {
   return value
@@ -156,26 +159,37 @@ async function resolveSession(c: Context<App>): Promise<{
   return { session, hadSessionCookie: true };
 }
 
-async function readCsrfToken(c: Context<App>): Promise<string | null> {
-  const headerToken = c.req.header("X-CSRF-Token");
-  if (headerToken) return headerToken;
+async function readFormFields(c: Context<App>): Promise<Record<string, string>> {
   const contentType = (c.req.header("Content-Type") ?? "")
     .split(";", 1)[0]
     ?.trim()
     .toLowerCase();
   if (
-    contentType === "application/x-www-form-urlencoded" ||
-    contentType === "multipart/form-data"
+    contentType !== "application/x-www-form-urlencoded" &&
+    contentType !== "multipart/form-data"
   ) {
-    try {
-      const body = await c.req.parseBody();
-      const value = body["csrf_token"];
-      return typeof value === "string" ? value : null;
-    } catch {
-      return null;
-    }
+    return {};
   }
-  return null;
+  try {
+    const body = await c.req.parseBody();
+    const fields: Record<string, string> = {};
+    for (const [key, value] of Object.entries(body)) {
+      if (typeof value === "string") {
+        fields[key] = value;
+      }
+    }
+    return fields;
+  } catch {
+    return {};
+  }
+}
+
+async function readCsrfToken(c: Context<App>, fields?: Record<string, string>): Promise<string | null> {
+  const headerToken = c.req.header("X-CSRF-Token");
+  if (headerToken) return headerToken;
+  const parsed = fields ?? (await readFormFields(c));
+  const value = parsed["csrf_token"];
+  return typeof value === "string" ? value : null;
 }
 
 async function getConnectionStatus(
@@ -207,6 +221,41 @@ async function getConnectionStatus(
   };
 }
 
+function toDeviceView(row: DeviceRow): SetupDeviceView {
+  return {
+    id: row.id,
+    label: row.label,
+    createdAt: row.created_at,
+    linkedAt: row.linked_at,
+    revokedAt: row.revoked_at,
+    active: row.revoked_at === null,
+  };
+}
+
+async function buildSignedInViewModel(
+  env: Env,
+  db: D1Database,
+  session: SetupSessionWithUser,
+  notice?: SetupNotice,
+): Promise<Extract<SetupPageViewModel, { signedIn: true }>> {
+  const [status, deviceRows] = await Promise.all([
+    getConnectionStatus(env, session),
+    listDevicesByUserId(db, session.user_id),
+  ]);
+  return {
+    signedIn: true,
+    user: {
+      userId: session.user_id,
+      email: session.email,
+      maskedSub: maskGoogleSub(session.google_sub),
+    },
+    status,
+    devices: deviceRows.map(toDeviceView),
+    csrfToken: session.csrf_token,
+    notice,
+  };
+}
+
 function renderStatusBadge(connected: boolean, wasPreviouslyConnected: boolean): string {
   if (connected) {
     return '<span class="badge badge-ok">Connected</span>';
@@ -215,6 +264,68 @@ function renderStatusBadge(connected: boolean, wasPreviouslyConnected: boolean):
     return '<span class="badge badge-warn">Reconnect needed</span>';
   }
   return '<span class="badge badge-muted">Not connected</span>';
+}
+
+function renderDeviceBadge(device: SetupDeviceView): string {
+  if (!device.active) {
+    return '<span class="badge badge-muted">Removed</span>';
+  }
+  if (device.linkedAt) {
+    return '<span class="badge badge-ok">Linked</span>';
+  }
+  return '<span class="badge badge-warn">Pending watch</span>';
+}
+
+function renderDevicesSectionHtml(devices: SetupDeviceView[], csrfToken: string): string {
+  const listHtml =
+    devices.length === 0
+      ? '<p class="muted">No watches linked yet.</p>'
+      : `<ul class="device-list">${devices
+          .map((device) => {
+            const timestamp = device.revokedAt
+              ? `Removed ${escapeHtml(device.revokedAt)}`
+              : device.linkedAt
+                ? `Linked ${escapeHtml(device.linkedAt)}`
+                : `Approved ${escapeHtml(device.createdAt)}`;
+            const removeForm = device.active
+              ? `<form method="post" action="/setup/devices/${encodeURIComponent(device.id)}/remove" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
+                  <button type="submit" class="btn btn-danger">Remove</button>
+                </form>`
+              : "";
+            return `
+              <li class="device-row">
+                <div>
+                  <div class="device-title">${escapeHtml(device.label)} ${renderDeviceBadge(device)}</div>
+                  <div class="meta">${timestamp}</div>
+                </div>
+                ${removeForm}
+              </li>`;
+          })
+          .join("")}</ul>`;
+
+  return `
+    <section class="card">
+      <h2>Link watch</h2>
+      <p class="muted">Enter the pairing code displayed on your watch.</p>
+      <form method="post" action="/setup/devices/link" class="stack-form">
+        <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
+        <label class="field">
+          <span>Pairing code</span>
+          <input type="text" name="code" placeholder="ABCD-2345" autocomplete="off" required />
+        </label>
+        <label class="field">
+          <span>Watch name (optional)</span>
+          <input type="text" name="label" placeholder="Galaxy Watch Ultra" maxlength="64" />
+        </label>
+        <button type="submit" class="btn btn-primary">Link watch</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>Watches</h2>
+      ${listHtml}
+    </section>
+  `;
 }
 
 function renderSetupPageHtml(model: SetupPageViewModel): string {
@@ -261,6 +372,7 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
               <button type="submit" class="btn btn-primary">${escapeHtml(connectLabel)}</button>
             </form>
           </section>
+          ${renderDevicesSectionHtml(model.devices, model.csrfToken)}
         `;
       })()
     : `
@@ -286,11 +398,12 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
     .subtitle { color: #94a3b8; margin: 0 0 20px; font-size: 0.95rem; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
     .muted { color: #94a3b8; font-size: 0.9rem; }
-    .meta { color: #94a3b8; font-size: 0.85rem; margin: 10px 0 0; }
+    .meta { color: #94a3b8; font-size: 0.85rem; margin: 6px 0 0; }
     .account-line { margin: 0 0 14px; word-break: break-word; }
-    .status-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-    .status-list li { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #334155; }
-    .status-list li:last-child { border-bottom: none; }
+    .status-list, .device-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+    .status-list li, .device-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid #334155; }
+    .status-list li:last-child, .device-row:last-child { border-bottom: none; }
+    .device-title { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge { padding: 3px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
     .badge-ok { background: #14532d; color: #86efac; }
     .badge-warn { background: #78350f; color: #fde68a; }
@@ -298,6 +411,10 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
     .btn { display: inline-block; padding: 10px 16px; border-radius: 8px; border: none; font-size: 0.95rem; font-weight: 600; cursor: pointer; text-decoration: none; }
     .btn-primary { background: #2563eb; color: #ffffff; }
     .btn-secondary { background: #334155; color: #f8fafc; }
+    .btn-danger { background: #991b1b; color: #fee2e2; padding: 7px 12px; font-size: 0.85rem; }
+    .stack-form { display: grid; gap: 12px; margin-top: 12px; }
+    .field { display: grid; gap: 6px; font-size: 0.9rem; }
+    .field input { padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
     .action-form { margin-top: 16px; }
     .inline-form { margin: 0; }
     .notice { padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.92rem; }
@@ -308,7 +425,7 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
 <body>
   <main class="container">
     <h1>Wear OS Capture Setup</h1>
-    <p class="subtitle">Manage your Google account and Tasks/Calendar access.</p>
+    <p class="subtitle">Manage your Google account, Tasks/Calendar access, and linked watches.</p>
     ${noticeHtml}
     ${bodyContent}
   </main>
@@ -316,7 +433,11 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
 </html>`;
 }
 
-function renderErrorHtml(c: Context<App>, status: 400 | 401 | 403 | 502 | 503, message: string): Response {
+function renderErrorHtml(
+  c: Context<App>,
+  status: 400 | 401 | 403 | 404 | 429 | 502 | 503,
+  message: string,
+): Response {
   applySecurityHeaders(c);
   const html = `<!doctype html>
 <html lang="en">
@@ -387,7 +508,7 @@ async function beginOAuthTransaction(
   return c.redirect(authUrl.toString(), 302);
 }
 
-/** Serves `GET /setup` with Google sign-in or per-user Tasks/Calendar connection status. */
+/** Serves `GET /setup` with Google sign-in, Tasks/Calendar status, and watch management. */
 export async function handleSetupPage(c: Context<App>): Promise<Response> {
   applySecurityHeaders(c);
   if (!c.env.DB) {
@@ -403,20 +524,8 @@ export async function handleSetupPage(c: Context<App>): Promise<Response> {
     return c.html(renderSetupPageHtml({ signedIn: false, notice }));
   }
 
-  const status = await getConnectionStatus(c.env, session);
-  return c.html(
-    renderSetupPageHtml({
-      signedIn: true,
-      user: {
-        userId: session.user_id,
-        email: session.email,
-        maskedSub: maskGoogleSub(session.google_sub),
-      },
-      status,
-      csrfToken: session.csrf_token,
-      notice,
-    }),
-  );
+  const viewModel = await buildSignedInViewModel(c.env, c.env.DB, session, notice);
+  return c.html(renderSetupPageHtml(viewModel));
 }
 
 /** Initiates OIDC sign-in via `GET /setup/signin`. */
@@ -650,6 +759,111 @@ export async function handleSetupGoogleCallback(c: Context<App>): Promise<Respon
   });
 
   return c.redirect("/setup?status=connected", 302);
+}
+
+/** Approves a pending watch pairing code via `POST /setup/devices/link`. */
+export async function handleSetupLinkDevice(c: Context<App>): Promise<Response> {
+  applySecurityHeaders(c);
+  const db = c.env.DB;
+  if (!db) {
+    return renderErrorHtml(c, 503, "Setup database is not configured.");
+  }
+
+  const { session, hadSessionCookie } = await resolveSession(c);
+  if (!session) {
+    if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
+    return renderErrorHtml(c, 401, "Sign in before linking a watch.");
+  }
+
+  const fields = await readFormFields(c);
+  const submittedCsrf = await readCsrfToken(c, fields);
+  if (!submittedCsrf || !timingSafeEqual(submittedCsrf, session.csrf_token)) {
+    return renderErrorHtml(c, 403, "Invalid CSRF token.");
+  }
+
+  const nowMs = Date.now();
+  const rate = await consumeRateLimit(db, {
+    bucketKey: `pairing_link:${session.user_id}`,
+    limit: PAIRING_LINK_RATE_LIMIT,
+    windowMs: PAIRING_RATE_WINDOW_MS,
+    nowMs,
+  });
+  if (!rate.allowed) {
+    const viewModel = await buildSignedInViewModel(c.env, db, session, {
+      kind: "error",
+      message: "Too many link attempts. Please wait a few minutes and try again.",
+    });
+    return c.html(renderSetupPageHtml(viewModel), 429);
+  }
+
+  const normalizedCode = normalizePairingCode(fields["code"] ?? "");
+  if (!/^[A-Z0-9]{8}$/.test(normalizedCode)) {
+    const viewModel = await buildSignedInViewModel(c.env, db, session, {
+      kind: "error",
+      message: "Enter the 8-character pairing code shown on your watch.",
+    });
+    return c.html(renderSetupPageHtml(viewModel), 400);
+  }
+
+  const labelOverride = (fields["label"] ?? "").trim().slice(0, 64);
+  const result = await approvePairingAttemptAndCreateDevice(db, {
+    codeHash: await sha256Hex(normalizedCode),
+    userId: session.user_id,
+    deviceId: `dev_${crypto.randomUUID()}`,
+    labelOverride,
+    nowIso: new Date(nowMs).toISOString(),
+  });
+
+  if (!result.approved) {
+    const status = result.reason === "already_used" ? 409 : 400;
+    const message =
+      result.reason === "already_used"
+        ? "That pairing code has already been used."
+        : "Invalid or expired pairing code.";
+    const viewModel = await buildSignedInViewModel(c.env, db, session, {
+      kind: "error",
+      message,
+    });
+    return c.html(renderSetupPageHtml(viewModel), status);
+  }
+
+  return c.redirect("/setup?status=linked", 302);
+}
+
+/** Revokes an active watch owned by the signed-in user via `POST /setup/devices/:deviceId/remove`. */
+export async function handleSetupRemoveDevice(c: Context<App>): Promise<Response> {
+  applySecurityHeaders(c);
+  const db = c.env.DB;
+  if (!db) {
+    return renderErrorHtml(c, 503, "Setup database is not configured.");
+  }
+
+  const { session, hadSessionCookie } = await resolveSession(c);
+  if (!session) {
+    if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
+    return renderErrorHtml(c, 401, "Sign in before removing a watch.");
+  }
+
+  const submittedCsrf = await readCsrfToken(c);
+  if (!submittedCsrf || !timingSafeEqual(submittedCsrf, session.csrf_token)) {
+    return renderErrorHtml(c, 403, "Invalid CSRF token.");
+  }
+
+  const deviceId = c.req.param("deviceId")?.trim();
+  if (!deviceId) {
+    return renderErrorHtml(c, 400, "Missing device identifier.");
+  }
+
+  const revoked = await revokeDeviceForUser(db, {
+    deviceId,
+    userId: session.user_id,
+    nowIso: new Date().toISOString(),
+  });
+  if (!revoked) {
+    return renderErrorHtml(c, 404, "Watch not found.");
+  }
+
+  return c.redirect("/setup?status=removed", 302);
 }
 
 /** Signs out the current browser session via `POST /setup/logout`. */

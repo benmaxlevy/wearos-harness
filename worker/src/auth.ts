@@ -2,6 +2,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import type { Env, AppVariables } from "./types/env";
 import type { ApiKeyRecord, OAuthStateRecord, GoogleTokenResponse, IssueApiKeyResponse } from "./types/auth";
 import type { HealthResponse } from "./types/capture";
+import { getDeviceAuthByTokenHash } from "./db";
 import { fetchJson, UpstreamError } from "./utils/http";
 export const GOOGLE_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/tasks",
@@ -25,7 +26,17 @@ const validSecret = (secret: string | undefined, env: Env) => !!secret && !!env.
 export const requireWatchAuth: MiddlewareHandler<App> = async (c, next) => {
   const token = /^Bearer ([^\s]+)$/i.exec(c.req.header("Authorization") ?? "")?.[1];
   if (!token) return unauthorized(c);
-  const record = await c.env.PIPELINE_KV.get<ApiKeyRecord>(`apikey:${await sha256Hex(token)}`, "json");
+  const tokenHash = await sha256Hex(token);
+  if (c.env.DB) {
+    const device = await getDeviceAuthByTokenHash(c.env.DB, tokenHash);
+    if (device) {
+      if (device.revoked_at !== null || !device.user_id) return unauthorized(c);
+      c.set("userId", device.user_id);
+      await next();
+      return;
+    }
+  }
+  const record = await c.env.PIPELINE_KV.get<ApiKeyRecord>(`apikey:${tokenHash}`, "json");
   if (!record || record.active !== true || typeof record.userId !== "string" || !record.userId) return unauthorized(c);
   c.set("userId", record.userId);
   await next();

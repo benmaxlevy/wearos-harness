@@ -424,7 +424,7 @@ The first release is for the owner. Build and test the account and device bounda
 
 ### `WKR-015` — Worker Pairing and Device Management
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-014`
 - Add short-lived pairing attempts with a displayed code and a separate polling secret. Rate-limit starts and approval attempts, and make approval and credential issuance safe under concurrent requests. Add **Link watch**, a device list, and **Remove** to the setup page. Use the device's credential hash to resolve the account for `/v1/*`.
 - Expired codes and invalid polling secrets cannot issue a credential. Concurrent approval and a retried delivery produce one device credential for one account. A user can link multiple watches and revoke one without affecting the others. A second account cannot view or remove those devices or use its own key to Undo the first account's captures.

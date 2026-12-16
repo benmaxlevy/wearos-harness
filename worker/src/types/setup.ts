@@ -85,6 +85,15 @@ export type GoogleConnectionStatus = {
   scopes: string[];
 };
 
+export type SetupDeviceView = {
+  id: string;
+  label: string;
+  createdAt: string;
+  linkedAt: string | null;
+  revokedAt: string | null;
+  active: boolean;
+};
+
 export type SetupNotice = {
   kind: "success" | "error";
   message: string;
@@ -103,6 +112,7 @@ export type SetupPageViewModel =
         maskedSub: string;
       };
       status: GoogleConnectionStatus;
+      devices: SetupDeviceView[];
       csrfToken: string;
       notice?: SetupNotice;
     };

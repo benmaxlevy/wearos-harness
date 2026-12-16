@@ -10,11 +10,14 @@ import {
   requireWatchAuth,
   sha256Hex,
 } from "./auth";
+import { handlePairingPoll, handlePairingStart } from "./pairing";
 import {
   handleSetupGoogleCallback,
   handleSetupGoogleConnect,
+  handleSetupLinkDevice,
   handleSetupLogout,
   handleSetupPage,
+  handleSetupRemoveDevice,
   handleSetupSignIn,
   handleSetupSignInCallback,
 } from "./setup";
@@ -80,11 +83,15 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/admin/keys", handleIssueApiKey);
 app.get("/auth/login", handleAuthLogin);
 app.get("/auth/callback", handleAuthCallback);
+app.post("/pairing/start", handlePairingStart);
+app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
 app.get("/setup/signin", handleSetupSignIn);
 app.get("/setup/callback", handleSetupSignInCallback);
 app.post("/setup/google/connect", handleSetupGoogleConnect);
 app.get("/setup/google/callback", handleSetupGoogleCallback);
+app.post("/setup/devices/link", handleSetupLinkDevice);
+app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);
 app.use("/v1/*", requireWatchAuth);
 app.post("/v1/capture", async (c) => {

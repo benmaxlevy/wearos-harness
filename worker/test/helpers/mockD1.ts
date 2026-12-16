@@ -1,8 +1,11 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { Miniflare } from "miniflare";
 
-const MIGRATION_PATH = new URL("../../migrations/0001_setup_auth.sql", import.meta.url);
-const MIGRATION_SQL = readFileSync(MIGRATION_PATH, "utf8");
+const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
+const MIGRATION_SQLS = readdirSync(MIGRATIONS_DIR)
+  .filter((name) => name.endsWith(".sql"))
+  .sort()
+  .map((name) => readFileSync(new URL(name, MIGRATIONS_DIR), "utf8"));
 
 export async function createMockD1(): Promise<{
   db: D1Database;
@@ -33,11 +36,14 @@ export async function createMockD1(): Promise<{
 
   try {
     const db = (await mf.getD1Database("DB")) as unknown as D1Database;
-    const statements = MIGRATION_SQL.split(";")
-      .map((stmt) => stmt.trim())
-      .filter(Boolean);
-    for (const stmt of statements) {
-      await db.prepare(stmt).run();
+    for (const sql of MIGRATION_SQLS) {
+      const statements = sql
+        .split(";")
+        .map((stmt) => stmt.trim())
+        .filter(Boolean);
+      for (const stmt of statements) {
+        await db.prepare(stmt).run();
+      }
     }
     return {
       db,
