@@ -76,7 +76,7 @@ The Orchestrator **must reject** any submission that violates these rules:
    - **Base64 rule:** Audio buffers must be encoded in **8 KB chunks** (`src/utils/base64.ts`). Never use `String.fromCharCode(...new Uint8Array(buf))`.
    - **Multi-User-Ready Plain KV Auth & Namespacing:**
      - Issued Watch API keys are stored in `PIPELINE_KV` by SHA-256 hash: `apikey:<sha256(apiKey)>` -> `{ userId, label, active, createdAt }`. Never store plaintext API keys in KV.
-     - Per-user OAuth tokens and state are namespaced by `userId` in `PIPELINE_KV`: `oauth:google:refresh_token:<userId>`, `oauth:google:access_token:<userId>`, `cache:gtasks:lists:<userId>`, `idem:<userId>:<client_capture_id>`, and `undo:<userId>:<capture_id>`.
+     - Per-user OAuth tokens and state are namespaced by `userId` in `PIPELINE_KV`: `oauth:google:refresh_token:<userId>`, `oauth:google:access_token:<userId>`, `cache:gtasks:mcp:lists:<userId>`, `idem:<userId>:<client_capture_id>`, and `undo:<userId>:<capture_id>`.
      - Static secrets (`AUTH_SETUP_SECRET`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `KEEP_BRIDGE_TOKEN`) live in Worker Secrets / `.dev.vars`.
    - **Bounded loop:** Hard cap of **3 Gemini turns** per capture request.
 4. **Testing Policy (Local PC, Zero Live Calls):**
@@ -122,14 +122,14 @@ The Orchestrator **must reject** any submission that violates these rules:
    git worktree add .worktrees/<TICKET-ID> -b feat/<TICKET-ID> master
    ```
 3. **Subagent Dispatch:**
-   - Pass the Subagent Prompt Template (Section 6) with the exact ticket block and relevant `src/types/` paths.
+   - Pass the Subagent Prompt Template (Section 7) with the exact ticket block and relevant `src/types/` paths.
 4. **Verification Gate (Run by Orchestrator inside `.worktrees/<TICKET-ID>`):**
    ```bash
    cd .worktrees/<TICKET-ID>/worker
    npm run typecheck
    npm test
    ```
-   - Inspect `git diff master...feat/<TICKET-ID>` against the Review Checklist (Section 7).
+   - Inspect `git diff master...feat/<TICKET-ID>` against the Review Checklist (Section 8).
 5. **Feedback Loop (Max 3 Attempts):**
    - If any gate or checklist item fails, reply to the subagent with:
      - The exact failing command/test output or diff line.
@@ -158,10 +158,19 @@ The Orchestrator **must reject** any submission that violates these rules:
 | **Wave 5** | `WKR-009` | `WKR-005`, `WKR-006`, `WKR-007`, `WKR-008` | Bounded 3-turn Gemini loop & parallel tool dispatcher |
 | **Wave 6** | `WKR-010` | `WKR-004`, `WKR-009` | Router wiring, `/admin/keys`, `/v1/capture`, idempotency, snapshot `DELETE` undo |
 | **Wave 7** | `WKR-011` | `WKR-010` | Full mocked E2E acceptance test suite (incl. multi-user isolation) |
+| **Wave 8** | `WKR-012` | `WKR-011` | Google Tasks and Calendar MCP, approvals, and backwards-compatible Undo |
 
 ---
 
-## 6. Subagent Prompt Template
+## 6. Google MCP migration review
+
+- Verify discovery and execution separately in the mock requests. Both Google endpoints use `tools/list` and `tools/call` with the documented Streamable HTTP headers, stateless client metadata, JSON-RPC correlation, and JSON/SSE parsing. Verify that new Google tools do not add Gemini commands, and that Keep still uses the bridge.
+- Review midnight UTC and DST cases against the original `recorded_at` and IANA `timezone`. Tasks set the actual scheduled fields and use a separate deadline. Calendar sends the capture's local start/end and supports an explicit popup.
+- Check lookup evidence before updates and deletes. Confirm Google's write before recording success. Show approval as pending and verify that the decision replays the exact saved Google call, with no second write on an ordinary retry. Treat an unknown write outcome as a separate state.
+- Check Undo with MCP and pre-migration REST records. Verify Task schedule and Calendar reminder restoration, Task undelete, Calendar recreation, and pending approvals during capture and Undo.
+- Run `npm run typecheck` and `npm test` from `worker/` before local integration. [Set up Google OAuth and run the local Postman walkthrough](design-doc.md#6-local-google-oauth-and-postman-verification). Track the live Google account and Galaxy Watch checks separately.
+
+## 7. Subagent Prompt Template
 
 ```markdown
 You are a 6.1 Terra Subagent working in an isolated git worktree: `.worktrees/<TICKET-ID>` (branch `feat/<TICKET-ID>`).
@@ -187,7 +196,7 @@ Report back with:
 
 ---
 
-## 7. Orchestrator Review Checklist
+## 8. Orchestrator Review Checklist
 
 Before merging any ticket to `master`, verify all 6 items:
 - [ ] `npm run typecheck` exits `0` with zero errors.

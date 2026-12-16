@@ -36,4 +36,4 @@ export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }
   | { kind: "text"; transcript: string }
 ) & { recordedAt: string; timezone: string };
-export type AgentResult = AgentFinalSummary & { actions: CaptureAction[]; undoEntries: UndoEntry[] };
+export type AgentResult = AgentFinalSummary & { actions: CaptureAction[]; undoEntries: UndoEntry[]; failure?: unknown };

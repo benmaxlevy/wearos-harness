@@ -5,7 +5,7 @@ export class UpstreamError extends Error {
   }
 }
 
-async function checkedFetch(
+export async function checkedFetch(
   url: string,
   init: RequestInit | undefined,
   service: string,

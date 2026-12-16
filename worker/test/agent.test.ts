@@ -8,7 +8,6 @@ vi.mock("../src/auth", () => ({
   getGoogleAccessToken: vi.fn().mockResolvedValue("token"),
 }));
 vi.mock("../src/sinks/googleTasks", () => ({
-  resolveTaskListId: vi.fn(),
   listTasks: vi.fn(),
   createTask: vi.fn(),
   updateTask: vi.fn(),
@@ -139,7 +138,7 @@ describe("capture agent", () => {
       (await runCaptureAgent(env, "u", { ...input, transcript: " " })).status,
     ).toBe("empty_transcript");
   });
-  it("starts independent calls together and caps turns", async () => {
+  it("uses up to three Gemini turns", async () => {
     const fetchMock = vi
       .fn()
       .mockImplementation(() =>
@@ -148,18 +147,8 @@ describe("capture agent", () => {
         ),
       );
     vi.stubGlobal("fetch", fetchMock);
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    vi.mocked(tasks.listTasks).mockImplementation(async () => {
-      await gate;
-      return [];
-    });
-    vi.mocked(keep.searchNotes).mockImplementation(async () => {
-      release();
-      return [];
-    });
+    vi.mocked(tasks.listTasks).mockResolvedValue([]);
+    vi.mocked(keep.searchNotes).mockResolvedValue([]);
     await runCaptureAgent(env, "u", input);
     expect(keep.searchNotes).toHaveBeenCalledTimes(3);
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -263,24 +252,5 @@ describe("capture agent", () => {
       status: 502,
     });
   });
-  it("warms task lists before parallel task dispatch", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValue(
-          reply(
-            call("create_task", { title: "one", list_name: "x" }),
-            call("create_task", { title: "two", list_name: "x" }),
-          ),
-        ),
-    );
-    vi.mocked(tasks.resolveTaskListId).mockResolvedValue("l");
-    vi.mocked(tasks.createTask).mockImplementation(async () => {
-      expect(tasks.resolveTaskListId).toHaveBeenCalledOnce();
-      return mutation;
-    });
-    await runCaptureAgent(env, "u", input);
-    expect(tasks.createTask).toHaveBeenCalledTimes(2);
-  });
+
 });

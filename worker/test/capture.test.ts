@@ -203,10 +203,8 @@ it("rejects an in-flight duplicate and serves its later retry from cache", async
 });
 
 it.each(["undo", "idem"])(
-  "compensates mutations when %s persistence fails",
+  "retries capture result storage when %s persistence fails",
   async (failedKey) => {
-    const undo = await import("../src/undo");
-    const revert = vi.spyOn(undo, "revertEntries").mockResolvedValue();
     const entries = [
       {
         domain: "tasks" as const,
@@ -226,15 +224,19 @@ it.each(["undo", "idem"])(
       display_subtitle: "ok",
     });
     const originalPut = env.PIPELINE_KV.put.bind(env.PIPELINE_KV);
+    let fail = true;
     vi.spyOn(env.PIPELINE_KV, "put").mockImplementation(
       async (key, value, options) => {
-        if (key.startsWith(`${failedKey}:`)) throw new Error("storage secret");
+        if (fail && key.startsWith(`${failedKey}:`)) {
+          fail = false;
+          throw new Error("storage secret");
+        }
         return originalPut(key, value, options);
       },
     );
     const response = await post();
     expect(response.status).toBe(502);
-    expect(revert).toHaveBeenCalledWith(env, "alice", entries);
+    expect((await post()).status).toBe(201);
     expect(JSON.stringify(await response.json())).not.toContain(
       "storage secret",
     );

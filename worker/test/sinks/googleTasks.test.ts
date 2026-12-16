@@ -1,89 +1,71 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { createTask, listTasks, updateTask, revertTaskEntry } from "../../src/sinks/googleTasks";
 import type { Env } from "../../src/types/env";
-import { createTask, deleteTask, formatTaskDueAndNotes, listTasks, resolveTaskListId, revertTaskEntry, updateTask } from "../../src/sinks/googleTasks";
 import { mockFetch } from "../helpers/mockFetch";
 import { mockKv } from "../helpers/mockKv";
+import { mockMcp } from "../helpers/mockMcp";
 
-const base = "https://tasks.googleapis.com/tasks/v1";
-const listsUrl = `${base}/users/@me/lists`;
-const tasksUrl = `${base}/lists/l1/tasks`;
-const taskUrl = `${tasksUrl}/t1`;
-const json = (value: unknown) => Response.json(value);
-let kv: KVNamespace;
-let env: Env;
+const zone = "America/New_York";
+const recorded = "2026-12-16T00:10:00Z";
 
-beforeEach(async () => {
-  kv = mockKv();
-  env = { PIPELINE_KV: kv, DEFAULT_TASKS_LIST: "My Tasks" } as Env;
-  await kv.put("oauth:google:access_token:alice", "alice-token");
-  await kv.put("oauth:google:access_token:bob", "bob-token");
+async function testEnv() {
+  const env = { PIPELINE_KV: mockKv(), DEFAULT_TASKS_LIST: "My Tasks" } as Env;
+  await env.PIPELINE_KV.put("oauth:google:access_token:alice", "token");
+  return env;
+}
+afterEach(() => vi.unstubAllGlobals());
+
+it("uses the recording's local date even near midnight UTC and ignores cached REST IDs", async () => {
+  const env = await testEnv();
+  await env.PIPELINE_KV.put("cache:gtasks:lists:alice", JSON.stringify([{ id: "rest-list", title: "My Tasks" }]));
+  const seen = vi.fn();
+  const mock = mockFetch([mockMcp("tasks", ({ params }) => {
+    seen(params.name, params.arguments);
+    if (params.name === "list_task_lists") return { taskLists: [{ id: "~default", title: "My Tasks" }] };
+    return { id: "mcp-task", ...params.arguments };
+  })]);
+  const result = await createTask(env, "alice", {
+    title: "Trash", scheduled_iso: "tomorrowT19:00:00", due_iso: "2026-12-18", notes: "Use the blue bin",
+  }, recorded, zone);
+  expect(seen).toHaveBeenLastCalledWith("create_task", {
+    taskListId: "~default", title: "Trash", description: "Use the blue bin",
+    scheduledDate: "2026-12-16", scheduledTime: "19:00:00", timeZone: zone, deadlineDate: "2026-12-18",
+  });
+  expect(result.undoEntry).toMatchObject({ backend: "mcp", external_id: "mcp-task", container_id: "~default" });
+  expect(await env.PIPELINE_KV.get("cache:gtasks:mcp:lists:alice", "json")).toEqual([
+    { backend: "mcp", id: "~default", title: "My Tasks" },
+  ]);
+  mock.assertCalls(3);
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-describe("Google Tasks sink", () => {
-  it("caches lists for 900 seconds independently for each user", async () => {
-    vi.useFakeTimers();
-    const put = vi.spyOn(kv, "put");
-    const fetch = mockFetch([{ method: "GET", url: listsUrl, response: request => json({ items: [{ id: request.headers.get("Authorization") === "Bearer a" ? "a" : "b", title: "My Tasks" }] }) }]);
-    expect(await resolveTaskListId(env, "alice", "a", "MY TASKS")).toBe("a");
-    expect(await resolveTaskListId(env, "alice", "a")).toBe("a");
-    expect(await resolveTaskListId(env, "alice", "a", "missing")).toBe("a");
-    expect(await resolveTaskListId(env, "bob", "b")).toBe("b");
-    expect(put).toHaveBeenCalledWith("cache:gtasks:lists:alice", JSON.stringify([{ id: "a", title: "My Tasks" }]), { expirationTtl: 900 });
-    fetch.assertCalls(2);
-    vi.advanceTimersByTime(900_000);
-    await resolveTaskListId(env, "alice", "a");
-    fetch.assertCalls(3);
-  });
+it("filters across pages and respects completed tasks", async () => {
+  const env = await testEnv();
+  mockFetch([mockMcp("tasks", ({ params }) => {
+    expect(params.arguments.filter).toEqual({ state: "UNCOMPLETED" });
+    return params.arguments.pageToken ?
+      { tasks: [{ id: "3", title: "Get milk", taskListId: "list" }] } :
+      { tasks: [{ id: "1", title: "Get bread" }, { id: "2", title: "Get milk", completed: true }], nextPageToken: "next" };
+  })]);
+  expect(await listTasks(env, "alice", { query: "milk" })).toMatchObject([{ id: "3", backend: "mcp", list_id: "list" }]);
+});
 
-  it("formats time in notes and sends the date when creating", async () => {
-    expect(formatTaskDueAndNotes("2026-12-15T00:05:00-05:00", "hello")).toEqual({ due: "2026-12-15T00:00:00.000Z", notes: "[12:05 AM] hello" });
-    expect(formatTaskDueAndNotes("2026-12-15T13:30:00Z")).toEqual({ due: "2026-12-15T00:00:00.000Z", notes: "[1:30 PM]" });
-    await kv.put("cache:gtasks:lists:alice", JSON.stringify([{ id: "l1", title: "My Tasks" }]));
-    let body: unknown;
-    mockFetch([{ method: "POST", url: tasksUrl, response: async request => { body = await request.json(); return json({ id: "t1", title: "Task" }); } }]);
-    const result = await createTask(env, "alice", { title: "Task", list_name: "My Tasks", due_iso: "2026-12-15T13:30:00Z", notes: "hello" });
-    expect(body).toEqual({ title: "Task", due: "2026-12-15T00:00:00.000Z", notes: "[1:30 PM] hello" });
-    expect(result.undoEntry).toMatchObject({ op: "create", external_id: "t1", container_id: "l1", before_snapshot: null });
-  });
-
-  it("filters completed and query results across pages and lists, capped at 15", async () => {
-    await kv.put("cache:gtasks:lists:alice", JSON.stringify([{ id: "l1", title: "One" }, { id: "l2", title: "Two" }]));
-    mockFetch([
-      { method: "GET", url: `${tasksUrl}?showCompleted=false`, response: json({ items: [{ id: "done", title: "match", status: "completed" }, { id: "skip", title: "other" }], nextPageToken: "p2" }) },
-      { method: "GET", url: `${tasksUrl}?showCompleted=false&pageToken=p2`, response: json({ items: Array.from({ length: 10 }, (_, i) => ({ id: `a${i}`, title: "Match" })) }) },
-      { method: "GET", url: `${base}/lists/l2/tasks?showCompleted=false`, response: json({ items: Array.from({ length: 10 }, (_, i) => ({ id: `b${i}`, title: "match" })) }) },
-      { method: "GET", url: `${tasksUrl}?showCompleted=true&showHidden=true`, response: json({ items: [{ id: "done", title: "match", status: "completed" }] }) },
-    ]);
-    const found = await listTasks(env, "alice", { query: "MATCH" });
-    expect(found).toHaveLength(15);
-    expect(found.every(task => task.id !== "done" && task.list_id)).toBe(true);
-    expect(found[10]?.list_id).toBe("l2");
-    expect(await listTasks(env, "alice", { list_name: "One", include_completed: true })).toMatchObject([{ id: "done", list_id: "l1" }]);
-  });
-
-  it("snapshots before update and delete, and reverses all three mutations", async () => {
-    const events: string[] = [];
-    const bodies: unknown[] = [];
-    const snapshot = { id: "t1", title: "Old", notes: "[9:00 AM] preserved", etag: "read-only" };
-    mockFetch([
-      { method: "GET", url: taskUrl, response: () => { events.push("GET"); return json(snapshot); } },
-      { method: "PATCH", url: taskUrl, response: async request => { events.push("PATCH"); bodies.push(await request.json()); return json({ id: "t1", title: "New" }); } },
-      { method: "DELETE", url: taskUrl, response: () => { events.push("DELETE"); return new Response(null, { status: 204 }); } },
-      { method: "POST", url: tasksUrl, response: async request => { events.push("POST"); bodies.push(await request.json()); return json({ id: "new", title: "Old" }); } },
-    ]);
-    const updated = await updateTask(env, "alice", { list_id: "l1", task_id: "t1", title: "New", due_iso: "2026-12-15T13:30:00Z" });
-    expect(events).toEqual(["GET", "PATCH"]);
-    expect(updated.undoEntry.before_snapshot).toEqual(snapshot);
-    expect(bodies[0]).toEqual({ title: "New", due: "2026-12-15T00:00:00.000Z", notes: "[1:30 PM] preserved" });
-    const deleted = await deleteTask(env, "alice", { list_id: "l1", task_id: "t1" });
-    expect(events.slice(2)).toEqual(["GET", "DELETE"]);
-    expect(deleted.undoEntry.before_snapshot).toEqual(snapshot);
-    await revertTaskEntry(env, "alice", { domain: "tasks", op: "create", external_id: "t1", container_id: "l1", before_snapshot: null, undone: false });
-    await revertTaskEntry(env, "alice", updated.undoEntry);
-    await revertTaskEntry(env, "alice", deleted.undoEntry);
-    expect(events.slice(4)).toEqual(["DELETE", "PATCH", "POST"]);
-    expect(bodies[1]).toEqual({ title: "Old", notes: "[9:00 AM] preserved", due: null, status: null });
-    expect(bodies[2]).toEqual({ title: "Old", notes: "[9:00 AM] preserved" });
-  });
+it("restores a previous schedule and clears fields that were absent", async () => {
+  const env = await testEnv();
+  const task = { id: "task", title: "Trash", taskListId: "~default", scheduledDate: "2026-03-07",
+    scheduledTime: "19:00:00", timeZone: zone };
+  const patches: Record<string, unknown>[] = [];
+  mockFetch([mockMcp("tasks", ({ params }) => {
+    if (params.name === "get_task") return task;
+    expect(params.name).toBe("update_task");
+    patches.push(params.arguments);
+    return { ...task, ...params.arguments };
+  })]);
+  const updated = await updateTask(env, "alice", {
+    task_id: "task", list_id: "~default", scheduled_iso: "tomorrowT20:00:00", due_iso: "tomorrow",
+  }, "2026-03-08T00:30:00Z", zone);
+  expect(patches[0]).toEqual({ taskId: "task", scheduledDate: "2026-03-08",
+    scheduledTime: "20:00:00", deadlineDate: "2026-03-08", timeZone: zone });
+  await revertTaskEntry(env, "alice", updated.undoEntry);
+  expect(patches[1]).toEqual({ taskId: "task", scheduledDate: "2026-03-07",
+    scheduledTime: "19:00:00", deadlineDate: "", timeZone: zone });
 });

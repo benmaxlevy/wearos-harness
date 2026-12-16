@@ -1,126 +1,176 @@
-import { getGoogleAccessToken } from "../auth";
+import { googleMcp, type Journal } from "../mcp";
 import type { Env } from "../types/env";
 import type {
   CreateEventInput, DeleteEventInput, EventDateTime, EventSnapshot,
-  GoogleEventsResponse, ListEventsInput, SinkMutationResult, UndoEntry, UpdateEventInput,
+  ListEventsInput, SinkMutationResult, UndoEntry, UpdateEventInput,
 } from "../types/sinks";
-import { bearerHeaders, fetchJson, fetchOk, jsonRequest } from "../utils/http";
+import { UpstreamError } from "../utils/http";
+import { addDays, calendarTime, eventInstant, eventTime } from "../utils/time";
+import { revertEventEntry as revertLegacyEvent } from "./legacyCalendar";
 
-const base = "https://www.googleapis.com/calendar/v3";
-const service = "google_calendar";
-const calendarUrl = (id: string) => `${base}/calendars/${encodeURIComponent(id)}/events`;
-const eventUrl = (calendar: string, id: string) => `${calendarUrl(calendar)}/${encodeURIComponent(id)}`;
-const dateValue = (value: string, allDay: boolean): EventDateTime =>
-  allDay ? { date: value.slice(0, 10) } : { dateTime: value };
-const add = (value: string, ms: number) => new Date(new Date(value).getTime() + ms).toISOString();
-const dayInstant = (value: string) => `${value.slice(0, 10)}T00:00:00.000Z`;
-
-function result(op: "create" | "update" | "delete", calendar: string, event: EventSnapshot, before: EventSnapshot | null): SinkMutationResult {
+function result(
+  op: "create" | "update" | "delete", calendar: string, event: EventSnapshot,
+  before: EventSnapshot | null, changed?: string[],
+): SinkMutationResult {
+  if (!event.id) throw new UpstreamError(502, "google_calendar");
   return {
-    action: { domain: "calendar", op, title: event.summary ?? "", external_id: event.id, detail: "" },
-    undoEntry: { domain: "calendar", op, external_id: event.id, container_id: calendar, before_snapshot: before, undone: false },
+    action: { domain: "calendar", op, title: event.summary ?? "", external_id: event.id, backend: "mcp",
+      detail: event.start?.dateTime ?? event.start?.date ?? "" },
+    undoEntry: { domain: "calendar", op, external_id: event.id, container_id: calendar, backend: "mcp",
+      before_snapshot: before, changed, undone: false },
   };
 }
 
-export async function listEvents(env: Env, userId: string, recordedAt: string, input: ListEventsInput): Promise<EventSnapshot[]> {
-  const token = await getGoogleAccessToken(env, userId);
-  const params = new URLSearchParams({
-    singleEvents: "true", orderBy: "startTime",
-    timeMin: input.time_min_iso ?? add(recordedAt, -86400000),
-    timeMax: input.time_max_iso ?? add(recordedAt, 14 * 86400000),
-  });
-  if (input.query !== undefined) params.set("q", input.query);
-  const items: EventSnapshot[] = [];
-  let page: string | undefined;
-  do {
-    if (page) params.set("pageToken", page);
-    const response: GoogleEventsResponse = await fetchJson(`${calendarUrl(input.calendar_id ?? env.DEFAULT_CALENDAR_ID)}?${params}`, { headers: bearerHeaders(token) }, service);
-    items.push(...(response.items ?? []));
-    page = response.nextPageToken;
-  } while (page && items.length < 15);
-  return items.slice(0, 15);
-}
-
-export async function createEvent(env: Env, userId: string, input: CreateEventInput): Promise<SinkMutationResult> {
-  const calendar = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
-  const token = await getGoogleAccessToken(env, userId);
-  const allDay = input.all_day ?? false;
-  const body = {
-    summary: input.summary,
-    start: dateValue(input.start_iso, allDay),
-    end: dateValue(input.end_iso ?? add(allDay ? dayInstant(input.start_iso) : input.start_iso, allDay ? 86400000 : 1800000), allDay),
-    ...(input.location !== undefined && { location: input.location }),
-    ...(input.description !== undefined && { description: input.description }),
+export async function listEvents(
+  env: Env, userId: string, recordedAt: string, input: ListEventsInput, zone: string, journal?: Journal,
+): Promise<EventSnapshot[]> {
+  const mcp = googleMcp(env, userId, "calendar", journal);
+  const anchor = Date.parse(recordedAt);
+  const args = {
+    calendarId: input.calendar_id ?? env.DEFAULT_CALENDAR_ID,
+    orderBy: "startTime", timeZone: zone, fullText: input.query, pageSize: 15,
+    startTime: input.time_min_iso ? eventTime(input.time_min_iso, recordedAt, zone, false) : calendarTime(anchor - 86400000, zone),
+    endTime: input.time_max_iso ? eventTime(input.time_max_iso, recordedAt, zone, false) : calendarTime(anchor + 14 * 86400000, zone),
   };
-  const event = await fetchJson<EventSnapshot>(calendarUrl(calendar), { ...jsonRequest(body, token), method: "POST" }, service);
-  return result("create", calendar, event, null);
+  const events: EventSnapshot[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 12; page++) {
+    const response = await mcp<{ events?: EventSnapshot[]; nextPageToken?: string }>(
+      "list_events", { ...args, pageToken }, false, `page-${page}`,
+    );
+    events.push(...(response.events ?? []).filter(event => event.status !== "cancelled"));
+    if (events.length >= 15) return events.slice(0, 15);
+    pageToken = response.nextPageToken;
+    if (!pageToken) return events;
+  }
+  throw new UpstreamError(502, "google_calendar_pagination");
 }
 
-export async function updateEvent(env: Env, userId: string, input: UpdateEventInput): Promise<SinkMutationResult> {
-  const calendar = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
-  const token = await getGoogleAccessToken(env, userId);
-  const url = eventUrl(calendar, input.event_id);
-  const before = await fetchJson<EventSnapshot>(url, { headers: bearerHeaders(token) }, service);
-  const body: Record<string, unknown> = {};
-  for (const key of ["summary", "location", "description"] as const) if (input[key] !== undefined) body[key] = input[key];
+function reminder(input: CreateEventInput | UpdateEventInput): Record<string, unknown> {
+  if (input.popup_reminder_minutes !== undefined)
+    return { useDefaultReminders: false, overrideReminders: [{ method: "popup", minutes: input.popup_reminder_minutes }] };
+  if ("use_default_reminders" in input && input.use_default_reminders !== undefined)
+    return { useDefaultReminders: input.use_default_reminders };
+  return {};
+}
+
+function defaultEnd(start: string, allDay: boolean, zone: string): string {
+  return allDay ? addDays(start.slice(0, 10), 1) + "T00:00:00"
+    : calendarTime(eventInstant(start, zone) + 1800000, zone);
+}
+
+export async function createEvent(
+  env: Env, userId: string, input: CreateEventInput, recordedAt: string, zone: string, journal?: Journal,
+): Promise<SinkMutationResult> {
+  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+  const allDay = input.all_day ?? /^\d{4}-\d{2}-\d{2}$|^(today|tomorrow|yesterday)$/.test(input.start_iso);
+  const startTime = eventTime(input.start_iso, recordedAt, zone, allDay);
+  const endTime = input.end_iso ? eventTime(input.end_iso, recordedAt, zone, allDay) : defaultEnd(startTime, allDay, zone);
+  const mcp = googleMcp(env, userId, "calendar", journal);
+  const event = await mcp<EventSnapshot>("create_event", {
+    calendarId, summary: input.summary, startTime, endTime, allDay, timeZone: zone,
+    location: input.location, description: input.description, ...reminder(input),
+  }, true);
+  return result("create", calendarId, event, null);
+}
+
+function snapshotTime(value: EventDateTime | undefined, zone: string): string {
+  if (value?.date) return value.date + "T00:00:00";
+  if (value?.dateTime) return /(?:Z|[+-]\d{2}:\d{2})$/.test(value.dateTime)
+    ? calendarTime(Date.parse(value.dateTime), zone) : value.dateTime;
+  throw new UpstreamError(502, "google_calendar_snapshot");
+}
+
+export async function updateEvent(
+  env: Env, userId: string, input: UpdateEventInput, recordedAt: string, zone: string, journal?: Journal,
+): Promise<SinkMutationResult> {
+  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+  const eventId = input.event_id;
+  const mcp = googleMcp(env, userId, "calendar", journal);
+  const before = await mcp<EventSnapshot>("get_event", { calendarId, eventId });
+  if (before.id !== eventId || before.status === "cancelled") throw new UpstreamError(502, "google_calendar_snapshot");
+  const patch: Record<string, unknown> = reminder(input);
+  for (const key of ["summary", "location", "description"] as const)
+    if (input[key] !== undefined) patch[key] = input[key];
   if (input.start_iso !== undefined || input.end_iso !== undefined || input.all_day !== undefined) {
     const wasAllDay = !!before.start?.date;
     const allDay = input.all_day ?? wasAllDay;
-    const oldStart = before.start?.date ?? before.start?.dateTime;
-    const oldEnd = before.end?.date ?? before.end?.dateTime;
-    let start = input.start_iso ?? oldStart;
-    if (start && !allDay && /^\d{4}-\d{2}-\d{2}$/.test(start)) {
-      start = dayInstant(start);
+    patch.timeZone = zone;
+    if (input.start_iso) patch.startTime = eventTime(input.start_iso, recordedAt, zone, allDay);
+    if (input.end_iso) patch.endTime = eventTime(input.end_iso, recordedAt, zone, allDay);
+    if (input.all_day !== undefined) {
+      const oldStart = snapshotTime(before.start, zone);
+      const oldEnd = snapshotTime(before.end, zone);
+      const start = typeof patch.startTime === "string"
+        ? patch.startTime : eventTime(oldStart, recordedAt, zone, allDay);
+      patch.allDay = allDay;
+      patch.startTime = start;
+      if (patch.endTime === undefined) {
+        if (allDay !== wasAllDay) patch.endTime = defaultEnd(start, allDay, zone);
+        else if (allDay) {
+          const days = (Date.parse(oldEnd + "Z") - Date.parse(oldStart + "Z")) / 86400000;
+          patch.endTime = addDays(start.slice(0, 10), days) + "T00:00:00";
+        } else {
+          const duration = eventInstant(oldEnd, zone) - eventInstant(oldStart, zone);
+          patch.endTime = calendarTime(eventInstant(start, zone) + duration, zone);
+        }
+      }
     }
-    let end = input.end_iso ?? oldEnd;
-    if (!input.end_iso && start && allDay !== wasAllDay) {
-      end = add(allDay ? dayInstant(start) : start, allDay ? 86400000 : 1800000);
-    } else if (input.start_iso && !input.end_iso && oldStart && oldEnd) {
-      const previousStart = allDay ? dayInstant(oldStart) : oldStart;
-      const previousEnd = allDay ? dayInstant(oldEnd) : oldEnd;
-      const nextStart = allDay ? dayInstant(start!) : start!;
-      end = add(nextStart, new Date(previousEnd).getTime() - new Date(previousStart).getTime());
-    }
-    if (end && !allDay && /^\d{4}-\d{2}-\d{2}$/.test(end)) {
-      end = dayInstant(end);
-    }
-    if (start) body.start = { ...dateValue(start, allDay), [allDay ? "dateTime" : "date"]: null };
-    if (end) body.end = { ...dateValue(end, allDay), [allDay ? "dateTime" : "date"]: null };
   }
-  const event = await fetchJson<EventSnapshot>(url, { ...jsonRequest(body, token), method: "PATCH" }, service);
-  return result("update", calendar, event, before);
+  const event = await mcp<EventSnapshot>("update_event", { calendarId, eventId, ...patch }, true);
+  return result("update", calendarId, event, before, Object.keys(patch));
 }
 
-export async function deleteEvent(env: Env, userId: string, input: DeleteEventInput): Promise<SinkMutationResult> {
-  const calendar = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
-  const token = await getGoogleAccessToken(env, userId);
-  const url = eventUrl(calendar, input.event_id);
-  const before = await fetchJson<EventSnapshot>(url, { headers: bearerHeaders(token) }, service);
-  await fetchOk(url, { method: "DELETE", headers: bearerHeaders(token) }, service);
-  return result("delete", calendar, before, before);
+export async function deleteEvent(env: Env, userId: string, input: DeleteEventInput, journal?: Journal): Promise<SinkMutationResult> {
+  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+  const eventId = input.event_id;
+  const mcp = googleMcp(env, userId, "calendar", journal);
+  const before = await mcp<EventSnapshot>("get_event", { calendarId, eventId });
+  if (before.id !== eventId || before.status === "cancelled") throw new UpstreamError(502, "google_calendar_snapshot");
+  const deleted = await mcp<EventSnapshot>("delete_event", { calendarId, eventId }, true);
+  if (deleted.id !== eventId || deleted.status !== "cancelled") throw new UpstreamError(502, "google_calendar");
+  return result("delete", calendarId, before, before);
 }
 
-export async function revertEventEntry(env: Env, userId: string, entry: UndoEntry): Promise<void> {
+export async function revertEventEntry(env: Env, userId: string, entry: UndoEntry, journal?: Journal): Promise<void> {
   if (entry.domain !== "calendar") throw new Error("Expected calendar undo entry");
-  const token = await getGoogleAccessToken(env, userId);
-  const url = eventUrl(entry.container_id, entry.external_id);
+  if (entry.backend !== "mcp") return revertLegacyEvent(env, userId, entry);
+  const mcp = googleMcp(env, userId, "calendar", journal);
+  const { container_id: calendarId, external_id: eventId, before_snapshot: before } = entry;
   if (entry.op === "create") {
-    await fetchOk(url, { method: "DELETE", headers: bearerHeaders(token) }, service);
+    const deleted = await mcp<EventSnapshot>("delete_event", { calendarId, eventId }, true);
+    if (deleted.id !== eventId || deleted.status !== "cancelled") throw new UpstreamError(502, "google_calendar");
     return;
   }
-  if (!entry.before_snapshot) throw new Error("Missing calendar snapshot");
-  if (entry.op === "update") {
-    const body: Record<string, unknown> = {};
-    for (const key of ["summary", "location", "description", "start", "end"] as const) {
-      body[key] = entry.before_snapshot[key] ?? null;
-    }
-    if (entry.before_snapshot.start) body.start = { date: null, dateTime: null, timeZone: null, ...entry.before_snapshot.start };
-    if (entry.before_snapshot.end) body.end = { date: null, dateTime: null, timeZone: null, ...entry.before_snapshot.end };
-    await fetchOk(url, { ...jsonRequest(body, token), method: "PATCH" }, service);
+  if (!before) throw new Error("Missing event snapshot");
+  const patch: Record<string, unknown> = {};
+  const recreate = entry.op === "delete";
+  const changed = (field: string) => recreate || entry.changed?.includes(field);
+  for (const key of ["summary", "location", "description"] as const)
+    if (changed(key)) patch[key] = before[key] ?? "";
+  if (changed("timeZone")) {
+    const timeZone = before.start?.timeZone ?? before.end?.timeZone;
+    const keepOffset = (value?: EventDateTime) =>
+      !timeZone && value?.dateTime ? value.dateTime : snapshotTime(value, timeZone ?? "UTC");
+    Object.assign(patch, { allDay: !!before.start?.date, timeZone,
+      startTime: keepOffset(before.start), endTime: keepOffset(before.end) });
+  }
+  if (changed("useDefaultReminders") || changed("overrideReminders")) {
+    patch.useDefaultReminders = before.useDefaultReminders ?? !before.overrideReminders?.length;
+    if (!patch.useDefaultReminders) patch.overrideReminders = before.overrideReminders ?? [];
+  }
+  if (recreate) {
+    const recreated = await mcp<EventSnapshot>("create_event", {
+      calendarId, ...patch, recurrenceData: before.recurrence, visibility: before.visibility,
+      colorId: before.colorId, availability: before.availability, eventType: before.eventType,
+      workingLocationProperties: before.workingLocationProperties, guestPermissions: before.guestPermissions,
+      googleMeetUrl: before.conferenceUrl, attachments: before.attachments,
+      attendees: before.attendees?.filter(attendee => attendee.email && !attendee.organizer)
+        .map(({ email, optionalAttendee, resource }) => ({ email, optionalAttendee, resource })),
+    }, true);
+    if (!recreated.id) throw new UpstreamError(502, "google_calendar");
     return;
   }
-  const writable = ["summary", "location", "description", "start", "end", "attendees", "recurrence", "reminders", "visibility", "transparency", "colorId", "extendedProperties", "guestsCanInviteOthers", "guestsCanModify", "guestsCanSeeOtherGuests", "conferenceData", "attachments", "source", "status"];
-  const body: Record<string, unknown> = {};
-  for (const key of writable) if (key in entry.before_snapshot) body[key] = entry.before_snapshot[key];
-  await fetchOk(calendarUrl(entry.container_id), { ...jsonRequest(body, token), method: "POST" }, service);
+  const restored = await mcp<EventSnapshot>("update_event", { calendarId, eventId, ...patch }, true);
+  if (restored.id !== eventId) throw new UpstreamError(502, "google_calendar");
 }

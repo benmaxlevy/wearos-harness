@@ -1,111 +1,156 @@
-import { getGoogleAccessToken } from "../auth";
+import { googleMcp, type Journal } from "../mcp";
 import type { Env } from "../types/env";
-import type { CreateTaskInput, DeleteTaskInput, GoogleTaskListsResponse, GoogleTasksResponse, ListTasksInput, SinkMutationResult, TaskItem, TaskListEntry, TaskSnapshot, UndoEntry, UpdateTaskInput } from "../types/sinks";
-import { bearerHeaders, fetchJson, fetchOk, jsonRequest, UpstreamError } from "../utils/http";
+import type {
+  CreateTaskInput, DeleteTaskInput, ListTasksInput, McpTask, McpTaskInput, McpTaskList,
+  SinkMutationResult, TaskItem, UndoEntry, UpdateTaskInput,
+} from "../types/sinks";
+import { UpstreamError } from "../utils/http";
+import { captureTime } from "../utils/time";
+import { revertTaskEntry as revertLegacyTask } from "./legacyTasks";
 
-const base = "https://tasks.googleapis.com/tasks/v1";
-const listUrl = (id: string) => `${base}/lists/${encodeURIComponent(id)}/tasks`;
-const taskUrl = (list: string, id: string) => `${listUrl(list)}/${encodeURIComponent(id)}`;
+const taskListKey = (userId: string) => `cache:gtasks:mcp:lists:${userId}`;
+type Client = ReturnType<typeof googleMcp>;
 
-async function lists(env: Env, userId: string, token: string): Promise<TaskListEntry[]> {
-  const key = `cache:gtasks:lists:${userId}`;
-  const cached = await env.PIPELINE_KV.get<TaskListEntry[]>(key, "json");
-  if (cached) return cached;
-  const result: TaskListEntry[] = [];
-  let page: string | undefined;
-  do {
-    const url = new URL(`${base}/users/@me/lists`);
-    if (page) url.searchParams.set("pageToken", page);
-    const response = await fetchJson<GoogleTaskListsResponse>(url.toString(), { headers: bearerHeaders(token) }, "google_tasks");
-    result.push(...(response.items ?? []).map(({ id, title }) => ({ id, title })));
-    page = response.nextPageToken;
-  } while (page);
-  await env.PIPELINE_KV.put(key, JSON.stringify(result), { expirationTtl: 900 });
-  return result;
-}
-
-export async function resolveTaskListId(env: Env, userId: string, accessToken: string, listName?: string): Promise<string> {
-  const available = await lists(env, userId, accessToken);
-  const find = (name: string) => available.find(item => item.title.toLowerCase() === name.toLowerCase());
-  const match = (listName ? find(listName) : undefined) ?? find(env.DEFAULT_TASKS_LIST);
-  if (!match) throw new UpstreamError(502, "google_tasks");
-  return match.id;
-}
-
-export function formatTaskDueAndNotes(dueIso?: string, notes?: string): { due?: string; notes?: string } {
-  if (!dueIso) return notes === undefined ? {} : { notes };
-  const date = dueIso.slice(0, 10);
-  const match = /T(\d{2}):(\d{2})/.exec(dueIso);
-  const marker = match ? `[${Number(match[1]) % 12 || 12}:${match[2]} ${Number(match[1]) < 12 ? "AM" : "PM"}]` : undefined;
-  return { due: `${date}T00:00:00.000Z`, ...(marker ? { notes: notes ? `${marker} ${notes}` : marker } : notes === undefined ? {} : { notes }) };
-}
-
-export async function listTasks(env: Env, userId: string, input: ListTasksInput): Promise<TaskItem[]> {
-  const token = await getGoogleAccessToken(env, userId);
-  const selected = input.list_name ? [{ id: await resolveTaskListId(env, userId, token, input.list_name), title: input.list_name }] : await lists(env, userId, token);
-  const result: TaskItem[] = [];
-  for (const list of selected) {
-    let page: string | undefined;
-    do {
-      const url = new URL(listUrl(list.id));
-      url.searchParams.set("showCompleted", String(!!input.include_completed));
-      if (input.include_completed) url.searchParams.set("showHidden", "true");
-      if (page) url.searchParams.set("pageToken", page);
-      const response = await fetchJson<GoogleTasksResponse>(url.toString(), { headers: bearerHeaders(token) }, "google_tasks");
-      for (const task of response.items ?? []) {
-        if ((!input.include_completed && task.status === "completed") || (input.query && !task.title.toLowerCase().includes(input.query.toLowerCase()))) continue;
-        result.push({ ...task, list_id: list.id });
-        if (result.length === 15) return result;
-      }
-      page = response.nextPageToken;
-    } while (page);
+export class TaskUpdateInterrupted extends Error {
+  constructor(public readonly mutation: SinkMutationResult, cause: unknown) {
+    super("The task fields changed before the status update completed", { cause });
   }
-  return result;
 }
 
-function result(op: "create" | "update" | "delete", listId: string, task: TaskSnapshot, snapshot: TaskSnapshot | null): SinkMutationResult {
+async function resolveList(env: Env, userId: string, mcp: Client, name?: string): Promise<string> {
+  const key = taskListKey(userId);
+  let cached = await env.PIPELINE_KV.get<McpTaskList[]>(key, "json");
+  if (!cached) {
+    const { taskLists } = await mcp<{ taskLists?: { id: string; title: string }[] }>("list_task_lists", { pageSize: 100 });
+    cached = (taskLists ?? []).map(list => ({ ...list, backend: "mcp" }));
+    await env.PIPELINE_KV.put(key, JSON.stringify(cached), { expirationTtl: 900 });
+  }
+  const matches = cached.filter(list => list.backend === "mcp" &&
+    list.title.toLowerCase() === (name || env.DEFAULT_TASKS_LIST).toLowerCase());
+  if (matches.length === 1) return matches[0]!.id;
+  if (!matches.length && (name || env.DEFAULT_TASKS_LIST).toLowerCase() === "my tasks")
+    return "~default";
+  throw new UpstreamError(502, "google_tasks_list");
+}
+
+function schedule(input: McpTaskInput, recordedAt: string, zone: string, updating = false): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (input.scheduled_iso || (updating && input.scheduled_iso === "")) {
+    const when = input.scheduled_iso ? captureTime(input.scheduled_iso, recordedAt, zone) : "";
+    const [date, time] = when.split("T");
+    body.scheduledDate = date;
+    if (time || !when) body.scheduledTime = time ?? "";
+  }
+  if (input.due_iso || (updating && input.due_iso === ""))
+    body.deadlineDate = input.due_iso ? captureTime(input.due_iso, recordedAt, zone).slice(0, 10) : "";
+  if (Object.keys(body).length) body.timeZone = zone;
   return {
-    action: { domain: "tasks", op, title: task.title, external_id: task.id, detail: "" },
-    undoEntry: { domain: "tasks", op, external_id: task.id, container_id: listId, before_snapshot: snapshot, undone: false },
+    ...body, ...(input.title !== undefined && { title: input.title }),
+    ...(input.notes !== undefined && { description: input.notes }),
   };
 }
 
-export async function createTask(env: Env, userId: string, input: CreateTaskInput): Promise<SinkMutationResult> {
-  const token = await getGoogleAccessToken(env, userId);
-  const listId = await resolveTaskListId(env, userId, token, input.list_name);
-  const task = await fetchJson<TaskSnapshot>(listUrl(listId), { ...jsonRequest({ title: input.title, ...formatTaskDueAndNotes(input.due_iso, input.notes) }, token), method: "POST" }, "google_tasks");
-  return result("create", listId, task, null);
+export async function listTasks(env: Env, userId: string, input: ListTasksInput, journal?: Journal): Promise<TaskItem[]> {
+  const mcp = googleMcp(env, userId, "tasks", journal);
+  const taskListId = input.list_name ? await resolveList(env, userId, mcp, input.list_name) : undefined;
+  const result: TaskItem[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 12; page++) {
+    const response = await mcp<{ tasks?: McpTask[]; nextPageToken?: string }>("list_tasks", {
+      filter: { taskListId, state: input.include_completed ? "ALL" : "UNCOMPLETED" }, pageSize: 100, pageToken,
+    }, false, `page-${page}`);
+    for (const task of response.tasks ?? []) {
+      if (task.deleted || (!input.include_completed && task.completed) ||
+          (input.query && !(task.title ?? "").toLowerCase().includes(input.query.toLowerCase()))) continue;
+      result.push({ ...task, title: task.title ?? "", list_id: task.taskListId ?? taskListId ?? "~default", backend: "mcp" });
+      if (result.length === 15) return result;
+    }
+    pageToken = response.nextPageToken;
+    if (!pageToken) return result;
+  }
+  // An incomplete search cannot safely establish uniqueness.
+  throw new UpstreamError(502, "google_tasks_pagination");
 }
 
-export async function updateTask(env: Env, userId: string, input: UpdateTaskInput): Promise<SinkMutationResult> {
-  const token = await getGoogleAccessToken(env, userId);
-  const url = taskUrl(input.list_id, input.task_id);
-  const before = await fetchJson<TaskSnapshot>(url, { headers: bearerHeaders(token) }, "google_tasks");
-  const notes = input.notes ?? (input.due_iso ? before.notes?.replace(/^\[\d{1,2}:\d{2} (?:AM|PM)\](?:\s+|$)/, "") : undefined);
-  const body = { ...(input.title === undefined ? {} : { title: input.title }), ...(input.status === undefined ? {} : { status: input.status }), ...formatTaskDueAndNotes(input.due_iso, notes) };
-  const task = await fetchJson<TaskSnapshot>(url, { ...jsonRequest(body, token), method: "PATCH" }, "google_tasks");
-  return result("update", input.list_id, task, before);
+function result(
+  op: "create" | "update" | "delete", listId: string, task: McpTask,
+  before: McpTask | null, changed?: string[],
+): SinkMutationResult {
+  if (!task.id) throw new UpstreamError(502, "google_tasks");
+  const detail = [task.scheduledDate, task.scheduledTime?.slice(0, 5), task.timeZone].filter(Boolean).join(" ");
+  return {
+    action: { domain: "tasks", op, title: task.title ?? "", external_id: task.id, backend: "mcp", detail },
+    undoEntry: {
+      domain: "tasks", op, external_id: task.id, backend: "mcp", container_id: task.taskListId ?? listId,
+      before_snapshot: before && { ...before, title: before.title ?? "" }, changed, undone: false,
+    },
+  };
 }
 
-export async function deleteTask(env: Env, userId: string, input: DeleteTaskInput): Promise<SinkMutationResult> {
-  const token = await getGoogleAccessToken(env, userId);
-  const url = taskUrl(input.list_id, input.task_id);
-  const before = await fetchJson<TaskSnapshot>(url, { headers: bearerHeaders(token) }, "google_tasks");
-  await fetchOk(url, { method: "DELETE", headers: bearerHeaders(token) }, "google_tasks");
+export async function createTask(
+  env: Env, userId: string, input: CreateTaskInput, recordedAt: string, zone: string, journal?: Journal,
+): Promise<SinkMutationResult> {
+  const mcp = googleMcp(env, userId, "tasks", journal);
+  const resolve = () => resolveList(env, userId, mcp, input.list_name);
+  const taskListId = journal ? await journal.memo("list-id", resolve) : await resolve();
+  const task = await mcp<McpTask>("create_task", { ...schedule(input, recordedAt, zone), taskListId }, true);
+  return result("create", taskListId, task, null);
+}
+
+export async function updateTask(
+  env: Env, userId: string, input: UpdateTaskInput, recordedAt: string, zone: string, journal?: Journal,
+): Promise<SinkMutationResult> {
+  const mcp = googleMcp(env, userId, "tasks", journal);
+  const taskId = input.task_id;
+  const before = await mcp<McpTask>("get_task", { taskId });
+  if (before.id !== taskId || before.deleted) throw new UpstreamError(502, "google_tasks_snapshot");
+  const patch = schedule(input, recordedAt, zone, true);
+  const changed = Object.keys(patch);
+  let task = changed.length ? await mcp<McpTask>("update_task", { taskId, ...patch }, true) : before;
+  if (input.status && (input.status === "completed") !== !!before.completed) {
+    try {
+      task = await mcp<McpTask>(input.status === "completed" ? "complete_task" : "uncomplete_task", { taskId: task.id }, true);
+      changed.push("completed");
+    } catch (error) {
+      if (!changed.length) throw error;
+      throw new TaskUpdateInterrupted(result("update", input.list_id, task, before, changed), error);
+    }
+  }
+  return result("update", input.list_id, task, before, changed);
+}
+
+export async function deleteTask(env: Env, userId: string, input: DeleteTaskInput, journal?: Journal): Promise<SinkMutationResult> {
+  const mcp = googleMcp(env, userId, "tasks", journal);
+  const taskId = input.task_id;
+  const before = await mcp<McpTask>("get_task", { taskId });
+  if (before.id !== taskId || before.deleted) throw new UpstreamError(502, "google_tasks_snapshot");
+  const deleted = await mcp<McpTask>("delete_task", { taskId }, true);
+  if (deleted.id !== taskId || deleted.deleted !== true) throw new UpstreamError(502, "google_tasks");
   return result("delete", input.list_id, before, before);
 }
 
-export async function revertTaskEntry(env: Env, userId: string, entry: UndoEntry): Promise<void> {
-  if (entry.domain !== "tasks") throw new Error("Invalid task undo entry");
-  const token = await getGoogleAccessToken(env, userId);
-  if (entry.op === "create") {
-    await fetchOk(taskUrl(entry.container_id, entry.external_id), { method: "DELETE", headers: bearerHeaders(token) }, "google_tasks");
+export async function revertTaskEntry(env: Env, userId: string, entry: UndoEntry, journal?: Journal): Promise<void> {
+  if (entry.domain !== "tasks") throw new Error("Expected task undo entry");
+  if (entry.backend !== "mcp") return revertLegacyTask(env, userId, entry);
+  const mcp = googleMcp(env, userId, "tasks", journal);
+  const taskId = entry.external_id;
+  if (entry.op === "create" || entry.op === "delete") {
+    const task = await mcp<McpTask>(entry.op === "create" ? "delete_task" : "undelete_task", { taskId }, true);
+    if (task.id !== taskId || !!task.deleted !== (entry.op === "create"))
+      throw new UpstreamError(502, "google_tasks");
     return;
   }
-  if (!entry.before_snapshot) throw new Error("Missing task snapshot");
-  const { title, notes, due, status } = entry.before_snapshot;
-  const body = entry.op === "update" ? { title, notes: notes ?? null, due: due ?? null, status: status ?? null } : { title, ...(notes === undefined ? {} : { notes }), ...(due === undefined ? {} : { due }), ...(status === undefined ? {} : { status }) };
-  const url = new URL(entry.op === "update" ? taskUrl(entry.container_id, entry.external_id) : listUrl(entry.container_id));
-  if (entry.op === "delete" && typeof entry.before_snapshot.parent === "string") url.searchParams.set("parent", entry.before_snapshot.parent);
-  await fetchOk(url.toString(), { ...jsonRequest(body, token), method: entry.op === "update" ? "PATCH" : "POST" }, "google_tasks");
+  const before = entry.before_snapshot;
+  if (!before) throw new Error("Missing task snapshot");
+  const patch: Record<string, unknown> = {};
+  for (const field of ["title", "description", "scheduledDate", "scheduledTime", "deadlineDate", "timeZone"] as const)
+    if (entry.changed?.includes(field)) patch[field] = before[field] ?? (field === "timeZone" ? "UTC" : "");
+  let restoredId = taskId;
+  if (Object.keys(patch).length)
+    restoredId = (await mcp<McpTask>("update_task", { taskId, ...patch }, true)).id;
+  if (!restoredId) throw new UpstreamError(502, "google_tasks");
+  if (entry.changed?.includes("completed")) {
+    const task = await mcp<McpTask>(before.completed ? "complete_task" : "uncomplete_task", { taskId: restoredId }, true);
+    if (!task.id || !!task.completed !== !!before.completed) throw new UpstreamError(502, "google_tasks");
+  }
 }

@@ -19,6 +19,14 @@ export type ErrorCode =
   | "invalid_request"
   | "unauthorized"
   | "payload_too_large"
+  | "capture_cancelled"
+  | "approval_required"
+  | "approval_denied"
+  | "approval_unavailable"
+  | "google_policy_block"
+  | "google_authorization_required"
+  | "google_request_rejected"
+  | "write_outcome_unknown"
   | "upstream_error"
   | "not_found";
 export type ApiErrorResponse = {

@@ -3,6 +3,8 @@ import type { Env, AppVariables } from "./types/env";
 import type { ApiKeyRecord, OAuthStateRecord, GoogleTokenResponse, IssueApiKeyResponse } from "./types/auth";
 import type { HealthResponse } from "./types/capture";
 import { fetchJson, UpstreamError } from "./utils/http";
+const scopes = ["https://www.googleapis.com/auth/tasks", "https://www.googleapis.com/auth/calendar.events"];
+
 type App = { Bindings: Env; Variables: AppVariables };
 const unauthorized = (c: Context<App>) => c.json({ error: "unauthorized", display_summary: "Unauthorized" }, 401);
 const invalid = (c: Context<App>) => c.json({ error: "invalid_request", display_summary: "Invalid request" }, 400);
@@ -12,8 +14,8 @@ export function timingSafeEqual(a: string, b: string): boolean {
   const encodedB = encoder.encode(b);
   return encodedA.length === encodedB.length && (crypto.subtle as SubtleCrypto & { timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean }).timingSafeEqual(encodedA, encodedB);
 }
-export async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+export async function sha256Hex(input: string | ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", typeof input === "string" ? new TextEncoder().encode(input) : input);
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
 const validSecret = (secret: string | undefined, env: Env) => !!secret && !!env.AUTH_SETUP_SECRET && timingSafeEqual(secret, env.AUTH_SETUP_SECRET);
@@ -52,7 +54,7 @@ export async function handleAuthLogin(c: Context<App>) {
   const state = crypto.randomUUID();
   await c.env.PIPELINE_KV.put(`oauth:state:${state}`, JSON.stringify({ userId }), { expirationTtl: 600 });
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-  url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID, redirect_uri: c.env.GOOGLE_REDIRECT_URI, response_type: "code", access_type: "offline", prompt: "consent", scope: "https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/calendar.events", state }).toString();
+  url.search = new URLSearchParams({ client_id: c.env.GOOGLE_CLIENT_ID, redirect_uri: c.env.GOOGLE_REDIRECT_URI, response_type: "code", access_type: "offline", prompt: "consent", scope: scopes.join(" "), state }).toString();
   return c.redirect(url.toString(), 302);
 }
 async function exchange(env: Env, fields: Record<string, string>): Promise<GoogleTokenResponse> {
@@ -71,7 +73,11 @@ export async function handleAuthCallback(c: Context<App>) {
   if (!record || typeof record.userId !== "string" || !record.userId) return invalid(c);
   await c.env.PIPELINE_KV.delete(key);
   const token = await exchange(c.env, { code, redirect_uri: c.env.GOOGLE_REDIRECT_URI, grant_type: "authorization_code" });
-  if (typeof token.refresh_token === "string" && token.refresh_token) await c.env.PIPELINE_KV.put(`oauth:google:refresh_token:${record.userId}`, token.refresh_token);
+  if (typeof token.scope === "string" && scopes.some(scope => !token.scope!.split(/\s+/).includes(scope)))
+    return c.html("<!doctype html><html><body>Authorize both Google Tasks and Calendar permissions from /auth/login.</body></html>", 400);
+  if (typeof token.refresh_token !== "string" || !token.refresh_token)
+    return c.html("<!doctype html><html><body>Google did not return an offline refresh token. Authorize again from /auth/login.</body></html>", 400);
+  await c.env.PIPELINE_KV.put(`oauth:google:refresh_token:${record.userId}`, token.refresh_token);
   await cacheToken(c.env, record.userId, token);
   return c.html("<!doctype html><html><body>Authorization complete.</body></html>");
 }

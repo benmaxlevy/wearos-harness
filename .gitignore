@@ -1,3 +1,6 @@
 .worktrees/
 worker/node_modules/
 worker/.dev.vars
+worker/.wrangler/
+worker/.dev.vars.*
+!worker/.dev.vars.example

@@ -5,12 +5,12 @@ describe("tool declarations", () => {
   it("declares the twelve tools and their complete parameter schemas", () => {
     const cases: Record<string, [string, string[]]> = {
       list_tasks: ["list_name:STRING,query:STRING,include_completed:BOOLEAN", []],
-      create_task: ["title:STRING,due_iso:STRING,notes:STRING,list_name:STRING", ["title", "list_name"]],
-      update_task: ["task_id:STRING,list_id:STRING,title:STRING,due_iso:STRING,notes:STRING,status:STRING", ["task_id", "list_id"]],
+      create_task: ["title:STRING,due_iso:STRING,scheduled_iso:STRING,notes:STRING,list_name:STRING", ["title"]],
+      update_task: ["task_id:STRING,list_id:STRING,title:STRING,due_iso:STRING,scheduled_iso:STRING,notes:STRING,status:STRING", ["task_id", "list_id"]],
       delete_task: ["task_id:STRING,list_id:STRING", ["task_id", "list_id"]],
       list_events: ["time_min_iso:STRING,time_max_iso:STRING,query:STRING,calendar_id:STRING", []],
-      create_event: ["summary:STRING,start_iso:STRING,end_iso:STRING,all_day:BOOLEAN,location:STRING,description:STRING,calendar_id:STRING", ["summary", "start_iso"]],
-      update_event: ["event_id:STRING,calendar_id:STRING,summary:STRING,start_iso:STRING,end_iso:STRING,all_day:BOOLEAN,location:STRING,description:STRING", ["event_id"]],
+      create_event: ["summary:STRING,start_iso:STRING,end_iso:STRING,popup_reminder_minutes:INTEGER,all_day:BOOLEAN,location:STRING,description:STRING,calendar_id:STRING", ["summary", "start_iso"]],
+      update_event: ["event_id:STRING,calendar_id:STRING,summary:STRING,start_iso:STRING,end_iso:STRING,popup_reminder_minutes:INTEGER,all_day:BOOLEAN,location:STRING,description:STRING,use_default_reminders:BOOLEAN", ["event_id"]],
       delete_event: ["event_id:STRING,calendar_id:STRING", ["event_id"]],
       search_notes: ["query:STRING,labels:ARRAY,include_archived:BOOLEAN", ["query"]],
       create_note: ["title:STRING,body:STRING,list_items:ARRAY,labels:ARRAY", ["title"]],

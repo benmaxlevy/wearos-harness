@@ -1,4 +1,4 @@
-import { getGoogleAccessToken } from "./auth";
+import type { Journal } from "./mcp";
 import type { Env } from "./types/env";
 import type {
   AgentInput,
@@ -12,7 +12,6 @@ import type {
 import type { CaptureAction } from "./types/capture";
 import type {
   UndoEntry,
-  SinkMutationResult,
   TaskListEntry,
   ListTasksInput,
   CreateTaskInput,
@@ -42,6 +41,7 @@ function valid(value: unknown, schema: GeminiSchema): boolean {
     return (
       typeof value === "string" && (!schema.enum || schema.enum.includes(value))
     );
+  if (schema.type === "INTEGER") return Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 40320;
   if (schema.type === "BOOLEAN") return typeof value === "boolean";
   if (schema.type === "ARRAY")
     return (
@@ -72,6 +72,7 @@ export async function runCaptureAgent(
   env: Env,
   userId: string,
   input: AgentInput,
+  journal?: Journal,
 ): Promise<AgentResult> {
   const actions: CaptureAction[] = [];
   const undoEntries: UndoEntry[] = [];
@@ -96,7 +97,7 @@ export async function runCaptureAgent(
   try {
     names = (
       (await env.PIPELINE_KV.get<TaskListEntry[]>(
-        `cache:gtasks:lists:${userId}`,
+        `cache:gtasks:mcp:lists:${userId}`,
         "json",
       )) ?? []
     ).map((x) => x.title);
@@ -123,7 +124,7 @@ export async function runCaptureAgent(
     result("ok", actions.map((a) => a.title).join(", ") || "No changes");
   const run = async (): Promise<AgentResult> => {
     for (let turn = 0; turn < 3; turn++) {
-      const response = await fetchJson<GeminiGenerateResponse>(
+      const generate = () => fetchJson<GeminiGenerateResponse>(
         `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
         {
           method: "POST",
@@ -150,6 +151,7 @@ export async function runCaptureAgent(
         },
         "gemini",
       );
+      const response = journal ? await journal.memo(`gemini-${turn}`, generate) : await generate();
       const content = Array.isArray(response?.candidates)
         ? response.candidates[0]?.content
         : undefined;
@@ -243,98 +245,77 @@ export async function runCaptureAgent(
         if (matching.some((e) => e.ids.length !== 1))
           return result("ambiguous_target", "Multiple matches");
       }
-      const googleCalls = calls.filter((call) =>
-        /_(task|event)s?$/.test(call.name),
-      );
-      if (googleCalls.length >= 2) {
-        const token = await getGoogleAccessToken(env, userId);
-        const listCalls = calls.filter(
-          (call) => call.name === "list_tasks" || call.name === "create_task",
-        );
-        if (listCalls.length >= 2) {
-          try {
-            await tasks.resolveTaskListId(
+      const dispatch = async (call: Call, step?: Journal) => {
+        const args = call.args;
+        switch (call.name) {
+          case "list_tasks":
+            return tasks.listTasks(env, userId, args as ListTasksInput, step);
+          case "create_task":
+            return tasks.createTask(env, userId, args as CreateTaskInput, input.recordedAt, input.timezone, step);
+          case "update_task":
+            return tasks.updateTask(env, userId, args as UpdateTaskInput, input.recordedAt, input.timezone, step);
+          case "delete_task":
+            return tasks.deleteTask(env, userId, args as DeleteTaskInput, step);
+          case "list_events":
+            return calendar.listEvents(
               env,
               userId,
-              token,
-              listCalls[0]?.args.list_name as string | undefined,
+              input.recordedAt,
+              args as ListEventsInput,
+              input.timezone, step,
             );
-          } catch {
-            /* Dispatch surfaces underlying errors. */
-          }
+          case "create_event":
+            return calendar.createEvent(
+              env,
+              userId,
+              args as CreateEventInput,
+              input.recordedAt, input.timezone, step,
+            );
+          case "update_event":
+            return calendar.updateEvent(
+              env,
+              userId,
+              args as UpdateEventInput,
+              input.recordedAt, input.timezone, step,
+            );
+          case "delete_event":
+            return calendar.deleteEvent(env, userId, args as DeleteEventInput, step);
+          case "search_notes":
+            return keep.searchNotes(env, userId, args as SearchNotesInput);
+          case "create_note":
+            return keep.createNote(env, userId, args as CreateNoteInput);
+          case "update_note":
+            return keep.updateNote(env, userId, args as UpdateNoteInput);
+          case "delete_note":
+            return keep.deleteNote(env, userId, args as DeleteNoteInput);
+          default:
+            throw new UpstreamError(502, "gemini");
         }
-      }
-      const settled = await Promise.allSettled(
-        calls.map(async (call) => {
-          const args = call.args;
-          switch (call.name) {
-            case "list_tasks":
-              return tasks.listTasks(env, userId, args as ListTasksInput);
-            case "create_task":
-              return tasks.createTask(env, userId, args as CreateTaskInput);
-            case "update_task":
-              return tasks.updateTask(env, userId, args as UpdateTaskInput);
-            case "delete_task":
-              return tasks.deleteTask(env, userId, args as DeleteTaskInput);
-            case "list_events":
-              return calendar.listEvents(
-                env,
-                userId,
-                input.recordedAt,
-                args as ListEventsInput,
-              );
-            case "create_event":
-              return calendar.createEvent(
-                env,
-                userId,
-                args as CreateEventInput,
-              );
-            case "update_event":
-              return calendar.updateEvent(
-                env,
-                userId,
-                args as UpdateEventInput,
-              );
-            case "delete_event":
-              return calendar.deleteEvent(
-                env,
-                userId,
-                args as DeleteEventInput,
-              );
-            case "search_notes":
-              return keep.searchNotes(env, userId, args as SearchNotesInput);
-            case "create_note":
-              return keep.createNote(env, userId, args as CreateNoteInput);
-            case "update_note":
-              return keep.updateNote(env, userId, args as UpdateNoteInput);
-            case "delete_note":
-              return keep.deleteNote(env, userId, args as DeleteNoteInput);
-            default:
-              throw new UpstreamError(502, "gemini");
-          }
-        }),
-      );
-      const successes = settled.flatMap((x) =>
-        x.status === "fulfilled" && !Array.isArray(x.value)
-          ? [x.value as SinkMutationResult]
-          : [],
-      );
-      const failed = settled.find((x) => x.status === "rejected");
-      if (failed) {
-        for (const success of successes) {
-          actions.push(success.action);
-          undoEntries.push(success.undoEntry);
+      };
+      const values = [];
+      for (const [index, command] of calls.entries()) {
+        const step = journal?.at(`tool-${turn}-${index}`);
+        const work = () => dispatch(command, step);
+        let value;
+        try {
+          value = step ? await step.memo("outcome", work) : await work();
+        } catch (error) {
+          if (!(error instanceof tasks.TaskUpdateInterrupted)) throw error;
+          actions.push(error.mutation.action);
+          undoEntries.push(error.mutation.undoEntry);
+          throw error.cause;
         }
-        throw failed.reason instanceof UpstreamError
-          ? failed.reason
-          : new UpstreamError(502, "sink");
+        values.push(value);
+        if (!Array.isArray(value)) {
+          actions.push(value.action);
+          undoEntries.push(value.undoEntry);
+        }
       }
       const parts: GeminiPart[] = [];
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i];
-        const item = settled[i];
-        if (!call || !item || item.status !== "fulfilled") continue;
-        const value = item.value;
+        const value = values[i];
+        if (!call || !value) continue;
         if (Array.isArray(value)) {
           const domain =
             call.name === "list_tasks"
@@ -359,9 +340,6 @@ export async function runCaptureAgent(
                   : "",
               ids: value.map((x) => x.id),
             });
-        } else {
-          actions.push(value.action);
-          undoEntries.push(value.undoEntry);
         }
         parts.push({
           functionResponse: {
@@ -405,9 +383,15 @@ export async function runCaptureAgent(
   try {
     outcome = await run();
   } catch (error) {
+    if (journal) {
+      if (!actions.length) throw error;
+      return { ...result("ok", "Some changes completed"), failure: error };
+    }
     await compensate();
     throw error;
   }
+  if (outcome.status !== "ok" && actions.length && journal)
+    return { ...result("ok", "Some changes completed"), failure: new UpstreamError(502, "gemini") };
   if (outcome.status !== "ok") await compensate();
   return outcome;
 }

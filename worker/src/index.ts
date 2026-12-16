@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { Env, AppVariables, ApiErrorResponse } from "./types/env";
 import type { AgentInput } from "./types/gemini";
 import type { CaptureResponse } from "./types/capture";
@@ -8,19 +8,65 @@ import {
   handleAuthLogin,
   handleAuthCallback,
   requireWatchAuth,
+  sha256Hex,
 } from "./auth";
 import { runCaptureAgent } from "./agent";
-import { executeUndo, revertEntries } from "./undo";
+import { executeUndo } from "./undo";
+import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
+import type { UndoEntry } from "./types/sinks";
+import type { ApprovalDecision } from "./types/mcp";
+import { UpstreamError } from "./utils/http";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 
 const inFlight = new Set<string>();
-const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-app.onError((_error, c) => {
-  const response: ApiErrorResponse = {
-    error: "upstream_error",
-    display_summary: "Upstream error",
-  };
-  return c.json(response, 502);
+type App = { Bindings: Env; Variables: AppVariables };
+const app = new Hono<App>();
+const displayErrors = {
+  approval_denied: "Google action declined",
+  approval_unavailable: "Google needs confirmation",
+  google_policy_block: "Blocked by Google policy",
+  google_authorization_required: "Reauthorize Google",
+  google_request_rejected: "Google rejected the action",
+  write_outcome_unknown: "Check Google before retrying",
+  upstream_error: "Upstream error",
+};
+
+function errorResponse(error: unknown): ApiErrorResponse {
+  const code = error instanceof GoogleActionError ? error.code
+    : error instanceof UpstreamError && error.service === "google_oauth" ? "google_authorization_required"
+    : "upstream_error";
+  return { error: code, display_summary: displayErrors[code] };
+}
+
+function failureStatus(code: ApiErrorResponse["error"]): 403 | 409 | 502 {
+  if (code === "approval_denied" || code === "google_policy_block" || code === "google_authorization_required") return 403;
+  if (code === "approval_unavailable" || code === "write_outcome_unknown") return 409;
+  return 502;
+}
+
+function approvalDecision(c: Context<App>): ApprovalDecision | null | undefined {
+  const id = c.req.header("X-Approval-Id");
+  const choice = c.req.header("X-Approval-Decision");
+  if (!id && !choice) return undefined;
+  if (id && /^[0-9a-f-]{36}$/i.test(id) && (choice === "allow_once" || choice === "deny")) return { id, choice };
+  return null;
+}
+
+function approvalResponse(error: ApprovalRequired, fields: Record<string, unknown> = {}) {
+  return { error: "approval_required", display_summary: "Google approval needed", approval: error.prompt, ...fields };
+}
+
+async function rememberApproval(journal: Journal, error: ApprovalRequired): Promise<void> {
+  await journal.memo(`approval-${error.prompt.id}`, async () => true);
+}
+
+function approvalNotFound(c: Context<App>) {
+  return c.json({ error: "not_found", display_summary: "Approval not found" }, 404);
+}
+
+app.onError((error, c) => {
+  const response = errorResponse(error);
+  return c.json(response, failureStatus(response.error));
 });
 app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/admin/keys", handleIssueApiKey);
@@ -56,7 +102,7 @@ app.post("/v1/capture", async (c) => {
     ) ||
     !Number.isFinite(Date.parse(recorded_at)) ||
     typeof timezone !== "string" ||
-    !timezone ||
+    !timezone || /^[+-]/.test(timezone) ||
     typeof client_capture_id !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
       client_capture_id,
@@ -97,6 +143,8 @@ app.post("/v1/capture", async (c) => {
     )
       return invalid();
   }
+  const decision = approvalDecision(c);
+  if (decision === null) return invalid();
   const userId = c.get("userId");
   const key = `idem:${userId}:${client_capture_id}`;
   // The guard is isolate-local; KV has no cross-isolate atomic claim.
@@ -108,7 +156,7 @@ app.post("/v1/capture", async (c) => {
   inFlight.add(key);
   try {
     const cached = await c.env.PIPELINE_KV.get<CaptureResponse>(key, "json");
-    if (cached) return c.json(cached, 200);
+    if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
     if (!input) {
       const audio = data.audio as File;
       input = {
@@ -119,7 +167,31 @@ app.post("/v1/capture", async (c) => {
         timezone,
       };
     }
-    const result = await runCaptureAgent(c.env, userId, input);
+    const journal = new Journal(c.env.PIPELINE_KV, `work:${key}`, decision);
+    if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
+    if (await journal.get("cancelled"))
+      return c.json({ error: "capture_cancelled", display_summary: "Capture cancelled by Undo" }, 409);
+    const fingerprint = await sha256Hex(JSON.stringify([
+      input.recordedAt, input.timezone, input.kind,
+      input.kind === "text" ? input.transcript : await sha256Hex(input.buffer),
+      input.kind === "audio" ? input.mimeType : "",
+    ]));
+    const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}` }));
+    if (saved.fingerprint !== fingerprint) return invalid();
+    const agentInput = input;
+    const run = async () => {
+      try {
+        return await runCaptureAgent(c.env, userId, agentInput, journal);
+      } catch (error) {
+        if (error instanceof ApprovalRequired) {
+          await rememberApproval(journal, error);
+          return error;
+        }
+        throw error;
+      }
+    };
+    const result = await run();
+    if (result instanceof ApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
         { error: result.status, display_summary: "No speech detected" },
@@ -135,45 +207,66 @@ app.post("/v1/capture", async (c) => {
         { error: result.status, display_summary: "Multiple matches found" },
         409,
       );
+    async function saveUndo(entries: UndoEntry[]) {
+      const snapshot = JSON.stringify(entries);
+      const version = await sha256Hex(snapshot);
+      await journal.memo(`undo-saved-${version}`, async () => {
+        await c.env.PIPELINE_KV.put(`undo:${userId}:${saved.id}`, snapshot, { expirationTtl: 86400 });
+        return true;
+      });
+    }
+    if (result.failure instanceof ApprovalRequired) {
+      await journal.memo("partial", async () => {
+        await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
+        return true;
+      });
+      await saveUndo(result.undoEntries);
+      await rememberApproval(journal, result.failure);
+      return c.json(approvalResponse(result.failure, { capture_id: saved.id, actions: result.actions }), 409);
+    }
+    const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
     const response: CaptureResponse = {
-      capture_id: `cap_${crypto.randomUUID()}`,
+      capture_id: saved.id,
       client_capture_id,
       transcript: result.transcript,
       actions: result.actions,
+      ...(failure && { error: failure.error }),
       display_summary: formatDisplaySummary(result.display_summary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
-    try {
-      await c.env.PIPELINE_KV.put(
-        `undo:${userId}:${response.capture_id}`,
-        JSON.stringify(result.undoEntries),
-        { expirationTtl: 86400 },
-      );
-      await c.env.PIPELINE_KV.put(key, JSON.stringify(response), {
-        expirationTtl: 86400,
-      });
-    } catch (error) {
-      try {
-        await revertEntries(c.env, userId, result.undoEntries);
-      } catch {
-        /* Preserve the storage failure. */
-      }
-      throw error;
-    }
-    return c.json(response, 201);
+    await saveUndo(result.undoEntries);
+    await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
+    return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
     inFlight.delete(key);
   }
 });
 app.delete("/v1/capture/:capture_id", async (c) => {
-  const result = await executeUndo(
-    c.env,
-    c.get("userId"),
-    c.req.param("capture_id"),
-  );
-  return result
-    ? c.json(result, 200)
-    : c.json({ error: "not_found", display_summary: "Item not found" }, 404);
+  const decision = approvalDecision(c);
+  if (decision === null) return c.json({ error: "invalid_request", display_summary: "Invalid request" }, 400);
+  const userId = c.get("userId");
+  const captureId = c.req.param("capture_id");
+  const key = `work:undo:${userId}:${captureId}`;
+  const pending = await c.env.PIPELINE_KV.get(`capture:pending:${userId}:${captureId}`);
+  const locks = pending ? [key, pending] : [key];
+  const journal = new Journal(c.env.PIPELINE_KV, key, decision);
+  if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
+  if (locks.some(lock => inFlight.has(lock)))
+    return c.json({ error: "upstream_error", display_summary: "Undo in progress" }, 502);
+  for (const lock of locks) inFlight.add(lock);
+  try {
+    if (pending) await new Journal(c.env.PIPELINE_KV, `work:${pending}`).memo("cancelled", async () => true);
+    const result = await executeUndo(c.env, userId, captureId, journal);
+    return result
+      ? c.json(result, 200)
+      : c.json({ error: "not_found", display_summary: "Item not found" }, 404);
+  } catch (error) {
+    if (!(error instanceof ApprovalRequired)) throw error;
+    await rememberApproval(journal, error);
+    return c.json(approvalResponse(error, { capture_id: captureId, undone: false }), 409);
+  } finally {
+    for (const lock of locks) inFlight.delete(lock);
+  }
 });
 export { app };
 export default { fetch: app.fetch };

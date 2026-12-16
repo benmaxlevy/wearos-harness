@@ -6,6 +6,8 @@ import type { CaptureResponse } from "../../src/types/capture";
 import type { IssueApiKeyResponse } from "../../src/types/auth";
 import type { UndoEntry } from "../../src/types/sinks";
 import { mockKv } from "../helpers/mockKv";
+import { mockMcp, type MockCall } from "../helpers/mockMcp";
+import { eventInstant } from "../../src/utils/time";
 import { mockFetch } from "../helpers/mockFetch";
 
 const id = "550e8400-e29b-41d4-a716-446655440000";
@@ -47,6 +49,47 @@ let taskBearer: string | null;
 let deletedTask: Record<string, unknown> | null;
 let deletedEvent: Record<string, unknown> | null;
 let restoring: boolean;
+let approvalTool: string | undefined;
+let approvalCalls: MockCall[];
+let dropCreateResponse: boolean;
+
+function maybeAsk(rpc: MockCall) {
+  if (rpc.params.name !== approvalTool) return;
+  approvalCalls.push(rpc);
+  if (rpc.params.inputResponses) return;
+  return json({ jsonrpc: "2.0", id: rpc.id, result: {
+    resultType: "input_required", requestState: '{"opaque":"bound to the call"}',
+    inputRequests: { approval_choice: {
+      method: "elicitation/create", params: { mode: "form", message: "Review this action",
+        requestedSchema: { properties: { approval_choice: {
+          title: "Allow once?", enum: ["ALLOW_ONCE", "DENY_ONCE"],
+        } } },
+      },
+    } },
+  } });
+}
+
+function eventFields(args: Record<string, unknown>, previous?: Record<string, unknown>) {
+  const start = args.startTime as string | undefined;
+  const end = args.endTime as string | undefined;
+  const zone = args.timeZone as string ?? "UTC";
+  const asInstant = (date: string) => new Date(eventInstant(date, zone)).toISOString();
+  const oldStart = (previous?.start as { dateTime: string })?.dateTime;
+  const oldEnd = (previous?.end as { dateTime: string })?.dateTime;
+  return {
+    ...previous,
+    ...(args.summary !== undefined && { summary: args.summary }),
+    ...(typeof args.description === "string" && args.description !== "" && { description: args.description }),
+    ...(args.description === "" && { description: null }),
+    ...(args.location !== undefined && { location: args.location }),
+    ...(args.attendees !== undefined && { attendees: args.attendees }),
+    ...(args.overrideReminders !== undefined && { overrideReminders: args.overrideReminders }),
+    ...(args.useDefaultReminders !== undefined && { useDefaultReminders: args.useDefaultReminders }),
+    ...(start && { start: { dateTime: asInstant(start) } }),
+    ...(end ? { end: { dateTime: asInstant(end) } } : start && oldStart && oldEnd ?
+      { end: { dateTime: new Date(Date.parse(asInstant(start)) + Date.parse(oldEnd) - Date.parse(oldStart)).toISOString() } } : {}),
+  };
+}
 
 async function provision(user: string) {
   const response = await app.request(
@@ -83,7 +126,7 @@ async function oauth(user: string) {
   ).toBe(200);
   expect(await env.PIPELINE_KV.get(`oauth:state:${state}`)).toBeNull();
 }
-function capture(token = key, captureId = id) {
+function capture(token = key, captureId = id, headers = {}, transcript = "hello") {
   return app.request(
     "/v1/capture",
     {
@@ -92,9 +135,10 @@ function capture(token = key, captureId = id) {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         "Idempotency-Key": captureId,
+        ...headers,
       },
       body: JSON.stringify({
-        transcript: "hello",
+        transcript,
         recorded_at: "2026-12-15T17:33:00-05:00",
         timezone: "America/New_York",
         client_capture_id: captureId,
@@ -130,11 +174,14 @@ beforeEach(async () => {
   tokenRequests = [];
   taskBearer = null;
   restoring = false;
+  approvalTool = undefined;
+  approvalCalls = [];
+  dropCreateResponse = false;
   deletedTask = {
     id: "old-task",
     title: "Task to delete",
-    notes: "Remember",
-    status: "needsAction",
+    description: "Remember",
+    taskListId: "list",
   };
   deletedEvent = {
     id: "old-event",
@@ -187,62 +234,71 @@ beforeEach(async () => {
         return reply(...next);
       },
     },
-    {
-      method: "GET",
-      url: "https://tasks.googleapis.com/tasks/v1/users/@me/lists",
-      response: (r) => {
-        taskBearer = r.headers.get("authorization");
-        return json({ items: [{ id: "list", title: "My Tasks" }] });
-      },
-    },
-    {
-      method: "POST",
-      url: "https://tasks.googleapis.com/tasks/v1/lists/list/tasks",
-      response: async (r) => {
-        const body = (await r.json()) as object;
-        if (restoring) {
+    mockMcp("tasks", (rpc, request) => {
+      const { name, arguments: args } = rpc.params;
+      taskBearer = request.headers.get("authorization");
+      const approval = maybeAsk(rpc);
+      if (approval) return approval;
+      switch (name) {
+        case "list_task_lists": return { taskLists: [{ id: "list", title: "My Tasks" }] };
+        case "list_tasks": return { tasks: deletedTask ? [deletedTask] : [] };
+        case "get_task": return deletedTask;
+        case "create_task":
+          mutations.push("task:create");
+          created.add("task");
+          if (dropCreateResponse) throw new Error("socket closed after the write");
+          return { id: "task", ...args };
+        case "delete_task":
+          if (args.taskId === "old-task") {
+            mutations.push("task:remove");
+            deletedTask = { ...deletedTask, deleted: true };
+          } else {
+            mutations.push("task:delete");
+            created.delete("task");
+          }
+          return { id: args.taskId, deleted: true };
+        case "undelete_task":
           mutations.push("task:restore");
-          deletedTask = { id: "new-task", ...body };
-          return json(deletedTask);
-        }
-        mutations.push("task:create");
-        created.add("task");
-        return json({ id: "task", ...body });
-      },
-    },
-    {
-      method: "DELETE",
-      url: "https://tasks.googleapis.com/tasks/v1/lists/list/tasks/task",
-      response: () => {
-        mutations.push("task:delete");
-        created.delete("task");
-        return new Response(null, { status: 204 });
-      },
-    },
-    {
-      method: "POST",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events",
-      response: async (r) => {
-        const body = (await r.json()) as object;
-        if (restoring) {
-          mutations.push("event:restore");
-          deletedEvent = { id: "new-event", ...body };
-          return json(deletedEvent);
-        }
-        mutations.push("event:create");
-        created.add("event");
-        return json({ id: "event", ...body });
-      },
-    },
-    {
-      method: "DELETE",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events/event",
-      response: () => {
-        mutations.push("event:delete");
-        created.delete("event");
-        return new Response(null, { status: 204 });
-      },
-    },
+          deletedTask = { ...deletedTask, deleted: false };
+          return deletedTask;
+        default: throw new Error("Unexpected Tasks tool " + name);
+      }
+    }),
+    mockMcp("calendar", rpc => {
+      const { name, arguments: args, inputResponses } = rpc.params;
+      const approval = maybeAsk(rpc);
+      if (approval) return approval;
+      if (inputResponses?.approval_choice && (inputResponses.approval_choice as { action: string }).action === "decline")
+        return json({ jsonrpc: "2.0", id: rpc.id, result: { resultType: "complete", isError: true,
+          content: [{ type: "text", text: "Action canceled. The user declined the confirmation request." }] } });
+      switch (name) {
+        case "list_events": return { events: [restoring ? deletedEvent : event] };
+        case "get_event": return args.eventId === "old-event" ? deletedEvent : event;
+        case "create_event":
+          if (restoring) {
+            mutations.push("event:restore");
+            deletedEvent = { id: "new-event", ...eventFields(args) };
+            return deletedEvent;
+          }
+          mutations.push("event:create");
+          created.add("event");
+          return { id: "event", ...eventFields(args) };
+        case "delete_event":
+          if (args.eventId === "old-event") {
+            mutations.push("event:remove");
+            deletedEvent = null;
+          } else {
+            mutations.push("event:delete");
+            created.delete("event");
+          }
+          return { id: args.eventId, status: "cancelled" };
+        case "update_event":
+          mutations.push("event:patch");
+          event = eventFields(args, event);
+          return event;
+        default: throw new Error("Unexpected Calendar tool " + name);
+      }
+    }),
     {
       method: "POST",
       url: "https://keep.example/notes",
@@ -310,58 +366,6 @@ beforeEach(async () => {
         return new Response(null, { status: 204 });
       },
     },
-    {
-      method: "GET",
-      url: "https://tasks.googleapis.com/tasks/v1/lists/list/tasks?showCompleted=false",
-      response: () => json({ items: deletedTask ? [deletedTask] : [] }),
-    },
-    {
-      method: "GET",
-      url: "https://tasks.googleapis.com/tasks/v1/lists/list/tasks/old-task",
-      response: () => json(deletedTask),
-    },
-    {
-      method: "DELETE",
-      url: "https://tasks.googleapis.com/tasks/v1/lists/list/tasks/old-task",
-      response: () => {
-        mutations.push("task:remove");
-        deletedTask = null;
-        return new Response(null, { status: 204 });
-      },
-    },
-    {
-      method: "GET",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=2026-12-14T22%3A33%3A00.000Z&timeMax=2026-12-29T22%3A33%3A00.000Z&q=Dentist",
-      response: () => json({ items: [restoring ? deletedEvent : event] }),
-    },
-    {
-      method: "GET",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events/old-event",
-      response: () => json(deletedEvent),
-    },
-    {
-      method: "DELETE",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events/old-event",
-      response: () => {
-        mutations.push("event:remove");
-        deletedEvent = null;
-        return new Response(null, { status: 204 });
-      },
-    },
-    {
-      method: "GET",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events/existing-event",
-      response: () => json(event),
-    },
-    {
-      method: "PATCH",
-      url: "https://www.googleapis.com/calendar/v3/calendars/primary/events/existing-event",
-      response: async (r) => {
-        mutations.push("event:patch");
-        event = { ...event, ...((await r.json()) as object) };
-        return json(event);
-      },
-    },
   ]);
   key = await provision("user_a");
 });
@@ -385,7 +389,7 @@ it("moves an event and appends a checklist, then restores snapshots in reverse o
   const response = await capture();
   expect(response.status).toBe(201);
   const result = (await response.json()) as CaptureResponse;
-  expect(event.start).toMatchObject({ dateTime: "2026-12-17T10:00:00Z" });
+  expect(event.start).toMatchObject({ dateTime: "2026-12-17T10:00:00.000Z" });
   expect(event.end).toMatchObject({ dateTime: "2026-12-17T11:00:00.000Z" });
   expect(event.description).toBe("New detail");
   expect(event.location).toBe("Office");
@@ -411,7 +415,7 @@ it("moves an event and appends a checklist, then restores snapshots in reverse o
       .reverse(),
   );
   expect(notes[0]!.list_items).toEqual([{ text: "Milk", checked: true }]);
-  expect(event.start).toMatchObject({ dateTime: "2026-12-16T10:00:00Z" });
+  expect(event.start).toMatchObject({ dateTime: "2026-12-16T10:00:00.000Z" });
   expect(event.location).toBe("Office");
   expect(event.description).toBeNull();
   expect(event.attendees).toEqual([{ email: "a@example.com" }]);
@@ -452,7 +456,7 @@ it.each([0, 1, 2])("guards deletion with %i search matches", async (count) => {
   expect(notes[0]!.trashed).toBe(false);
   expect(mutations).toEqual(["note:trash-existing", "note:untrash"]);
 });
-it("recreates deleted task and event snapshots in reverse order only once", async () => {
+it("undeletes a task and recreates a deleted event in reverse order only once", async () => {
   await oauth("user_a");
   restoring = true;
   parts.push(
@@ -469,7 +473,7 @@ it("recreates deleted task and event snapshots in reverse order only once", asyn
   const response = await capture();
   expect(response.status).toBe(201);
   const result = (await response.json()) as CaptureResponse;
-  expect(deletedTask).toBeNull();
+  expect(deletedTask).toMatchObject({ id: "old-task", deleted: true });
   expect(deletedEvent).toBeNull();
   const entries = await env.PIPELINE_KV.get<UndoEntry[]>(
     `undo:user_a:${result.capture_id}`,
@@ -488,17 +492,14 @@ it("recreates deleted task and event snapshots in reverse order only once", asyn
       .map((e) => (e.domain === "tasks" ? "task:restore" : "event:restore"))
       .reverse(),
   );
-  expect(deletedTask).toEqual({
-    id: "new-task",
-    title: "Task to delete",
-    notes: "Remember",
-    status: "needsAction",
+  expect(deletedTask).toMatchObject({
+    id: "old-task", deleted: false, title: "Task to delete", description: "Remember", taskListId: "list",
   });
-  expect(deletedEvent).toEqual({
+  expect(deletedEvent).toMatchObject({
     id: "new-event",
     summary: "Dentist",
-    start: { dateTime: "2026-12-16T10:00:00Z" },
-    end: { dateTime: "2026-12-16T11:00:00Z" },
+    start: { dateTime: "2026-12-16T10:00:00.000Z" },
+    end: { dateTime: "2026-12-16T11:00:00.000Z" },
     location: "Office",
     attendees: [{ email: "a@example.com" }],
   });
@@ -648,4 +649,145 @@ it("accepts watch audio and rejects oversized uploads", async () => {
   expect(requests[0]).toMatchObject({
     contents: [{ parts: [{ inlineData: { mimeType: "audio/m4a" } }] }],
   });
+});
+
+it("resumes a pending capture and a pending Undo only after explicit approval", async () => {
+  await oauth("user_a");
+  approvalTool = "create_event";
+  parts.push([
+    call("create_task", { title: "Trash", scheduled_iso: "tomorrowT19:00:00" }),
+    call("create_event", { summary: "Dinner", start_iso: "tomorrowT19:00:00", popup_reminder_minutes: 5 }),
+  ]);
+  const pending = await capture();
+  expect(pending.status).toBe(409);
+  const payload = await pending.json() as { error: string; approval: { id: string; allow_once: boolean } };
+  expect(payload).toMatchObject({ error: "approval_required", approval: { allow_once: true, tool: "create_event" } });
+  expect(JSON.stringify(payload)).not.toContain("opaque");
+  expect(mutations).toEqual(["task:create"]);
+  expect((await capture()).status).toBe(409);
+  const headers = { "X-Approval-Id": payload.approval.id, "X-Approval-Decision": "allow_once" };
+  expect((await capture(key, id, headers, "changed command")).status).toBe(400);
+  const other = await provision("user_b");
+  const otherResponse = await capture(other, id, headers);
+  expect(otherResponse.status).toBe(404);
+  const approved = await capture(key, id, headers);
+  expect(approved.status).toBe(201);
+  expect(approvalCalls[1]?.params.arguments).toEqual(approvalCalls[0]?.params.arguments);
+  expect(approvalCalls[1]?.params).toMatchObject({
+    requestState: '{"opaque":"bound to the call"}',
+    inputResponses: { approval_choice: { action: "accept", content: { approval_choice: "ALLOW_ONCE" } } },
+  });
+  const complete = await approved.json() as CaptureResponse;
+  expect(complete.actions.map(action => action.backend)).toEqual(["mcp", "mcp"]);
+  expect(mutations).toEqual(["task:create", "event:create"]);
+  expect((await capture(key, id, headers)).status).toBe(200);
+  expect(requests).toHaveLength(1);
+
+  approvalTool = "delete_event";
+  const undo = (extra = {}) => app.request(`/v1/capture/${complete.capture_id}`, {
+    method: "DELETE", headers: { Authorization: `Bearer ${key}`, ...extra },
+  }, env);
+  const pendingUndo = await undo();
+  expect(pendingUndo.status).toBe(409);
+  const undoBody = await pendingUndo.json() as { approval: { id: string } };
+  expect(undoBody).toMatchObject({ error: "approval_required", undone: false });
+  expect((await undo(headers)).status).toBe(404);
+  expect(created.size).toBe(2);
+  const approvedUndo = await undo({ "X-Approval-Id": undoBody.approval.id, "X-Approval-Decision": "allow_once" });
+  expect(await approvedUndo.json()).toMatchObject({ undone: true, reverted_count: 2 });
+  expect(created.size).toBe(0);
+  expect(await (await undo()).json()).toMatchObject({ undone: true, reverted_count: 0 });
+});
+
+it("reports denial without performing the write or asking Gemini to retry it", async () => {
+  await oauth("user_a");
+  approvalTool = "create_event";
+  parts.push([call("create_event", { summary: "Dinner", start_iso: "+5m" })]);
+  const pending = await capture();
+  const { approval } = await pending.json() as { approval: { id: string } };
+  const denied = await capture(key, id, { "X-Approval-Id": approval.id, "X-Approval-Decision": "deny" });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({ error: "approval_denied" });
+  expect((await capture()).status).toBe(403);
+  expect(requests).toHaveLength(1);
+  expect(mutations).toEqual([]);
+});
+
+it("does not repeat an MCP write after a lost response", async () => {
+  await oauth("user_a");
+  dropCreateResponse = true;
+  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })]);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await capture();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "write_outcome_unknown" });
+  }
+  expect(requests).toHaveLength(1);
+  expect(mutations).toEqual(["task:create"]);
+});
+
+it("recovers capture result storage after a confirmed write without repeating it", async () => {
+  await oauth("user_a");
+  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })]);
+  const put = env.PIPELINE_KV.put.bind(env.PIPELINE_KV);
+  let fail = true;
+  vi.spyOn(env.PIPELINE_KV, "put").mockImplementation(async (key, value, options) => {
+    if (fail && key.startsWith("idem:")) {
+      fail = false;
+      throw new Error("storage failure");
+    }
+    await put(key, value, options);
+  });
+  try {
+    expect((await capture()).status).toBe(502);
+    expect((await capture()).status).toBe(201);
+    expect((await capture()).status).toBe(200);
+    expect(requests).toHaveLength(1);
+    expect(mutations).toEqual(["task:create"]);
+  } finally {
+    vi.mocked(env.PIPELINE_KV.put).mockRestore();
+  }
+});
+
+it("can Undo the completed part of a capture while another write waits for approval", async () => {
+  await oauth("user_a");
+  approvalTool = "create_event";
+  parts.push([
+    call("create_task", { title: "Trash", scheduled_iso: "+5m" }),
+    call("create_event", { summary: "Dinner", start_iso: "+8m" }),
+  ]);
+  const response = await capture();
+  const pending = await response.json() as { capture_id: string; approval: { id: string } };
+  expect(response.status).toBe(409);
+  expect(pending).toMatchObject({ actions: [{ domain: "tasks", external_id: "task", backend: "mcp" }] });
+  const undo = await app.request(`/v1/capture/${pending.capture_id}`, {
+    method: "DELETE", headers: { Authorization: `Bearer ${key}` },
+  }, env);
+  expect(await undo.json()).toMatchObject({ undone: true, reverted_count: 1 });
+  const declined = await capture(key, id, { "X-Approval-Id": pending.approval.id, "X-Approval-Decision": "allow_once" });
+  expect(declined.status).toBe(409);
+  expect(await declined.json()).toMatchObject({ error: "capture_cancelled" });
+  expect(mutations).toEqual(["task:create", "task:delete"]);
+});
+
+it("replays the exact Calendar delete after the unique lookup and Google approval", async () => {
+  await oauth("user_a");
+  restoring = true;
+  approvalTool = "delete_event";
+  parts.push(
+    [call("list_events", { query: "Dentist" })],
+    [call("delete_event", { event_id: "old-event" })],
+    [final],
+  );
+  const pending = await capture();
+  expect(pending.status).toBe(409);
+  const data = await pending.json() as { approval: { id: string } };
+  expect(data).toMatchObject({ error: "approval_required", approval: { tool: "delete_event" } });
+  expect(mutations).toEqual([]);
+  expect(requests).toHaveLength(2);
+  const resumed = await capture(key, id, { "X-Approval-Id": data.approval.id, "X-Approval-Decision": "allow_once" });
+  expect(resumed.status).toBe(201);
+  expect(requests).toHaveLength(3);
+  expect(mutations).toEqual(["event:remove"]);
+  expect(approvalCalls[0]?.params.arguments).toEqual(approvalCalls[1]?.params.arguments);
 });

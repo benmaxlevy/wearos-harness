@@ -176,6 +176,7 @@
 
 ### `WKR-005`: Google Tasks Sink
 - **Status:** `DONE`
+- **Migration:** `WKR-012` moved new captures to MCP. The original REST implementation is used for legacy Undo.
 - **Wave:** 3
 - **Depends On:** `WKR-002`, `WKR-003`, `WKR-004`
 - **Files:**
@@ -206,6 +207,7 @@
 
 ### `WKR-006`: Google Calendar Sink
 - **Status:** `DONE`
+- **Migration:** `WKR-012` moved new captures to MCP. The original REST implementation is used for legacy Undo.
 - **Wave:** 3
 - **Depends On:** `WKR-002`, `WKR-003`, `WKR-004`
 - **Files:**
@@ -384,3 +386,25 @@ Write a full end-to-end test suite exercising `app.request()` against in-memory 
 #### Acceptance Criteria
 - [ ] All 8 E2E scenarios pass deterministically via `npm test` with zero real network calls.
 - [ ] `cd worker && npm run typecheck && npm test` exits `0` with zero warnings/errors.
+
+## Wave 8 — Google Workspace MCP
+
+### `WKR-012` — Google Tasks and Calendar MCP Migration
+
+- **Status:** `DONE`
+- **Depends On:** `WKR-011`
+- **Verification:** Mocked Worker checks run through `npm run typecheck` and `npm test`.
+
+#### Acceptance Criteria
+
+- The Worker discovers both Google catalogs over Streamable HTTP while retaining the fixed 12 Gemini commands, the per-user OAuth flow and the three-turn limit.
+- Task schedules use the service's actual date/time/zone fields. Explicit deadlines use a separate field. Calendar supports timed events and requested popup overrides. Tests use the capture's original local date and cross a daylight-saving transition.
+- Updates and deletes require a unique lookup. Form approval pauses the write and resumes only with the saved Google arguments and an explicit decision. A delayed or repeated request reuses confirmed progress.
+- Undo uses the recorded backend and ID, restores schedules and reminders from snapshots, and surfaces Google approvals. The legacy REST routes remain available to old records.
+- [Local OAuth setup and Postman requests](design-doc.md#6-local-google-oauth-and-postman-verification) cover manual verification and preserve local credentials and KV state.
+
+### `WKR-013` — Live Google and Galaxy Watch Verification
+
+- **Status:** `TODO`
+- **Depends On:** `WKR-012`
+- Use the configured Google account to complete the Postman Task and Calendar tests, check the saved schedule and popup against the expected time, and verify notification delivery on Android and the paired Galaxy Watch. Verify Undo in Google, including the approval response when the serving policy requires it. Record account and device results separately from the mocked tests.
