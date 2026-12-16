@@ -11,6 +11,7 @@ import {
   sha256Hex,
 } from "./auth";
 import { handlePairingPoll, handlePairingStart } from "./pairing";
+import { handleOwnerMigration } from "./migration";
 import {
   handleSetupGoogleCallback,
   handleSetupGoogleConnect,
@@ -81,6 +82,7 @@ app.onError((error, c) => {
 });
 app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/admin/keys", handleIssueApiKey);
+app.post("/admin/migrate-owner", handleOwnerMigration);
 app.get("/auth/login", handleAuthLogin);
 app.get("/auth/callback", handleAuthCallback);
 app.post("/pairing/start", handlePairingStart);

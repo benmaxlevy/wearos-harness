@@ -438,7 +438,7 @@ The first release is for the owner. Build and test the account and device bounda
 
 ### `WKR-016` — Owner Migration, Documentation, and Rollout Verification
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-015`, `WEAR-001`
 - Bind the owner's verified Google subject to the existing `userId` and import legacy device credential hashes and status. Have the owner reconnect Google to bind the grant to their verified account. Verify the migration before retiring legacy lookup and provisioning endpoints. Keep the first enrollment restricted to the owner.
 - Update the design and setup walkthrough with local D1 and OAuth configuration, owner setup, watch pairing and revocation, reconnecting Google, migration, and the steps needed before opening enrollment. Keep the existing Postman instructions labeled for the manual flow until it is retired.

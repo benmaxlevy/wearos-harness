@@ -10,6 +10,7 @@ export type Env = {
   GOOGLE_CONNECT_REDIRECT_URI?: string;
   ENROLLMENT_MODE?: string;
   ALLOWED_GOOGLE_SUBS?: string;
+  RETIRE_LEGACY_AUTH?: string;
   AUTH_SETUP_SECRET: string;
   GEMINI_API_KEY: string;
   GOOGLE_CLIENT_ID: string;

@@ -1,9 +1,12 @@
+
 import type {
   DeviceAuthRow,
   DeviceRow,
   PairingAttemptRow,
   RateLimitRow,
 } from "./types/pairing";
+import type { MigrationDeviceInsert } from "./types/migration";
+
 import type {
   OAuthTransactionKind,
   OAuthTransactionRow,
@@ -402,4 +405,77 @@ export async function revokeDeviceForUser(
     .bind(input.nowIso, input.deviceId, input.userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
+}
+
+/** Loads any user rows matching either internal user_id or Google subject. */
+export async function findUsersByIdOrGoogleSub(
+  db: D1Database,
+  userId: string,
+  googleSub: string,
+): Promise<SetupUserRow[]> {
+  const result = await primaryD1(db)
+    .prepare("SELECT * FROM users WHERE user_id = ? OR google_sub = ?")
+    .bind(userId, googleSub)
+    .all<SetupUserRow>();
+  return result.results;
+}
+
+/** Loads a device record by credential hash using primary-pinned read consistency. */
+export async function getDeviceByTokenHash(
+  db: D1Database,
+  tokenHash: string,
+): Promise<DeviceRow | null> {
+  return primaryD1(db)
+    .prepare("SELECT * FROM devices WHERE token_hash = ?")
+    .bind(tokenHash)
+    .first<DeviceRow>();
+}
+
+/** Atomically applies owner account mapping and legacy device imports in D1. */
+export async function applyOwnerMigration(
+  db: D1Database,
+  input: {
+    userExists: boolean;
+    userId: string;
+    googleSub: string;
+    email: string | null;
+    nowIso: string;
+    devicesToInsert: MigrationDeviceInsert[];
+  },
+): Promise<void> {
+  const userStatement = input.userExists
+    ? db
+        .prepare(
+          `UPDATE users
+           SET email = COALESCE(?, email), updated_at = ?
+           WHERE user_id = ? AND google_sub = ?`,
+        )
+        .bind(input.email, input.nowIso, input.userId, input.googleSub)
+    : db
+        .prepare(
+          `INSERT INTO users (
+             user_id, google_sub, email, google_connected_at, google_scopes, created_at, updated_at
+           )
+           VALUES (?, ?, ?, NULL, NULL, ?, ?)`,
+        )
+        .bind(input.userId, input.googleSub, input.email, input.nowIso, input.nowIso);
+
+  const deviceStatements = input.devicesToInsert.map((device) =>
+    db
+      .prepare(
+        `INSERT INTO devices (id, user_id, label, token_hash, created_at, linked_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        device.id,
+        device.userId,
+        device.label,
+        device.tokenHash,
+        device.createdAt,
+        device.linkedAt,
+        device.revokedAt,
+      ),
+  );
+
+  await db.batch([userStatement, ...deviceStatements]);
 }

@@ -32,13 +32,23 @@ export function mockKv(): KVNamespace {
     async delete(key: string) {
       entries.delete(key);
     },
-    async list(options?: { prefix?: string; limit?: number }) {
-      const keys = [...entries.keys()]
+    async list(options?: { prefix?: string; limit?: number; cursor?: string }) {
+      const allKeys = [...entries.keys()]
         .filter((key) => live(key) && key.startsWith(options?.prefix ?? ""))
         .sort()
-        .slice(0, options?.limit)
         .map((name) => ({ name }));
-      return { keys, list_complete: true, cacheStatus: null };
+      const parsedOffset = options?.cursor ? Number.parseInt(options.cursor, 10) : 0;
+      const start = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+      const limit = options?.limit ?? allKeys.length;
+      const keys = allKeys.slice(start, start + limit);
+      const next = start + keys.length;
+      const list_complete = next >= allKeys.length;
+      return {
+        keys,
+        list_complete,
+        ...(list_complete ? {} : { cursor: String(next) }),
+        cacheStatus: null,
+      };
     },
   } as unknown as KVNamespace;
 }

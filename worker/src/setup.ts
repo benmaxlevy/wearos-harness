@@ -205,9 +205,11 @@ async function getConnectionStatus(
     .map((scope) => scope.trim())
     .filter(Boolean);
 
-  const tasksConnected = hasRefreshToken && (scopes.length === 0 || scopes.includes(TASKS_SCOPE));
+  const isVerifiedConnection = session.google_connected_at !== null;
+  const tasksConnected =
+    hasRefreshToken && isVerifiedConnection && scopes.includes(TASKS_SCOPE);
   const calendarConnected =
-    hasRefreshToken && (scopes.length === 0 || scopes.includes(CALENDAR_SCOPE));
+    hasRefreshToken && isVerifiedConnection && scopes.includes(CALENDAR_SCOPE);
   const needsReconnect =
     hasRefreshToken || session.google_connected_at !== null;
 

@@ -10,3 +10,7 @@ export type GoogleTokenResponse = {
   scope?: string;
   id_token?: string;
 };
+export type LegacyAuthRetiredResponse = {
+  error: "legacy_auth_retired";
+  display_summary: string;
+};

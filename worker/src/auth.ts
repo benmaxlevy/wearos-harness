@@ -1,6 +1,12 @@
 import type { Context, MiddlewareHandler } from "hono";
 import type { Env, AppVariables } from "./types/env";
-import type { ApiKeyRecord, OAuthStateRecord, GoogleTokenResponse, IssueApiKeyResponse } from "./types/auth";
+import type {
+  ApiKeyRecord,
+  OAuthStateRecord,
+  GoogleTokenResponse,
+  IssueApiKeyResponse,
+  LegacyAuthRetiredResponse,
+} from "./types/auth";
 import type { HealthResponse } from "./types/capture";
 import { getDeviceAuthByTokenHash } from "./db";
 import { fetchJson, UpstreamError } from "./utils/http";
@@ -12,6 +18,18 @@ export const GOOGLE_OAUTH_SCOPES = [
 type App = { Bindings: Env; Variables: AppVariables };
 const unauthorized = (c: Context<App>) => c.json({ error: "unauthorized", display_summary: "Unauthorized" }, 401);
 const invalid = (c: Context<App>) => c.json({ error: "invalid_request", display_summary: "Invalid request" }, 400);
+const retiredJson = (c: Context<App>) => {
+  const body: LegacyAuthRetiredResponse = {
+    error: "legacy_auth_retired",
+    display_summary: "Use /setup to link watches",
+  };
+  return c.json(body, 410);
+};
+const retiredHtml = (c: Context<App>) =>
+  c.html(
+    '<!doctype html><html><body>Legacy OAuth flow retired. Use <a href="/setup">/setup</a> to link watches.</body></html>',
+    410,
+  );
 export function timingSafeEqual(a: string, b: string): boolean {
   const encoder = new TextEncoder();
   const encodedA = encoder.encode(a);
@@ -22,7 +40,13 @@ export async function sha256Hex(input: string | ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", typeof input === "string" ? new TextEncoder().encode(input) : input);
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
-const validSecret = (secret: string | undefined, env: Env) => !!secret && !!env.AUTH_SETUP_SECRET && timingSafeEqual(secret, env.AUTH_SETUP_SECRET);
+export function isLegacyAuthRetired(env: Env): boolean {
+  return env.RETIRE_LEGACY_AUTH?.trim().toLowerCase() === "true";
+}
+export function isValidAdminSecret(c: Context<App>): boolean {
+  const secret = c.req.header("X-Admin-Secret") ?? c.req.query("secret");
+  return !!secret && !!c.env.AUTH_SETUP_SECRET && timingSafeEqual(secret, c.env.AUTH_SETUP_SECRET);
+}
 export const requireWatchAuth: MiddlewareHandler<App> = async (c, next) => {
   const token = /^Bearer ([^\s]+)$/i.exec(c.req.header("Authorization") ?? "")?.[1];
   if (!token) return unauthorized(c);
@@ -36,13 +60,15 @@ export const requireWatchAuth: MiddlewareHandler<App> = async (c, next) => {
       return;
     }
   }
+  if (isLegacyAuthRetired(c.env)) return unauthorized(c);
   const record = await c.env.PIPELINE_KV.get<ApiKeyRecord>(`apikey:${tokenHash}`, "json");
   if (!record || record.active !== true || typeof record.userId !== "string" || !record.userId) return unauthorized(c);
   c.set("userId", record.userId);
   await next();
 };
 export async function handleIssueApiKey(c: Context<App>) {
-  if (!validSecret(c.req.header("X-Admin-Secret") ?? c.req.query("secret"), c.env)) return unauthorized(c);
+  if (isLegacyAuthRetired(c.env)) return retiredJson(c);
+  if (!isValidAdminSecret(c)) return unauthorized(c);
   let body: unknown;
   try {
     body = await c.req.json();
@@ -62,7 +88,10 @@ export async function handleIssueApiKey(c: Context<App>) {
   return c.json(response, 201);
 }
 export async function handleAuthLogin(c: Context<App>) {
-  if (!validSecret(c.req.header("X-Admin-Secret") ?? c.req.query("secret"), c.env)) return unauthorized(c);
+  if (isLegacyAuthRetired(c.env)) {
+    return c.req.header("Accept") === "application/json" ? retiredJson(c) : retiredHtml(c);
+  }
+  if (!isValidAdminSecret(c)) return unauthorized(c);
   const userId = c.req.query("user_id") ?? "default";
   if (!userId.trim()) return invalid(c);
   const state = crypto.randomUUID();
@@ -97,6 +126,7 @@ export async function saveGoogleTokens(env: Env, userId: string, token: GoogleTo
   await cacheToken(env, userId, token);
 }
 export async function handleAuthCallback(c: Context<App>) {
+  if (isLegacyAuthRetired(c.env)) return retiredHtml(c);
   const code = c.req.query("code"), state = c.req.query("state");
   if (!code || !state || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(state)) return invalid(c);
   const key = `oauth:state:${state}`;
