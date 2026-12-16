@@ -637,11 +637,11 @@ export async function handleSetupSignInCallback(c: Context<App>): Promise<Respon
   }
 
   if (!isGoogleSubAllowed(c.env, identity.sub)) {
-    return renderErrorHtml(
-      c,
-      403,
-      "This Google account is not authorized for enrollment.",
-    );
+    const hasAllowlist = Boolean(c.env.ALLOWED_GOOGLE_SUBS?.trim());
+    const message = hasAllowlist
+      ? "This Google account is not authorized for enrollment."
+      : `This Google account is not authorized for enrollment. Set ALLOWED_GOOGLE_SUBS to "${identity.sub}" to admit this owner account.`;
+    return renderErrorHtml(c, 403, message);
   }
 
   const user = await upsertUserByGoogleSub(c.env.DB, {
