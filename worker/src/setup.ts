@@ -49,7 +49,7 @@ import {
 
 type App = { Bindings: Env; Variables: AppVariables };
 
-const SESSION_COOKIE = "setup_session";
+export const SESSION_COOKIE = "setup_session";
 const OAUTH_TX_COOKIE = "setup_oauth_tx";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const OAUTH_TX_TTL_SECONDS = 600;
@@ -59,12 +59,21 @@ const CALENDAR_SCOPE = GOOGLE_OAUTH_SCOPES[1];
 
 const STATUS_NOTICES: Record<string, SetupNotice> = {
   connected: { kind: "success", message: "Google Tasks and Calendar connected." },
+  integration_connected: { kind: "success", message: "Integration connected." },
+  integration_step_up_required: {
+    kind: "error",
+    message: "Integration authorized, but additional scopes are required to access tools.",
+  },
+  integration_unverified: {
+    kind: "error",
+    message: "Integration authorized, but tool discovery could not be completed yet.",
+  },
   signed_out: { kind: "success", message: "Signed out." },
   linked: { kind: "success", message: "Watch linked." },
   removed: { kind: "success", message: "Watch removed." },
 };
 
-function buildSessionNav(
+export function buildSessionNav(
   session: SetupSessionWithUser,
   activeTab: ActiveNavTab,
 ): PageNavContext {
@@ -119,11 +128,11 @@ function setCookie(
   );
 }
 
-function clearCookie(c: Context<App>, name: string): void {
+export function clearCookie(c: Context<App>, name: string): void {
   setCookie(c, name, "", 0);
 }
 
-function applySecurityHeaders(c: Context<App>): void {
+export function applySecurityHeaders(c: Context<App>): void {
   c.header("Cache-Control", "no-store");
   c.header(
     "Content-Security-Policy",
@@ -187,7 +196,7 @@ function maskGoogleSub(sub: string): string {
   return `${sub.slice(0, 4)}...${sub.slice(-4)}`;
 }
 
-async function resolveSession(c: Context<App>): Promise<{
+export async function resolveSession(c: Context<App>): Promise<{
   session: SetupSessionWithUser | null;
   hadSessionCookie: boolean;
 }> {
@@ -299,7 +308,7 @@ async function buildSignedInViewModel(
   };
 }
 
-function renderErrorHtml(
+export function renderErrorHtml(
   c: Context<App>,
   status: 400 | 401 | 403 | 404 | 429 | 502 | 503,
   message: string,
