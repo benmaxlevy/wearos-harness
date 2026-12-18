@@ -8,12 +8,13 @@
     "dev": "wrangler dev"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "hono": "^4.7.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0",
-    "wrangler": "^4.0.0",
-    "@cloudflare/workers-types": "^4.20250101.0"
+    "wrangler": "^4.0.0"
   }
 }
