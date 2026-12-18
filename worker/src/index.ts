@@ -267,7 +267,7 @@ app.post("/v1/capture", async (c) => {
     const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}` }));
     if (saved.fingerprint !== fingerprint) return invalid();
     if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
-    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"] } | boolean>("search-nonreplayable");
+    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"]; mcp_actions?: CaptureResponse["mcp_actions"] } | boolean>("search-nonreplayable");
     if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
     const durable = previous_client_capture_id && c.env.DB
       ? await getHistoryContext(c.env.DB, userId, previous_client_capture_id, 4) : null;
@@ -347,9 +347,16 @@ app.post("/v1/capture", async (c) => {
       ...(conversationId ? { conversation_id: conversationId } : {}),
       transcript: result.transcript,
       actions: result.actions,
+      ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
       ...(result.answer ? { answer: result.answer } : {}),
       ...(result.search_used ? { search_used: true, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
-      ...(failure && { error: failure.error }),
+      ...(failure && {
+        error: failure.error,
+        ...(failure.message ? { message: failure.message } : {}),
+        ...(failure.connection_id ? { connection_id: failure.connection_id } : {}),
+        ...(failure.connection_name ? { connection_name: failure.connection_name } : {}),
+        ...(failure.tool_name ? { tool_name: failure.tool_name } : {}),
+      }),
       display_summary: formatDisplaySummary(result.display_summary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
@@ -358,7 +365,13 @@ app.post("/v1/capture", async (c) => {
       ...(result.search_used && result.search_suggestions_html ? { search_suggestions_html: result.search_suggestions_html } : {}),
     };
     await saveUndo(result.undoEntries);
-    if (result.search_used) await journal.put("search-nonreplayable", { capture_id: saved.id, actions: result.actions });
+    if (result.search_used) {
+      await journal.put("search-nonreplayable", {
+        capture_id: saved.id,
+        actions: result.actions,
+        ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+      });
+    }
     let threadDeleted = false;
     if (shouldSave && c.env.DB) {
       const storedId = await saveHistoryTurn(c.env.DB, {
@@ -369,7 +382,7 @@ app.post("/v1/capture", async (c) => {
         fingerprint, responseJson: JSON.stringify(persistedResponse),
       });
       if (durable && !storedId) {
-        if (!result.actions.length) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+        if (!result.actions.length && !result.mcpActions?.length) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
         delete response.conversation_id;
         threadDeleted = true;
       }
@@ -378,11 +391,8 @@ app.post("/v1/capture", async (c) => {
       const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
       await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
     }
-    const responsePayload = result.mcpActions?.length
-      ? { ...response, mcp_actions: result.mcpActions }
-      : response;
-    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(responsePayload), { expirationTtl: 86400 });
-    return c.json(responsePayload, failure ? failureStatus(failure.error) : 201);
+    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
+    return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
     inFlight.delete(key);
   }

@@ -360,6 +360,7 @@ async function executeClaimedInvocation(input: {
           userId,
           invocationId: invocation.invocation_id,
           approvalId: nextApprovalId,
+          grantId: input.grantId,
           elicitationJson: JSON.stringify(elicitationState),
           nowIso: options.nowIso,
         });

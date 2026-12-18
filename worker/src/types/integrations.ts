@@ -415,6 +415,7 @@ export type SaveConnectionSecretsInput =
       connectionScopes?: string[];
       expectedGrantId?: string | null;
       promoteAutoToOAuth?: boolean;
+      preservePendingApprovals?: boolean;
       nowIso?: string;
     };
 
@@ -801,6 +802,7 @@ export type ToolSchemaDiagnosticReason =
   | "unsupported_type"
   | "unsupported_type_union"
   | "unsupported_enum"
+  | "unsupported_pattern"
   | "unsupported_tuple_items"
   | "unsupported_dynamic_object"
   | "invalid_required_property"

@@ -508,7 +508,7 @@ export async function runCaptureAgent(
             dynamicCatalog?.byFunctionName.get(c.name)?.isReadOnly === true,
         ) &&
         !actions.length &&
-        !mcpActions.length
+        !mcpActions.some((m) => !m.isReadOnly)
       )
         throw new UpstreamError(502, "answer_unavailable");
       if (turn === 2) {

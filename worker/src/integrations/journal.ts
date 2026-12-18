@@ -317,13 +317,14 @@ export async function cancelPendingInvocation(
   return (result.meta.changes ?? 0) === 1;
 }
 
-/** Transitions a claimed invocation back to `pending_approval` with a fresh approval ID for server elicitation. */
+/** Transitions a claimed invocation back to `pending_approval` with a fresh approval ID (and current grant ID) for server elicitation. */
 export async function saveElicitationChallenge(
   db: D1Database,
   input: {
     userId: string;
     invocationId: string;
     approvalId: string;
+    grantId: string | null;
     elicitationJson: string;
     nowIso?: string;
   },
@@ -334,13 +335,21 @@ export async function saveElicitationChallenge(
       `UPDATE mcp_execution_invocations
        SET status = 'pending_approval',
            approval_id = ?,
+           grant_id = ?,
            elicitation_json = ?,
            updated_at = ?
        WHERE user_id = ?
          AND invocation_id = ?
          AND status = 'claimed'`,
     )
-    .bind(input.approvalId, input.elicitationJson, now, input.userId, input.invocationId)
+    .bind(
+      input.approvalId,
+      input.grantId,
+      input.elicitationJson,
+      now,
+      input.userId,
+      input.invocationId,
+    )
     .run();
   return (result.meta.changes ?? 0) === 1;
 }

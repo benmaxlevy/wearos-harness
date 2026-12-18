@@ -1053,8 +1053,22 @@ export async function saveConnectionSecrets(
       : [];
   const guardSql = `EXISTS (SELECT 1 FROM mcp_connections WHERE ${CONNECTION_SECRET_CAS_WHERE})${profileCheckSql}`;
   const guardBindings = [...casBindings, ...profileCheckBindings];
+  const preservePending = input.kind === "oauth" && input.preservePendingApprovals === true;
 
-  const results = await db.batch([
+  const secretStatements: D1PreparedStatement[] = [];
+  if (!preservePending) {
+    secretStatements.push(
+      db
+        .prepare(
+          `UPDATE mcp_execution_invocations
+           SET status = 'cancelled', approval_id = NULL, error_code = 'authorization_changed',
+               error_message = 'Connection credentials were replaced', updated_at = ?
+           WHERE user_id = ? AND connection_id = ? AND status = 'pending_approval' AND ${guardSql}`,
+        )
+        .bind(now, userId, connectionId, ...guardBindings),
+    );
+  }
+  secretStatements.push(
     db
       .prepare(
         `UPDATE mcp_connection_secrets
@@ -1115,7 +1129,8 @@ export async function saveConnectionSecrets(
         now,
         ...guardBindings,
       ),
-  ]);
+  );
+  const results = await db.batch(secretStatements);
 
   if ((results[results.length - 1]?.meta.changes ?? 0) === 0) {
     if (!(await getConnectionRow(db, userId, connectionId))) return null;

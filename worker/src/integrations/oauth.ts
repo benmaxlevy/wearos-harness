@@ -1738,6 +1738,7 @@ async function executeRefreshToken(
       tokenEndpointAuthMethodsSupported: authMethods,
       resource: payload.resource,
       expectedGrantId: initialGrantId,
+      preservePendingApprovals: true,
       nowIso,
     });
     if (!updatedConnection?.activeGrantId) {

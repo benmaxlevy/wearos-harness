@@ -21,9 +21,12 @@ export const MAX_APPROVAL_PREVIEW_CHARS = 400;
 const MAX_FUNCTION_NAME_LENGTH = 64;
 const MAX_CONN_SLUG_LENGTH = 16;
 const MAX_TOOL_SLUG_LENGTH = 30;
-const MAX_SAFE_REGEX_LENGTH = 128;
-const MAX_SAFE_REGEX_INPUT_LENGTH = 1_024;
+const MAX_SAFE_REGEX_LENGTH = 64;
+const MAX_SAFE_REGEX_INPUT_LENGTH = 256;
 const MAX_REDACT_DEPTH = 8;
+const MAX_PREVIEW_KEYS = 20;
+const MAX_PREVIEW_ARRAY_ITEMS = 10;
+const MAX_PREVIEW_STRING_CHARS = 120;
 
 const UNSUPPORTED_COMBINATORS = [
   "oneOf",
@@ -35,7 +38,15 @@ const UNSUPPORTED_COMBINATORS = [
   "else",
   "patternProperties",
   "dependentSchemas",
+  "prefixItems",
+  "dependentRequired",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+  "contains",
+  "propertyNames",
 ] as const;
+
+const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable"]);
 
 const SENSITIVE_KEY_PATTERN =
   /(^|_)(token|secret|password|passwd|pwd|api_?key|access_?key|private_?key|client_?secret|authorization|auth_?header|auth_?token|cookie|set_?cookie|credential|credentials|bearer|ssn|cvv|card_?number)(_|$)/i;
@@ -243,6 +254,17 @@ function convertSchemaNode(
   let pushedRef: string | undefined;
   if (typeof node.$ref === "string") {
     const ref = node.$ref;
+    const unsupportedSibling = Object.keys(node).find((key) => !ALLOWED_REF_SIBLINGS.has(key));
+    if (unsupportedSibling) {
+      return {
+        ok: false,
+        failure: {
+          reason: "unsupported_combinator",
+          message: `Unsupported sibling keyword "${unsupportedSibling}" alongside $ref "${ref}"`,
+          path,
+        },
+      };
+    }
     if (activeRefs.has(ref)) {
       return {
         ok: false,
@@ -292,11 +314,7 @@ function convertSchemaNode(
     };
 
     if (node.enum !== undefined) {
-      if (
-        !Array.isArray(node.enum) ||
-        node.enum.length === 0 ||
-        !node.enum.every((item): item is string => typeof item === "string")
-      ) {
+      if (!Array.isArray(node.enum) || node.enum.length === 0) {
         return {
           ok: false,
           failure: {
@@ -316,7 +334,54 @@ function convertSchemaNode(
           },
         };
       }
-      return { ok: true, value: { type: "STRING", enum: [...node.enum], ...meta } };
+      const stringValues: string[] = [];
+      let enumNullable = nullable;
+      for (const item of node.enum) {
+        if (typeof item === "string") {
+          stringValues.push(item);
+        } else if (item === null && nullable) {
+          enumNullable = true;
+        } else {
+          return {
+            ok: false,
+            failure: {
+              reason: "unsupported_enum",
+              message: "Only non-empty string enums (or nullable string enums) are supported in Gemini declarations",
+              path,
+            },
+          };
+        }
+      }
+      if (stringValues.length === 0) {
+        return {
+          ok: false,
+          failure: {
+            reason: "unsupported_enum",
+            message: "Enum must contain at least one non-null string value",
+            path,
+          },
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          type: "STRING",
+          enum: Array.from(new Set(stringValues)),
+          ...(description ? { description } : {}),
+          ...(enumNullable ? { nullable: true } : {}),
+        },
+      };
+    }
+
+    if (typeof node.pattern === "string" && !isSafeRegexPattern(node.pattern)) {
+      return {
+        ok: false,
+        failure: {
+          reason: "unsupported_pattern",
+          message: `Regex pattern at "${path}" is unsafe or exceeds linear-time limits`,
+          path,
+        },
+      };
     }
 
     switch (baseType) {
@@ -612,11 +677,118 @@ function matchesJsonType(value: unknown, expectedType: string): boolean {
   }
 }
 
+function parseBraceQuantifier(pattern: string, start: number): number | null {
+  let i = start + 1;
+  let digits = 0;
+  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") {
+    digits++;
+    i++;
+  }
+  if (digits === 0) return null;
+  if (pattern[i] === ",") {
+    i++;
+    while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
+  }
+  return pattern[i] === "}" ? i : null;
+}
+
+/**
+ * Restricts remote regex `pattern` validation to a conservative, linear-time
+ * subset: rejects backreferences, lookarounds, inline flags, nested groups,
+ * consecutive quantifiers, and any quantifier on a group containing
+ * alternation, inner quantifiers, or nested groups.
+ */
 function isSafeRegexPattern(pattern: string): boolean {
-  if (pattern.length > MAX_SAFE_REGEX_LENGTH) return false;
-  // Reject obvious nested quantifiers such as `(a+)+`, `(.*)*`, `([a-z]+){2,}`.
-  if (/\([^)]*[+*][^)]*\)\s*[+*{]/.test(pattern)) return false;
-  return true;
+  if (!pattern || pattern.length > MAX_SAFE_REGEX_LENGTH) return false;
+  type GroupFrame = { hasAlternation: boolean; hasQuantifier: boolean; hasNestedGroup: boolean };
+  const stack: GroupFrame[] = [];
+  let inCharClass = false;
+  let lastTokenWasQuantifier = false;
+  let lastClosedGroup: GroupFrame | null = null;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!next) return false;
+      if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) return false;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === "(") {
+      if (pattern[i + 1] === "?") return false;
+      if (stack.length > 0) stack[stack.length - 1]!.hasNestedGroup = true;
+      stack.push({ hasAlternation: false, hasQuantifier: false, hasNestedGroup: false });
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === ")") {
+      const closed = stack.pop();
+      if (!closed) return false;
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1]!;
+        parent.hasQuantifier = parent.hasQuantifier || closed.hasQuantifier;
+        parent.hasAlternation = parent.hasAlternation || closed.hasAlternation;
+      }
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = closed;
+      continue;
+    }
+    if (ch === "|") {
+      if (stack.length > 0) stack[stack.length - 1]!.hasAlternation = true;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    let isQuantifier = ch === "*" || ch === "+" || ch === "?";
+    let endIdx = i;
+    if (ch === "{") {
+      const braceEnd = parseBraceQuantifier(pattern, i);
+      if (braceEnd !== null) {
+        isQuantifier = true;
+        endIdx = braceEnd;
+      }
+    }
+    if (isQuantifier) {
+      if (lastTokenWasQuantifier) return false;
+      if (
+        lastClosedGroup &&
+        (lastClosedGroup.hasAlternation ||
+          lastClosedGroup.hasQuantifier ||
+          lastClosedGroup.hasNestedGroup)
+      ) {
+        return false;
+      }
+      if (stack.length > 0) stack[stack.length - 1]!.hasQuantifier = true;
+      lastTokenWasQuantifier = true;
+      lastClosedGroup = null;
+      i = endIdx;
+      continue;
+    }
+    lastTokenWasQuantifier = false;
+    lastClosedGroup = null;
+  }
+
+  if (inCharClass || stack.length > 0) return false;
+  try {
+    new RegExp(pattern);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function validateValueAgainstSchema(
@@ -641,6 +813,11 @@ function validateValueAgainstSchema(
   let pushedRef: string | undefined;
   if (typeof schema.$ref === "string") {
     const ref = schema.$ref;
+    const unsupportedSibling = Object.keys(schema).find((key) => !ALLOWED_REF_SIBLINGS.has(key));
+    if (unsupportedSibling) {
+      errors.push(`${path}: unsupported sibling keyword "${unsupportedSibling}" alongside $ref`);
+      return;
+    }
     if (activeRefs.has(ref)) {
       errors.push(`${path}: circular $ref "${ref}"`);
       return;
@@ -656,7 +833,9 @@ function validateValueAgainstSchema(
   }
 
   try {
-    if (value === null && schema.nullable === true) return;
+    const allowsNull =
+      schema.nullable === true || (Array.isArray(schema.type) && schema.type.includes("null"));
+    if (value === null && allowsNull) return;
 
     if (schema.type !== undefined) {
       const allowedTypes = Array.isArray(schema.type)
@@ -849,39 +1028,62 @@ function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_PATTERN.test(normalized);
 }
 
-function redactValue(value: unknown, depth: number): unknown {
-  if (depth > MAX_REDACT_DEPTH) return "[TRUNCATED]";
+function redactValue(
+  value: unknown,
+  depth: number,
+  state: { truncated: boolean },
+): unknown {
+  if (depth > MAX_REDACT_DEPTH) {
+    state.truncated = true;
+    return "[TRUNCATED]";
+  }
   if (typeof value === "string") {
-    if (BEARER_VALUE_PATTERN.test(value.trim()) || JWT_VALUE_PATTERN.test(value.trim())) {
+    const trimmed = value.trim();
+    if (BEARER_VALUE_PATTERN.test(trimmed) || JWT_VALUE_PATTERN.test(trimmed)) {
       return "[REDACTED]";
+    }
+    if (value.length > MAX_PREVIEW_STRING_CHARS) {
+      state.truncated = true;
+      return `${value.slice(0, MAX_PREVIEW_STRING_CHARS - 1)}…`;
     }
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1));
+    const slice = value.slice(0, MAX_PREVIEW_ARRAY_ITEMS).map((item) => redactValue(item, depth + 1, state));
+    if (value.length > MAX_PREVIEW_ARRAY_ITEMS) {
+      state.truncated = true;
+      slice.push("[TRUNCATED]");
+    }
+    return slice;
   }
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      out[key] = isSensitiveKey(key) ? "[REDACTED]" : redactValue(entry, depth + 1);
+    const entries = Object.entries(value);
+    for (const [key, entry] of entries.slice(0, MAX_PREVIEW_KEYS)) {
+      out[key] = isSensitiveKey(key) ? "[REDACTED]" : redactValue(entry, depth + 1, state);
+    }
+    if (entries.length > MAX_PREVIEW_KEYS) {
+      state.truncated = true;
+      out._truncated = true;
     }
     return out;
   }
   return value;
 }
 
-/** Builds a redacted, length-bounded preview of arguments without mutating exact stored arguments. */
+/** Builds a redacted, size-bounded preview of arguments without mutating exact stored arguments. */
 export function buildRedactedApprovalPreview(
   args: Record<string, unknown>,
   maxChars = MAX_APPROVAL_PREVIEW_CHARS,
 ): RedactedApprovalPreview {
-  const redactedArgs = redactValue(args, 0) as Record<string, unknown>;
-  const serialized = JSON.stringify(redactedArgs);
+  const state = { truncated: false };
+  const boundedRedacted = redactValue(args, 0, state) as Record<string, unknown>;
+  const serialized = JSON.stringify(boundedRedacted);
   if (serialized.length <= maxChars) {
-    return { redactedArgs, summaryText: serialized, truncated: false };
+    return { redactedArgs: boundedRedacted, summaryText: serialized, truncated: state.truncated };
   }
   return {
-    redactedArgs,
+    redactedArgs: { _truncated: true },
     summaryText: `${serialized.slice(0, Math.max(0, maxChars - 1))}…`,
     truncated: true,
   };

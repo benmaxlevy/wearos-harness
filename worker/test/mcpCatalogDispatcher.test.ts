@@ -20,6 +20,7 @@ import {
   buildDynamicToolCatalog,
   buildGeminiFunctionName,
   buildRedactedApprovalPreview,
+  convertMcpInputSchemaToGemini,
   formatBoundedToolResult,
   validateMcpArguments,
 } from "../src/integrations/schema";
@@ -410,28 +411,89 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         { s: "aaaaaaaaaaaaaaaaaaaa!" },
       ).ok,
     ).toBe(false);
+    // Reject all exponential-backtracking ReDoS patterns in both converter and validator.
+    for (const redos of [
+      "(a|a?)+$",
+      "^(([a-z])+.)+[A-Z]([a-z])+$",
+      "(a{2,})+$",
+      "(a|aa)+$",
+    ]) {
+      const schemaWithPattern = {
+        type: "object",
+        properties: { s: { type: "string", pattern: redos } },
+      };
+      expect(validateMcpArguments(schemaWithPattern, { s: "aaaaaaaaaaaaaaaaaaaa!" }).ok).toBe(false);
+      const conv = convertMcpInputSchemaToGemini(schemaWithPattern);
+      expect(conv.ok).toBe(false);
+      if (!conv.ok) expect(conv.failure.reason).toBe("unsupported_pattern");
+    }
+    // Unsupported 2020-12 keywords and $ref siblings are rejected cleanly.
+    for (const keyword of [
+      "prefixItems",
+      "dependentRequired",
+      "unevaluatedProperties",
+      "unevaluatedItems",
+      "contains",
+      "propertyNames",
+    ]) {
+      const res = convertMcpInputSchemaToGemini({
+        type: "object",
+        properties: { x: { type: "array", items: { type: "string" }, [keyword]: true } },
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.failure.reason).toBe("unsupported_combinator");
+    }
+    const refSiblingSchema = {
+      type: "object",
+      $defs: { count: { type: "integer" } },
+      properties: { n: { $ref: "#/$defs/count", minimum: 1 } },
+    };
+    const refSiblingConv = convertMcpInputSchemaToGemini(refSiblingSchema);
+    expect(refSiblingConv.ok).toBe(false);
+    if (!refSiblingConv.ok) expect(refSiblingConv.failure.reason).toBe("unsupported_combinator");
+    expect(validateMcpArguments(refSiblingSchema, { n: 5 }).ok).toBe(false);
+    // Nullable enum alignment across conversion and validation.
+    for (const enumSchema of [
+      { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b", null] } } },
+      { type: "object", properties: { v: { type: "string", nullable: true, enum: ["a", "b"] } } },
+      { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b"] } } },
+    ]) {
+      const converted = convertMcpInputSchemaToGemini(enumSchema);
+      expect(converted.ok).toBe(true);
+      if (converted.ok) {
+        expect(converted.value.properties?.v?.nullable).toBe(true);
+        expect(converted.value.properties?.v?.enum).toEqual(["a", "b"]);
+      }
+      expect(validateMcpArguments(enumSchema, { v: "a" }).ok).toBe(true);
+      expect(validateMcpArguments(enumSchema, { v: null }).ok).toBe(true);
+      expect(validateMcpArguments(enumSchema, { v: "c" }).ok).toBe(false);
+    }
+    expect(
+      validateMcpArguments(
+        { type: "object", properties: { v: { type: "string", enum: ["a", "b"] } } },
+        { v: null },
+      ).ok,
+    ).toBe(false);
   });
 
   it("redacts sensitive values and bounds preview and tool output independently", () => {
-    const preview = buildRedactedApprovalPreview(
-      {
-        title: "Deploy",
-        apiKey: "sk-live-secret",
-        client_secret: "shh",
-        nested: {
-          accessToken: "tok-123",
-          authorization: "Bearer raw-token",
-          note: "Bearer inline-bearer-secret",
-          cookie: "sid=abc",
-          password: "pw",
-          credentials: { private_key: "pem" },
-          safe: "ok".repeat(300),
-        },
+    const sampleArgs = {
+      title: "Deploy",
+      apiKey: "sk-live-secret",
+      client_secret: "shh",
+      nested: {
+        accessToken: "tok-123",
+        authorization: "Bearer raw-token",
+        note: "Bearer inline-bearer-secret",
+        cookie: "sid=abc",
+        password: "pw",
+        credentials: { private_key: "pem" },
+        safe: "ok".repeat(300),
       },
-      120,
-    );
+    };
+    const preview = buildRedactedApprovalPreview(sampleArgs, 400);
     expect(preview.truncated).toBe(true);
-    expect(preview.summaryText.length).toBeLessThanOrEqual(120);
+    expect(preview.summaryText.length).toBeLessThanOrEqual(400);
     expect(preview.redactedArgs.apiKey).toBe("[REDACTED]");
     expect(preview.redactedArgs.client_secret).toBe("[REDACTED]");
     const nested = preview.redactedArgs.nested as Record<string, unknown>;
@@ -441,8 +503,16 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     expect(nested.cookie).toBe("[REDACTED]");
     expect(nested.password).toBe("[REDACTED]");
     expect(nested.credentials).toBe("[REDACTED]");
+    expect(String(nested.safe).length).toBeLessThanOrEqual(120);
     expect(preview.summaryText).not.toContain("sk-live-secret");
     expect(preview.summaryText).not.toContain("raw-token");
+
+    // When serialized preview still exceeds maxChars, redactedArgs is bounded rather than returning unbounded data.
+    const tiny = buildRedactedApprovalPreview(sampleArgs, 80);
+    expect(tiny.truncated).toBe(true);
+    expect(tiny.summaryText.length).toBeLessThanOrEqual(80);
+    expect(tiny.redactedArgs).toEqual({ _truncated: true });
+    expect(tiny.summaryText).not.toContain("sk-live-secret");
 
     const boundedText = formatBoundedToolResult(
       { connectionId: "c1", connectionName: "Notes", toolName: "read" },
@@ -1315,15 +1385,23 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(knowRes.status).toBe(201);
     expect(((await knowRes.json()) as { answer: string }).answer).toBe("Paris is the capital of France.");
 
-    // 2. Step 1 (healthy) succeeds, Step 2 (broken 401) returns connection-specific 403 while preserving Step 1!
+    // 2. Step 1 (healthy) succeeds, Step 2 (broken 401) returns connection-specific 403 with metadata while preserving Step 1!
     scenario = "mixed";
     const mixedRes = await postCapture("Ping then sync", nextUuid());
     expect(mixedRes.status).toBe(403);
     const mixedBody = (await mixedRes.json()) as {
       error: string;
+      connection_id?: string;
+      connection_name?: string;
+      tool_name?: string;
+      message?: string;
       mcp_actions: { connectionName: string; toolName: string }[];
     };
     expect(mixedBody.error).toBe("connection_authorization_required");
+    expect(mixedBody.connection_id).toBe(brokenConn.id);
+    expect(mixedBody.connection_name).toBe("Broken");
+    expect(mixedBody.tool_name).toBe("sync");
+    expect(mixedBody.message).toContain("Broken");
     expect(mixedBody.mcp_actions).toHaveLength(1);
     expect(mixedBody.mcp_actions[0]).toMatchObject({ connectionName: "Healthy", toolName: "ping" });
     expect(step1Calls).toBe(1);
@@ -1443,5 +1521,243 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(receivedReplies).toHaveLength(1);
     expect(receivedReplies[0]).toMatchObject({ result: { action: "cancel" } });
     expect((await getInvocationByStep(db, userId, cap, "tool-0-0"))?.status).toBe("failed");
+  });
+
+  it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 3-turn limit", async () => {
+    const conn = await createConnection(db, userId, {
+      name: "Search",
+      endpointUrl: "https://search.example/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, userId, conn.id, {
+      tools: [
+        {
+          name: "find_docs",
+          inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+          annotations: { readOnlyHint: true },
+        },
+      ],
+    });
+    await setToolPermission(db, userId, conn.id, "find_docs", "allow");
+    await setConnectionEnabled(db, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+      .declarations[0]!.name;
+
+    let geminiCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("generativelanguage.googleapis.com")) {
+          geminiCalls++;
+          return geminiReply({ functionCall: { name: fnName, args: { q: `try-${geminiCalls}` } } });
+        }
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "match" }] }));
+        }
+        throw new Error(`Unexpected ${url}`);
+      }),
+    );
+
+    const res = await postCapture("Find docs forever", nextUuid());
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: string }).error).toBe("answer_unavailable");
+    expect(geminiCalls).toBe(3);
+  });
+
+  it("updates grant_id across OAuth token refresh before server elicitation and eagerly cancels pending on credential replacement", async () => {
+    const conn = await createConnection(db, userId, {
+      name: "GDocs",
+      endpointUrl: "https://gdocs.example/mcp",
+      authMode: "oauth",
+      issuer: "https://auth.example",
+    });
+    const initialConn = await saveConnectionSecrets(db, env, userId, conn.id, {
+      kind: "oauth",
+      issuer: "https://auth.example",
+      accessToken: "expired-token",
+      refreshToken: "refresh-1",
+      expiresAt: "2020-01-01T00:00:00Z",
+      clientId: "cid-1",
+      clientSecret: "csecret-1",
+      tokenEndpoint: "https://auth.example/token",
+      clientMode: "manual",
+    });
+    const initialGrantId = initialConn!.activeGrantId!;
+    await saveConnectionCatalog(db, userId, conn.id, {
+      tools: [{ name: "share_doc", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }],
+    });
+    await setConnectionEnabled(db, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+      .declarations[0]!.name;
+
+    let tokenRefreshes = 0;
+    let toolsCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("generativelanguage.googleapis.com")) {
+          const body = JSON.parse(String(init?.body));
+          if (body.contents.length === 1) {
+            return geminiReply({ functionCall: { name: fnName, args: { id: "doc-42" } } });
+          }
+          return geminiFinal("Shared", "Document shared");
+        }
+        if (url === "https://auth.example/token") {
+          tokenRefreshes++;
+          return new Response(
+            JSON.stringify({
+              access_token: "refreshed-token",
+              token_type: "Bearer",
+              expires_in: 3600,
+              refresh_token: "refresh-2",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          toolsCalls++;
+          const authHeader = new Headers(init?.headers).get("Authorization");
+          expect(authHeader).toBe("Bearer refreshed-token");
+          if (toolsCalls === 1) {
+            return mcpJsonRpcResponse(rpc.id, {
+              resultType: "input_required",
+              requestState: "state-refresh",
+              inputRequests: {
+                approval_choice: {
+                  method: "elicitation/create",
+                  params: {
+                    mode: "form",
+                    message: "Confirm share",
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        approval_choice: { type: "string", title: "Share?", enum: ["ALLOW_ONCE", "DENY"] },
+                      },
+                    },
+                  },
+                },
+              },
+            });
+          }
+          return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "shared" }] }));
+        }
+        throw new Error(`Unexpected ${url}`);
+      }),
+    );
+
+    const cap = nextUuid();
+    const p1Res = await postCapture("Share doc 42", cap);
+    expect(p1Res.status).toBe(409);
+    const p1 = ((await p1Res.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
+    expect(p1.source).toBe("local_permission");
+    expect((await getInvocationById(db, userId, p1.id))?.grant_id).toBe(initialGrantId);
+
+    // Approve local Ask -> token refreshes (grt_1 -> grt_2) -> server returns input_required -> grant_id updated to grt_2!
+    const p2Res = await postCapture("Share doc 42", cap, {
+      "X-Approval-Id": p1.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(p2Res.status).toBe(409);
+    const p2 = ((await p2Res.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
+    expect(p2.source).toBe("server_elicitation");
+    expect(tokenRefreshes).toBe(1);
+    const refreshedGrantId = (await getInvocationById(db, userId, p1.id))?.grant_id;
+    expect(refreshedGrantId).toBeTruthy();
+    expect(refreshedGrantId).not.toBe(initialGrantId);
+
+    // Approving server elicitation succeeds under refreshed grant grt_2!
+    const doneRes = await postCapture("Share doc 42", cap, {
+      "X-Approval-Id": p2.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(doneRes.status).toBe(201);
+    expect(toolsCalls).toBe(2);
+
+    // Eager cancellation when replacing static token credentials (non-refresh).
+    const tokConn = await createConnection(db, userId, {
+      name: "TokSrv",
+      endpointUrl: "https://toksrv.example/mcp",
+      authMode: "token",
+    });
+    await saveConnectionSecrets(db, env, userId, tokConn.id, { kind: "token", token: "v1" });
+    await saveConnectionCatalog(db, userId, tokConn.id, {
+      tools: [{ name: "act", inputSchema: { type: "object", properties: {} } }],
+    });
+    await setConnectionEnabled(db, userId, tokConn.id, true);
+    const tokBinding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+      .byFunctionName;
+    const actBinding = [...tokBinding.values()].find((b) => b.connectionId === tokConn.id)!;
+    const capTok = nextUuid();
+    await expect(
+      dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capTok,
+        stepKey: "tool-0-0",
+        binding: actBinding,
+        args: {},
+      }),
+    ).rejects.toBeInstanceOf(McpApprovalRequired);
+    const tokPending = await getInvocationByStep(db, userId, capTok, "tool-0-0");
+    await saveConnectionSecrets(db, env, userId, tokConn.id, { kind: "token", token: "v2" });
+    expect((await getInvocationById(db, userId, tokPending!.invocation_id))?.status).toBe("cancelled");
+  });
+
+  it("preserves mcp_actions on D1 idempotent retry after KV expiry", async () => {
+    const conn = await createConnection(db, userId, {
+      name: "Notes",
+      endpointUrl: "https://notes.example/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, userId, conn.id, {
+      tools: [{ name: "log_item", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }],
+    });
+    await setToolPermission(db, userId, conn.id, "log_item", "allow");
+    await setConnectionEnabled(db, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+      .declarations[0]!.name;
+
+    let remoteCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("generativelanguage.googleapis.com")) {
+          const body = JSON.parse(String(init?.body));
+          if (body.contents.length === 1) {
+            return geminiReply({ functionCall: { name: fnName, args: { text: "Milk" } } });
+          }
+          return geminiFinal("Logged", "I logged Milk to Notes.");
+        }
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          remoteCalls++;
+          return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "saved" }] }));
+        }
+        throw new Error(`Unexpected ${url}`);
+      }),
+    );
+
+    const capId = nextUuid();
+    const first = await postCapture("Log Milk", capId);
+    expect(first.status).toBe(201);
+    const firstJson = (await first.json()) as { answer: string; mcp_actions: unknown[] };
+    expect(firstJson.answer).toBe("I logged Milk to Notes.");
+    expect(firstJson.mcp_actions).toHaveLength(1);
+
+    // Clear KV completely so retry must serve from D1 saved history response.
+    env.PIPELINE_KV = mockKv();
+    const retry = await postCapture("Log Milk", capId);
+    expect(retry.status).toBe(200);
+    const retryJson = (await retry.json()) as { answer: string; mcp_actions: unknown[] };
+    expect(retryJson.mcp_actions).toEqual(firstJson.mcp_actions);
+    expect(remoteCalls).toBe(1);
   });
 });
