@@ -1,4 +1,11 @@
 import type { Journal } from "./mcp";
+import {
+  McpExecutionError,
+  dispatchDynamicMcpTool,
+  replayExistingMcpInvocation,
+} from "./integrations/dispatcher";
+import { listEnabledCatalogToolsForUser } from "./integrations/registry";
+import { buildDynamicToolCatalog } from "./integrations/schema";
 import type { Env } from "./types/env";
 import type {
   AgentInput,
@@ -10,6 +17,7 @@ import type {
   GeminiSchema,
 } from "./types/gemini";
 import type { CaptureAction } from "./types/capture";
+import type { DynamicMcpExecutionSummary } from "./types/integrations";
 import type {
   UndoEntry,
   TaskListEntry,
@@ -33,6 +41,9 @@ import { TOOL_DECLARATIONS, buildSystemPrompt } from "./tools";
 import { arrayBufferToBase64 } from "./utils/base64";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 import { fetchJson, UpstreamError } from "./utils/http";
+
+const AGENT_TIME_BUDGET_MS = 25_000;
+const BUILTIN_TOOL_NAMES = new Set(TOOL_DECLARATIONS.map((d) => d.name));
 
 type Call = Extract<GeminiPart, { functionCall: unknown }>["functionCall"];
 type Evidence = { domain: string; container: string; ids: string[] };
@@ -84,8 +95,21 @@ export async function runCaptureAgent(
 ): Promise<AgentResult> {
   const actions: CaptureAction[] = [];
   const undoEntries: UndoEntry[] = [];
+  const mcpActions: DynamicMcpExecutionSummary[] = [];
   const evidence: Evidence[] = [];
   const transcript = input.kind === "text" ? input.transcript : "";
+  const deadlineMs = Date.now() + AGENT_TIME_BUDGET_MS;
+  const fallbackCaptureId = input.clientCaptureId ?? crypto.randomUUID();
+  const dynamicCatalog = env.DB
+    ? await buildDynamicToolCatalog(
+        await listEnabledCatalogToolsForUser(env.DB, userId),
+        input.mcpDispatchOptions?.maxCatalogTools,
+      )
+    : undefined;
+  const allDeclarations = dynamicCatalog?.declarations.length
+    ? [...TOOL_DECLARATIONS, ...dynamicCatalog.declarations]
+    : TOOL_DECLARATIONS;
+  const diagnostics = dynamicCatalog?.diagnostics.length ? dynamicCatalog.diagnostics : undefined;
   const result = (
     status: AgentStatus,
     summary = "",
@@ -96,6 +120,8 @@ export async function runCaptureAgent(
     transcript: text,
     actions,
     undoEntries,
+    ...(mcpActions.length ? { mcpActions } : {}),
+    ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
     display_summary: formatDisplaySummary(summary),
     display_subtitle: formatDisplaySubtitle(subtitle),
   });
@@ -130,7 +156,11 @@ export async function runCaptureAgent(
     },
   ];
   const synthesize = () =>
-    result("ok", actions.map((a) => a.title).join(", ") || "No changes");
+    result(
+      "ok",
+      [...actions.map((a) => a.title), ...mcpActions.map((m) => `${m.connectionName}: ${m.toolName}`)]
+        .join(", ") || "No changes",
+    );
   const searchEnabled = env.GEMINI_SEARCH_ENABLED === "true";
   let searched = false;
   let sawServerSearch = false;
@@ -140,6 +170,7 @@ export async function runCaptureAgent(
     if (journal && await journal.get("search-nonreplayable"))
       throw new UpstreamError(409, "search_replay_unavailable");
     for (let turn = 0; turn < 3; turn++) {
+      if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
       const generate = () => fetchJson<GeminiGenerateResponse>(
         `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
         {
@@ -157,11 +188,12 @@ export async function runCaptureAgent(
                     input.recordedAt,
                     input.timezone,
                     names,
+                    dynamicCatalog?.promptSummaries,
                   ),
                 },
               ],
             },
-            tools: [{ functionDeclarations: TOOL_DECLARATIONS }, ...(searchEnabled ? [{ googleSearch: {} }] : [])],
+            tools: [{ functionDeclarations: allDeclarations }, ...(searchEnabled ? [{ googleSearch: {} }] : [])],
             ...(searchEnabled ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
             generationConfig: { temperature: 0.1 },
           }),
@@ -247,7 +279,13 @@ export async function runCaptureAgent(
         if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
         return final();
       }
-      for (const call of calls) validate(call);
+      for (const call of calls) {
+        if (BUILTIN_TOOL_NAMES.has(call.name)) {
+          validate(call);
+        } else if (!dynamicCatalog?.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
+          throw new UpstreamError(502, "gemini");
+        }
+      }
       const targets = new Set<string>();
       for (const { name, args } of calls) {
         if (!/^(update|delete)_/.test(name)) continue;
@@ -333,9 +371,52 @@ export async function runCaptureAgent(
             throw new UpstreamError(502, "gemini");
         }
       };
-      const values = [];
+      const values: unknown[] = [];
       for (const [index, command] of calls.entries()) {
-        const step = journal?.at(`tool-${turn}-${index}`);
+        if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
+        const stepKey = `tool-${turn}-${index}`;
+        const dynamicBinding = dynamicCatalog?.byFunctionName.get(command.name);
+        if (dynamicBinding || (!BUILTIN_TOOL_NAMES.has(command.name) && command.name.startsWith("mcp_"))) {
+          if (!dynamicBinding) {
+            if (env.DB) {
+              const replayed = await replayExistingMcpInvocation(
+                env.DB,
+                userId,
+                fallbackCaptureId,
+                stepKey,
+              );
+              if (replayed) {
+                mcpActions.push(replayed.summary);
+                values.push(replayed.response);
+                continue;
+              }
+            }
+            throw new McpExecutionError(
+              "tool_denied",
+              "This integration tool is disabled or no longer available",
+              { toolName: command.name },
+            );
+          }
+          const remainingMs = Math.max(1_000, deadlineMs - Date.now());
+          const configuredTimeout = input.mcpDispatchOptions?.timeoutMs ?? 15_000;
+          const dispatched = await dispatchDynamicMcpTool({
+            env,
+            userId,
+            clientCaptureId: fallbackCaptureId,
+            stepKey,
+            binding: dynamicBinding,
+            args: command.args,
+            decision: journal?.decision,
+            options: {
+              ...input.mcpDispatchOptions,
+              timeoutMs: Math.min(configuredTimeout, remainingMs),
+            },
+          });
+          mcpActions.push(dispatched.summary);
+          values.push(dispatched.response);
+          continue;
+        }
+        const step = journal?.at(stepKey);
         const work = () => dispatch(command, step);
         let value;
         try {
@@ -356,7 +437,20 @@ export async function runCaptureAgent(
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i];
         const value = values[i];
-        if (!call || !value) continue;
+        if (!call || value === undefined) continue;
+        const isDynamic =
+          dynamicCatalog?.byFunctionName.has(call.name) ||
+          (!BUILTIN_TOOL_NAMES.has(call.name) && call.name.startsWith("mcp_"));
+        if (isDynamic) {
+          parts.push({
+            functionResponse: {
+              name: call.name,
+              ...(call.id ? { id: call.id } : {}),
+              response: value as Record<string, unknown>,
+            },
+          });
+          continue;
+        }
         if (Array.isArray(value)) {
           const domain =
             call.name === "list_tasks"
@@ -391,14 +485,31 @@ export async function runCaptureAgent(
         });
       }
       contents.push(content, { role: "user", parts });
-      if (text && !calls.some((call) => /^(list_|search_)/.test(call.name))) {
+      if (
+        text &&
+        !calls.some(
+          (call) =>
+            /^(list_|search_)/.test(call.name) ||
+            dynamicCatalog?.byFunctionName.has(call.name) ||
+            (!BUILTIN_TOOL_NAMES.has(call.name) && call.name.startsWith("mcp_")),
+        )
+      ) {
         try {
           return final();
         } catch {
           /* commentary is not a summary */
         }
       }
-      if (turn === 2 && calls.some((c) => /^(list_|search_)/.test(c.name)))
+      if (
+        turn === 2 &&
+        calls.some(
+          (c) =>
+            /^(list_|search_)/.test(c.name) ||
+            dynamicCatalog?.byFunctionName.get(c.name)?.isReadOnly === true,
+        ) &&
+        !actions.length &&
+        !mcpActions.some((m) => !m.isReadOnly)
+      )
         throw new UpstreamError(502, "answer_unavailable");
       if (turn === 2) {
         if (sawServerSearch) throw new UpstreamError(502, "search_attribution_unavailable");
@@ -428,14 +539,14 @@ export async function runCaptureAgent(
   try {
     outcome = await run();
   } catch (error) {
-    if (journal) {
-      if (!actions.length) throw error;
+    if (journal || mcpActions.length) {
+      if (!actions.length && !mcpActions.length) throw error;
       return { ...result("ok", "Some changes completed"), failure: error };
     }
     await compensate();
     throw error;
   }
-  if (outcome.status !== "ok" && actions.length && journal)
+  if (outcome.status !== "ok" && (actions.length || mcpActions.length) && journal)
     return { ...result("ok", "Some changes completed"), failure: new UpstreamError(502, "gemini") };
   if (outcome.status !== "ok") await compensate();
   return outcome;

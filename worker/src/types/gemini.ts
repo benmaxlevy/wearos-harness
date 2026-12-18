@@ -1,4 +1,9 @@
 import type { CaptureAction } from "./capture";
+import type {
+  DynamicMcpDispatchOptions,
+  DynamicMcpExecutionSummary,
+  ToolSchemaDiagnostic,
+} from "./integrations";
 import type { UndoEntry } from "./sinks";
 
 export type GeminiSchema = {
@@ -42,5 +47,17 @@ export type AgentFinalSummary = {
 export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }
   | { kind: "text"; transcript: string }
-) & { recordedAt: string; timezone: string; context?: GeminiContent[] };
-export type AgentResult = AgentFinalSummary & { actions: CaptureAction[]; undoEntries: UndoEntry[]; failure?: unknown };
+) & {
+  recordedAt: string;
+  timezone: string;
+  context?: GeminiContent[];
+  clientCaptureId?: string;
+  mcpDispatchOptions?: DynamicMcpDispatchOptions;
+};
+export type AgentResult = AgentFinalSummary & {
+  actions: CaptureAction[];
+  undoEntries: UndoEntry[];
+  mcpActions?: DynamicMcpExecutionSummary[];
+  toolSchemaDiagnostics?: ToolSchemaDiagnostic[];
+  failure?: unknown;
+};
