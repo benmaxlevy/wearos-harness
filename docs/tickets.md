@@ -611,7 +611,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-021` — MCP SDK and Worker Runtime Compatibility Spike
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-012`
 - Evaluate and pin the official TypeScript client SDK release compatible with Wrangler/Workers, including stateless 2026-07-28 and earlier session-based Streamable HTTP versions. Prove discovery, JSON/SSE responses, calls, OAuth provider hooks, refresh, timeouts, and Google form elicitation or a minimal provider extension. Evaluate bundle and runtime constraints without adding a separate service.
 - **Scope:** Worker dependencies, MCP client module, transport tests and findings in the plan.
