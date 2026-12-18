@@ -604,3 +604,86 @@ Use the existing voice recording interaction for general questions, personal-dat
 - [ ] Each screen and interaction in the Wave 10 Figma coverage table has been checked against the app, including scroll position, follow-up cancellation, Back navigation, history access from the main screen, search indication, and unread result delivery.
 - [ ] Worker typecheck/tests and Wear OS tests pass. Live watch verification records the results of the physical display, recording, rotary scrolling, haptic feedback, pairing/relinking, and end-to-end history checks.
 - [ ] The default free-project configuration provides the full answer, action, follow-up, and history experience. Record the separate paid-project search verification when the optional integration is ready to enable.
+
+## Wave 11 — User-managed MCP integrations
+
+**Status:** Owner-approved plan. See [architecture and UX plan](custom-mcp-plan.md). The owner accepts a fresh setup if necessary. Earlier waves describe the historical implementation. Browser and watch implementation follow the reviewed product-surface Figma designs.
+
+### `WKR-021` — MCP SDK and Worker Runtime Compatibility Spike
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-012`
+- Evaluate and pin the official TypeScript client SDK release compatible with Wrangler/Workers, including stateless 2026-07-28 and earlier session-based Streamable HTTP versions. Prove discovery, JSON/SSE responses, calls, OAuth provider hooks, refresh, timeouts, and Google form elicitation or a minimal provider extension. Evaluate bundle and runtime constraints without adding a separate service.
+- **Scope:** Worker dependencies, MCP client module, transport tests and findings in the plan.
+- **Acceptance:** Local Worker runtime tests demonstrate each supported protocol path; no stdio or legacy SSE endpoints are accepted; SDK limitations and Google-specific extensions are documented before downstream implementation; unsupported required protocol paths block the dependent work. Verify runtime outbound DNS and destination protections.
+
+### `WKR-022` — Per-user Connection Registry and OAuth Profiles
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-021`
+- Add D1 migrations, shared types and account-scoped registry APIs for servers, reusable OAuth profiles, per-connection grants, tool catalogs and Deny/Ask/Allow settings. Add encrypted credential storage with a deployment key and versioning. Support create/edit/list/disable/delete and catalog revisioning; never return raw secrets in views. Define stale connection and profile behavior, including deletion of dependent grants.
+- **Scope:** Migrations, registry/db/types, secret configuration, mocked and local D1 tests.
+- **Acceptance:** Two users cannot access each other's data through guessed IDs; a profile can serve multiple same-issuer connections with independent scopes; connection edits invalidate affected grants/catalogs as required; permission settings persist; removal cannot silently rebind outstanding calls.
+
+### `WKR-023` — Generic HTTP MCP Authentication and OAuth Lifecycle
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-021`, `WKR-022`
+- Implement Auto-detect, None, Token/API key and OAuth. Use SDK authorization provider for discovery, metadata-document identification when supported, DCR fallback, static optional OAuth credentials, validated overrides, authorization redirect and callback, single-use state/PKCE, per-connection token refresh and reconnect. Use conservative outbound HTTPS policy for MCP endpoints, OAuth metadata, redirects and token URLs. Include the Google manually registered client/offline-access case and authenticated/anonymous listing distinction.
+- **Scope:** OAuth provider, transport/auth utilities, setup callback and connection probe routes, mocks and local runtime tests.
+- **Acceptance:** Auto-discovery succeeds with simulated registration methods, manual fallback prompts for credentials, Google-style public `tools/list` still permits explicit OAuth, invalid state/issuer/callback and cross-user access fail, concurrent refresh preserves valid rotated tokens, and unsafe destinations/headers cannot receive requests or saved credentials.
+
+### `DES-001` — Figma Integration Management and Generic Watch States
+
+- **Status:** `DONE`
+- **Depends on:** Owner approval of Wave 11 plan and tickets.
+- Update [existing Figma file](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=0-1) in its current style. Use the existing Wear OS page for all watch states and the Dashboard page for browser states; do not create pages named after waves. Cover desktop/mobile integration list, adding an endpoint and discovery, optional/manual OAuth fields, reusable profile management, token input, callback success/error, tool catalog Deny/Ask/Allow, connection reconnect/disable/delete. Cover round watch approval and denial, integration reconnect, irreversible/mixed actions, partial Undo, unknown outcome and no-integration/general answers. Review layout and state coverage in a Terra/Luna review loop before handoff.
+- **Acceptance:** Each required state exists in the file, tool settings are clear, use of actual connection labels and accessible controls is demonstrated, and relevant node links are added to implementation tickets after review.
+
+### `WKR-024` — Browser Integration Dashboard
+
+- **Status:** `TODO`
+- **Design references:** [Dashboard](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-43), [Desktop integration list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-44), [Mobile list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-79), [Add server](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-114), [Authentication](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-210), [Token](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-270), [Manual OAuth profile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-374), [Automatic OAuth](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=17-165), [Connection details](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=17-89), [Tool permissions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-614) and [mobile permissions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-657).
+- **Depends on:** `WKR-022`, `WKR-023`, `DES-001`
+- Replace Google Workspace connection card with signed-in integration management. Implement the Figma setup flow, discovery feedback, credential/profile forms, connection-specific scopes, callback feedback, tool permissions and catalog refresh. Keep Google identity sign-in, pairing and history navigation.
+- **Scope:** Setup routes/view model, UI templates/styles and browser-route tests.
+- **Acceptance:** Users can complete each authentication flow with no exposed saved secrets, identify disconnected/authorization-needed servers, modify individual permission options, reconnect or remove a connection, and manage profiles. CSRF/session checks and mobile layout verified.
+
+### `WKR-025` — Dynamic MCP Tool Catalog and Permission-aware Execution
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-021`, `WKR-022`, `WKR-023`
+- Build validated dynamic Gemini declarations with stable namespaced aliases and schema compatibility diagnostics. Implement bounded discovery/results and dispatch for structured or text outputs. Deny hides and rejects; Ask creates a pending exact invocation; Allow executes subject to upstream authorization. Default Ask for new tools, with explicit Allow available for any tool. Integrate durable atomic invocation claims, journal outcomes, SDK elicitation where supported, connection-specific errors and partial actions without loosening the capture turn/search rules.
+- **Scope:** Agent, schema/catalog/dispatcher modules, execution journal and shared capture types, mocked agent and concurrent runtime tests.
+- **Acceptance:** Two servers with same tool name dispatch correctly, nested schema validation succeeds/rejects as appropriate, permission changes are enforced even on cached requests, each Ask call needs its own approval, Deny cancels pending calls and changes to Allow do not automatically execute an outstanding prompt, material catalog changes reset Allow to Ask while preserving Deny, approval previews redact sensitive values, approved retries do not duplicate writes across isolates, lost response surfaces unknown outcome, unsupported elicitation fails clearly, and failed servers do not block general answers.
+
+### `WKR-026` — Google Tasks/Calendar Adapter Migration and Keep Removal
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-025`, `WKR-023`
+- Route existing Google adapters via the generic SDK and user connections, retaining date/time semantics, target evidence, snapshots, Undo and server approvals. Map adapter operations to user-visible permissions. Remove dedicated Workspace consent routes, deployment integration token storage/defaults as appropriate, and Keep bridge tools, adapter, settings and health indicators. Preserve Google sign-in. Retain read compatibility for historical actions if data is kept; fail explicitly for unavailable legacy Undo or stale queued captures.
+- **Scope:** Existing sinks, agent tool mappings, setup/auth, configuration, legacy/contract tests.
+- **Acceptance:** Fresh user can configure Google via the same flow as other servers; scheduling, timezone, reminders, update/delete targeting and Undo pass tests; no runtime call reaches Keep; no deployment Google integration grant is required; Google sign-in and pairing continue to work.
+
+### `WKR-027` — Generic Capture Results, History and Undo Contract
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-025`, `WKR-026`
+- Generalize action metadata, approval labels, authentication-required responses, partial outcomes and explicit Undo availability. Preserve original account/connection identity on reversible entries, support mixed reversible/irreversible actions, and persist generic action history. Define response compatibility for older watch clients and stale requests on fresh deployment. Keep grounding/history constraints.
+- **Scope:** Capture API, Undo/history, shared types and end-to-end Worker tests.
+- **Acceptance:** Outcomes show accurate action/answer/provenance and Undo availability; irreversible calls cannot be reported as undone; partial Undo is explicit; changed/removed connections cannot undo against another account; retries and history do not duplicate actions; legacy records are readable when retained.
+
+### `WEAR-007` — Generic Integration Approval, Reconnect and Results
+
+- **Status:** `TODO`
+- **Design references:** [Approval](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-44), [Declined](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-51), [Reconnect](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-57), [No integrations](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-64), [General answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=18-108), [Reversible action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-71), [Irreversible action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=16-43), [Mixed actions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-78), [Partial Undo](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-85) and [Unknown outcome](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-91).
+- **Depends on:** `DES-001`, `WKR-027`
+- Update network DTOs, capture screens/controller, queue and history for generic provider names, per-invocation approval, authorization-required/retry, explicit Undo availability, partial Undo and unknown outcomes. Implement approved Figma designs. Keep existing recording, answer, follow-up, linking, and offline behavior.
+- **Acceptance:** Ask prompts each invocation, Allow skips harness approval, Deny is never invoked; server-required confirmation still works. Mixed and irreversible results display correctly. Worker retries resume the original capture. Offline work waits for required interactive decisions; legacy responses are handled on the watch. Unit tests and round-screen visual checks pass.
+
+### `WKR-028` — End-to-End Migration Verification and Rollout Docs
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-024`, `WKR-026`, `WKR-027`, `WEAR-007`
+- Update README and architecture/runbooks to the new actual behavior, remove obsolete deployment Keep/Google integration setup instructions, document per-user Google OAuth registration, key configuration and optional fresh-start migration. Record the new routes, schema, approval and capture contracts. Run full mocked Worker/Wear tests and local D1 migration/concurrency checks. Separately exercise live Google Tasks/Calendar, a non-Google HTTP server, and physical watch flows when credentials/server are available; record results and any blockers.
+- **Acceptance:** A fresh deployment can sign in, link a watch, configure servers, use generic OAuth or static auth, edit permissions and execute approved calls; ordinary questions work without integrations; reconnect, history, offline retry, partial results and Undo match the plan; full local tests pass. Reset procedure is documented without silently deleting data.

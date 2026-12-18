@@ -2,6 +2,8 @@
 
 **Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later. The planned question-answering and conversational follow-up extension is tracked in [Wave 10](tickets.md#wave-10--question-answering-and-conversational-follow-ups).
 
+**Proposed next architecture:** [Wave 11 — User-managed MCP integrations](custom-mcp-plan.md) and [implementation tickets](tickets.md#wave-11--user-managed-mcp-integrations). The current architecture described below remains the implementation baseline until the proposal is approved and delivered.
+
 **Target Audience:** Coding Agents (Backend & Wear OS)  
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
 **Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono) · Gemini API (Function Calling) · Google Tasks MCP · Google Calendar MCP · Google Keep Adapter

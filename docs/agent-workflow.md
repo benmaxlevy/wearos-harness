@@ -165,6 +165,12 @@ Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-
 
 ---
 
+## 5.1 Wave 11 execution and review
+
+**Figma page organization:** Organize the file by permanent product surface, never by implementation wave or ticket. Keep all watch designs on the existing Wear OS page and all browser administration designs on the Dashboard page. Add or update frames within these pages, keeping historical and new states organized by flow. Merge temporary design pages into the relevant product page before review.
+
+After owner approval, follow the [Wave 11 tickets](tickets.md#wave-11--user-managed-mcp-integrations) and [MCP plan](custom-mcp-plan.md). The ticket-specific dependency graph governs ordering. Complete the Figma design ticket after plan approval and before UI implementation. Use Terra or Luna subagents for implementation and review, returning concrete feedback and rechecking until the review gate passes or the documented retry limit is reached. Run local SDK/Worker runtime and D1 checks, Worker typecheck/tests, Wear tests, and separate live integration/watch checks. Coordinate tickets that overlap files sequentially.
+
 ## 6. Google MCP migration review
 
 - Verify discovery and execution separately in the mock requests. Both Google endpoints use `tools/list` and `tools/call` with the documented Streamable HTTP headers, stateless client metadata, JSON-RPC correlation, and JSON/SSE parsing. Verify that new Google tools do not add Gemini commands, and that Keep still uses the bridge.
