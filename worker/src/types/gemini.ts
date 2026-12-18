@@ -15,16 +15,19 @@ export type GeminiPart = { thoughtSignature?: string; thought?: boolean } & (
   | { text: string }
   | { inlineData: { mimeType: string; data: string } }
   | { functionCall: { name: string; args: Record<string, unknown>; id?: string } }
+  | { toolCall: Record<string, unknown> }
+  | { toolResponse: Record<string, unknown> }
   | { functionResponse: { name: string; response: Record<string, unknown>; id?: string } }
 );
 export type GeminiContent = { role?: "user" | "model"; parts: GeminiPart[] };
 export type GeminiGenerateRequest = {
   contents: GeminiContent[];
   systemInstruction?: GeminiContent;
-  tools?: { functionDeclarations: GeminiFunctionDeclaration[] }[];
+  tools?: ({ functionDeclarations: GeminiFunctionDeclaration[] } | { googleSearch: Record<string, never> })[];
+  toolConfig?: { includeServerSideToolInvocations: boolean };
   generationConfig?: { temperature?: number; responseMimeType?: string };
 };
-export type GeminiGenerateResponse = { candidates?: { content: GeminiContent; finishReason?: string }[] };
+export type GeminiGenerateResponse = { candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: { webSearchQueries?: string[]; searchEntryPoint?: { renderedContent?: string }; groundingChunks?: { web?: { uri?: string } }[] } }[] };
 export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript";
 export type AgentFinalSummary = {
   status: AgentStatus;
@@ -32,6 +35,9 @@ export type AgentFinalSummary = {
   display_summary: string;
   display_subtitle: string;
   answer?: string;
+  search_used?: boolean;
+  search_source_count?: number;
+  search_suggestions_html?: string;
 };
 export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }

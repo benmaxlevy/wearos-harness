@@ -59,6 +59,7 @@ Decouple voice capture from AI reasoning and tool execution:
 #### Environment Variables & Secrets (`wrangler.toml` + `wrangler secret put`)
 | Name | Type | Description |
 | :--- | :--- | :--- |
+| `GEMINI_SEARCH_ENABLED` | `vars` | Defaults to `false`; only the exact string `true` enables Search. Keep disabled until the client displays the associated Google Search suggestions and grounded retry/history handling is approved. |
 | `GEMINI_MODEL` | `vars` | Configurable model ID (e.g., `gemini-2.5-flash`). |
 | `DEFAULT_TASKS_LIST` | `vars` | Default Google Tasks list name (e.g., `"My Tasks"`). |
 | `DEFAULT_CALENDAR_ID` | `vars` | Default Google Calendar ID (`"primary"`). |
@@ -578,3 +579,6 @@ Automated tests (`npm test`) run 100% locally with Miniflare D1, in-memory KV, a
 
 * **Live Google OAuth & MCP (`WKR-013`):** Complete `/setup/signin` and `/setup/google/connect` with the live owner Google account, run the Tasks/Calendar schedule, popup reminder, and Undo checks against live Google services, and verify notification delivery on Android and the paired watch.
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001`):** Sideload the APK built with `WORKER_BASE_URL`, complete **Link watch** via `/setup`, verify foreground + offline `WorkManager` capture and Undo, revoke via **Remove** on `/setup`, confirm queued captures pause on `401` and resume only after relinking to the same account, and confirm `google_authorization_required` prompts browser reconnection.
+
+
+Search grounding is experimental and defaults off. A live grounded response includes `search_used`, optional distinct `search_source_count`, and the associated `search_suggestions_html`. Google requires the associated suggestions to be displayed with the grounded result; the watch globe and source count alone do not meet that requirement. The HTML is Google-provided and must be rendered only in a suitable isolated presentation. Raw search results, server tool parts, URLs, and suggestions are not stored in the capture journal or short-lived conversation context. Grounded retries return `409 search_replay_unavailable` rather than repeating a possibly completed write. Before any search-enabled generation after a confirmed write, the Worker saves its Undo snapshot. A grounded candidate that also requests custom function calls returns `409 search_mixed_unavailable` without executing those calls; split the request into a search and an action. Grounded turns cannot resume an approval. Keep Search disabled until these delivery, recovery, and UI gaps are addressed and the configured model is checked with a paid project.

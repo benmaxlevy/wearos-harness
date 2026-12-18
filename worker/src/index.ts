@@ -38,11 +38,15 @@ const displayErrors = {
   write_outcome_unknown: "Check Google before retrying",
   upstream_error: "Upstream error",
   answer_unavailable: "Could not finish answer",
+  search_replay_unavailable: "Search result expired",
+  search_mixed_unavailable: "Try search and action separately",
+  search_attribution_unavailable: "Search unavailable",
 };
 
 function errorResponse(error: unknown): ApiErrorResponse {
   const code = error instanceof GoogleActionError ? error.code
     : error instanceof UpstreamError && error.service === "google_oauth" ? "google_authorization_required"
+    : error instanceof UpstreamError && (error.service === "search_replay_unavailable" || error.service === "search_attribution_unavailable" || error.service === "search_mixed_unavailable") ? error.service
     : error instanceof UpstreamError && error.service === "answer_unavailable" ? "answer_unavailable"
     : "upstream_error";
   return { error: code, display_summary: displayErrors[code] };
@@ -50,7 +54,7 @@ function errorResponse(error: unknown): ApiErrorResponse {
 
 function failureStatus(code: ApiErrorResponse["error"]): 403 | 409 | 502 {
   if (code === "approval_denied" || code === "google_policy_block" || code === "google_authorization_required") return 403;
-  if (code === "approval_unavailable" || code === "write_outcome_unknown") return 409;
+  if (code === "search_mixed_unavailable" || code === "search_replay_unavailable" || code === "approval_unavailable" || code === "write_outcome_unknown") return 409;
   return 502;
 }
 
@@ -204,10 +208,12 @@ app.post("/v1/capture", async (c) => {
       return prior?.context ?? null;
     });
     if (!context) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"] } | boolean>("search-nonreplayable");
+    if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
     const agentInput = { ...input, context };
     const run = async () => {
       try {
-        return await runCaptureAgent(c.env, userId, agentInput, journal);
+        return await runCaptureAgent(c.env, userId, agentInput, journal, saveUndo);
       } catch (error) {
         if (error instanceof ApprovalRequired) {
           await rememberApproval(journal, error);
@@ -257,16 +263,18 @@ app.post("/v1/capture", async (c) => {
       transcript: result.transcript,
       actions: result.actions,
       ...(result.answer ? { answer: result.answer } : {}),
+      ...(result.search_used ? { search_used: true, search_suggestions_html: result.search_suggestions_html, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
       ...(failure && { error: failure.error }),
       display_summary: formatDisplaySummary(result.display_summary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
     await saveUndo(result.undoEntries);
-    if (!failure) {
+    if (result.search_used) await journal.put("search-nonreplayable", { capture_id: saved.id, actions: result.actions });
+    if (!failure && !result.search_used) {
       const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
       await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
     }
-    await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
+    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
     inFlight.delete(key);

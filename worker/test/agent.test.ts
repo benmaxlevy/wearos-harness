@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/types/env";
 import { mockKv } from "./helpers/mockKv";
 import { runCaptureAgent } from "../src/agent";
+import { Journal } from "../src/mcp";
 import * as tasks from "../src/sinks/googleTasks";
 import * as keep from "../src/sinks/googleKeep";
 vi.mock("../src/auth", () => ({
@@ -93,6 +94,64 @@ describe("capture agent", () => {
     expect(result.answer).toBe("You have no tasks.");
     expect(result.actions).toEqual([]);
     expect(tasks.listTasks).toHaveBeenCalledOnce();
+  });
+  it("uses Search only for explicit true and never reports ordinary answers as searched", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => reply({ text: JSON.stringify({ status: "ok", transcript: "q", display_summary: "Answer", display_subtitle: "", answer: "Hello" }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    for (const flag of [undefined, "false", "TRUE", "true"]) {
+      const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: flag }, "u", input);
+      expect(result.search_used).toBeUndefined();
+      const body = JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body));
+      expect(body.tools.some((tool: Record<string, unknown>) => "googleSearch" in tool)).toBe(flag === "true");
+    }
+  });
+  it("saves Undo before a grounded final answer and blocks unsafe replay", async () => {
+    const kv = mockKv();
+    const journal = new Journal(kv, "work:test");
+    const grounded = { candidates: [{ content: { role: "model", parts: [ { toolCall: { id: "server" } }, { toolResponse: { id: "server", result: "private-source" } }, { text: JSON.stringify({ status: "ok", transcript: "q", display_summary: "Done", display_subtitle: "", answer: "It rained." }) } ] }, groundingMetadata: { webSearchQueries: ["query"], groundingChunks: [{ web: { uri: "https://one" } }, { web: { uri: "https://one" } }, { web: { uri: "https://two" } }], searchEntryPoint: { renderedContent: "<div>suggestions</div>" } } }] };
+    const checkpoint = vi.fn().mockResolvedValue(undefined);
+    const fetchMock = vi.fn().mockResolvedValueOnce(reply(call("create_task", { title: "one", list_name: "x" }))).mockImplementationOnce(async () => { expect(checkpoint).toHaveBeenCalledOnce(); return new Response(JSON.stringify(grounded)); });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(tasks.createTask).mockResolvedValue(mutation);
+    const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input, journal, checkpoint);
+    expect(checkpoint).toHaveBeenCalledWith([mutation.undoEntry]);
+    expect(result).toMatchObject({ answer: "It rained.", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestions</div>", actions: [mutation.action] });
+    const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(body.toolConfig.includeServerSideToolInvocations).toBe(true);
+    expect(body.contents[1].parts[0].functionCall.name).toBe("create_task");
+    const keys = await kv.list({ prefix: "work:test" });
+    for (const key of keys.keys) {
+      const value = String(await kv.get(key.name));
+      expect(value).not.toContain("private-source");
+      expect(value).not.toContain("suggestions");
+      expect(value).not.toContain("https://one");
+    }
+    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input, journal)).rejects.toMatchObject({ service: "search_replay_unavailable" });
+    expect(tasks.createTask).toHaveBeenCalledOnce();
+  });
+  it("does not dispatch custom calls from an unjournaled grounded candidate", async () => {
+    const journal = new Journal(mockKv(), "work:mixed");
+    const response = { candidates: [{ content: { role: "model", parts: [call("create_task", { title: "one", list_name: "x" })] }, groundingMetadata: { webSearchQueries: ["q"], searchEntryPoint: { renderedContent: "<div>suggestion</div>" } } }] };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(response))));
+    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input, journal)).rejects.toMatchObject({ service: "search_mixed_unavailable" });
+    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input, journal)).rejects.toMatchObject({ service: "search_replay_unavailable" });
+    expect(tasks.createTask).not.toHaveBeenCalled();
+  });
+  it("keeps confirmed actions and Undo when Search quota fails later", async () => {
+    const journal = new Journal(mockKv(), "work:quota");
+    const fetchMock = vi.fn().mockResolvedValueOnce(reply(call("create_task", { title: "one", list_name: "x" }))).mockResolvedValueOnce(new Response("quota", { status: 429 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(tasks.createTask).mockResolvedValue(mutation);
+    const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input, journal);
+    expect(result.actions).toEqual([mutation.action]);
+    expect(result.undoEntries).toEqual([mutation.undoEntry]);
+    expect(result.search_used).toBeUndefined();
+    expect(result.failure).toMatchObject({ status: 429 });
+    expect(tasks.createTask).toHaveBeenCalledOnce();
+  });
+  it("fails closed when grounding lacks associated suggestions", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "{}" }] }, groundingMetadata: { webSearchQueries: ["q"] } }] }))));
+    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, "u", input)).rejects.toMatchObject({ service: "search_attribution_unavailable" });
   });
   it("looks up before updating", async () => {
     vi.stubGlobal(

@@ -268,3 +268,16 @@ it("limits a chain of follow-ups to four recent exchanges", async () => {
   }
   expect(vi.mocked(runCaptureAgent).mock.calls[5]?.[2].context).toHaveLength(8);
 });
+
+it("returns live search attribution without persisting grounded content", async () => {
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({ status: "ok", transcript: "question", actions: [], undoEntries: [], display_summary: "Answer", display_subtitle: "", answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>" });
+  const response = await post();
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({ answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>" });
+  expect(await env.PIPELINE_KV.get(`idem:alice:${id}`)).toBeNull();
+  expect(await env.PIPELINE_KV.get(`context:alice:${id}`)).toBeNull();
+  const retry = await post();
+  expect(retry.status).toBe(409);
+  expect(await retry.json()).toMatchObject({ error: "search_replay_unavailable", actions: [] });
+  expect(runCaptureAgent).toHaveBeenCalledOnce();
+});

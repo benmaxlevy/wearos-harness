@@ -73,6 +73,7 @@ export async function runCaptureAgent(
   userId: string,
   input: AgentInput,
   journal?: Journal,
+  beforeSearch?: (entries: UndoEntry[]) => Promise<void>,
 ): Promise<AgentResult> {
   const actions: CaptureAction[] = [];
   const undoEntries: UndoEntry[] = [];
@@ -123,7 +124,14 @@ export async function runCaptureAgent(
   ];
   const synthesize = () =>
     result("ok", actions.map((a) => a.title).join(", ") || "No changes");
+  const searchEnabled = env.GEMINI_SEARCH_ENABLED === "true";
+  let searched = false;
+  let sawServerSearch = false;
+  let suggestions: string | undefined;
+  const sources = new Set<string>();
   const run = async (): Promise<AgentResult> => {
+    if (journal && await journal.get("search-nonreplayable"))
+      throw new UpstreamError(409, "search_replay_unavailable");
     for (let turn = 0; turn < 3; turn++) {
       const generate = () => fetchJson<GeminiGenerateResponse>(
         `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
@@ -146,13 +154,32 @@ export async function runCaptureAgent(
                 },
               ],
             },
-            tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+            tools: [{ functionDeclarations: TOOL_DECLARATIONS }, ...(searchEnabled ? [{ googleSearch: {} }] : [])],
+            ...(searchEnabled ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
             generationConfig: { temperature: 0.1 },
           }),
         },
         "gemini",
       );
-      const response = journal ? await journal.memo(`gemini-${turn}`, generate) : await generate();
+      // Grounding data cannot be journaled. Mark the request before dispatching any
+      // calls from a grounded turn so a retry cannot regenerate different writes.
+      const previous = journal && !searched ? await journal.get<{ value: GeminiGenerateResponse }>(`gemini-${turn}`) : null;
+      if (!previous && searchEnabled && undoEntries.length && beforeSearch) await beforeSearch(undoEntries);
+      const response = previous?.value ?? await generate();
+      const candidate = response.candidates?.[0];
+      const metadata = candidate?.groundingMetadata;
+      const serverParts = Array.isArray(candidate?.content?.parts) && candidate.content.parts.some(part => part && typeof part === "object" && ("toolCall" in part || "toolResponse" in part));
+      const grounded = (!!metadata && Object.keys(metadata).length > 0) || serverParts;
+      if (grounded && !searched && journal) await journal.put("search-nonreplayable", true);
+      if (grounded) {
+        if (!searchEnabled) throw new UpstreamError(502, "search_attribution_unavailable");
+        for (const chunk of Array.isArray(metadata?.groundingChunks) ? metadata.groundingChunks : []) if (typeof chunk?.web?.uri === "string" && chunk.web.uri.trim()) sources.add(chunk.web.uri);
+        sawServerSearch = true;
+        searched = true;
+        if (Array.isArray(metadata?.webSearchQueries) && metadata.webSearchQueries.some(q => typeof q === "string" && q.trim()) && typeof metadata.searchEntryPoint?.renderedContent === "string" && metadata.searchEntryPoint.renderedContent.trim())
+          suggestions = metadata.searchEntryPoint.renderedContent;
+      }
+      if (journal && !previous && !searched) await journal.put(`gemini-${turn}`, { value: response });
       const content = Array.isArray(response?.candidates)
         ? response.candidates[0]?.content
         : undefined;
@@ -176,11 +203,13 @@ export async function runCaptureAgent(
           (p): p is GeminiPart & { functionCall: Call } => "functionCall" in p,
         )
         .map((p) => ({ ...p.functionCall, args: p.functionCall.args ?? {} }));
+      if (grounded && calls.length) throw new UpstreamError(409, "search_mixed_unavailable");
       const text = content.parts
         .filter((p) => "text" in p && !p.thought)
         .map((p) => ("text" in p ? p.text : ""))
         .join("");
       const final = () => {
+        if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
         try {
           const parsed = JSON.parse(text) as Record<string, unknown>;
           if (
@@ -202,12 +231,15 @@ export async function runCaptureAgent(
             parsed.display_summary,
             parsed.display_subtitle,
             parsed.transcript,
-          ), ...(typeof parsed.answer === "string" && parsed.answer.trim() ? { answer: parsed.answer } : {}) };
+          ), ...(typeof parsed.answer === "string" && parsed.answer.trim() ? { answer: parsed.answer } : {}), ...(searched && suggestions ? { search_used: true, search_suggestions_html: suggestions, ...(sources.size ? { search_source_count: sources.size } : {}) } : {}) };
         } catch {
           throw new UpstreamError(502, "gemini");
         }
       };
-      if (!calls.length) return final();
+      if (!calls.length) {
+        if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
+        return final();
+      }
       for (const call of calls) validate(call);
       const targets = new Set<string>();
       for (const { name, args } of calls) {
@@ -361,8 +393,10 @@ export async function runCaptureAgent(
       }
       if (turn === 2 && calls.some((c) => /^(list_|search_)/.test(c.name)))
         throw new UpstreamError(502, "answer_unavailable");
-      if (turn === 2)
+      if (turn === 2) {
+        if (sawServerSearch) throw new UpstreamError(502, "search_attribution_unavailable");
         return synthesize();
+      }
     }
     return synthesize();
   };

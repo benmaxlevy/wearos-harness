@@ -10,6 +10,7 @@ database_name = "wearos-harness"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 [vars]
+GEMINI_SEARCH_ENABLED = "false"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
 GOOGLE_CONNECT_REDIRECT_URI = "http://localhost:8787/setup/google/callback"
