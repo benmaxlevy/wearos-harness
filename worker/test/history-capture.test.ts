@@ -71,3 +71,55 @@ it('reports and caches completed actions if the thread is deleted during executi
   expect(body.actions).toHaveLength(1);
   expect(await (await capture(followup,root)).json()).toEqual(body);
 });
+it('persists permissible grounded answer metadata in durable history and omits ephemeral suggestions on replay', async () => {
+  const groundedId = '550e8400-e29b-41d4-a716-446655440006';
+  const followupId = '550e8400-e29b-41d4-a716-446655440007';
+  vi.mocked(runCaptureAgent).mockReset().mockResolvedValueOnce({
+    status: 'ok', transcript: 'Weather today?', answer: 'Sunny and mild.', actions: [], undoEntries: [],
+    display_summary: 'Sunny and mild', display_subtitle: '',
+    search_used: true, search_source_count: 3, search_suggestions_html: '<div>google suggestions</div>',
+  });
+  const live = await capture(groundedId);
+  expect(live.status).toBe(201);
+  const liveBody = await live.json() as Record<string, unknown>;
+  expect(liveBody).toMatchObject({
+    conversation_id: groundedId,
+    answer: 'Sunny and mild.',
+    search_used: true,
+    search_source_count: 3,
+    search_suggestions_html: '<div>google suggestions</div>',
+  });
+  expect(await env.PIPELINE_KV.get(`idem:alice:${groundedId}`)).toBeNull();
+  expect(await env.PIPELINE_KV.get(`context:alice:${groundedId}`)).toBeNull();
+  const replay = await capture(groundedId);
+  expect(replay.status).toBe(200);
+  const replayBody = await replay.json() as Record<string, unknown>;
+  expect(replayBody).toMatchObject({
+    conversation_id: groundedId,
+    answer: 'Sunny and mild.',
+    search_used: true,
+    search_source_count: 3,
+  });
+  expect(replayBody.search_suggestions_html).toBeUndefined();
+  expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+  const mismatch = await app.request('/v1/capture', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json', 'Idempotency-Key': groundedId },
+    body: JSON.stringify({ transcript: 'Different', recorded_at: '2026-12-15T17:33:00-05:00', timezone: 'America/New_York', client_capture_id: groundedId }),
+  }, env);
+  expect(mismatch.status).toBe(400);
+  const detail = await app.request(`/v1/conversations/${groundedId}`, { headers: { Authorization: 'Bearer token' } }, env);
+  expect(detail.status).toBe(200);
+  const detailBody = await detail.json() as { turns: Record<string, unknown>[] };
+  expect(detailBody.turns[0]).toMatchObject({ answer: 'Sunny and mild.', search_used: true, search_source_count: 3 });
+  expect(JSON.stringify(detailBody)).not.toContain('google suggestions');
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: 'ok', transcript: 'And tonight?', answer: 'Clear skies.', actions: [], undoEntries: [],
+    display_summary: 'Clear skies', display_subtitle: '',
+  });
+  expect((await capture(followupId, groundedId)).status).toBe(201);
+  expect(vi.mocked(runCaptureAgent).mock.calls[1]?.[2].context).toEqual([
+    { role: 'user', parts: [{ text: 'Weather today?' }] },
+    { role: 'model', parts: [{ text: JSON.stringify({ answer: 'Sunny and mild.', actions: [] }) }] },
+  ]);
+});

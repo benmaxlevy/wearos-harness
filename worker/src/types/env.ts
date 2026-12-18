@@ -2,6 +2,7 @@ export type Env = {
   PIPELINE_KV: KVNamespace;
   DB?: D1Database;
   GEMINI_MODEL: string;
+  GEMINI_SEARCH_ENABLED?: string;
   DEFAULT_TASKS_LIST: string;
   DEFAULT_CALENDAR_ID: string;
   KEEP_BRIDGE_URL: string;
@@ -34,6 +35,9 @@ export type ErrorCode =
   | "google_authorization_required"
   | "google_request_rejected"
   | "write_outcome_unknown"
+  | "search_mixed_unavailable"
+  | "search_replay_unavailable"
+  | "search_attribution_unavailable"
   | "answer_unavailable"
   | "context_not_found"
   | "upstream_error"
