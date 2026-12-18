@@ -675,7 +675,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WEAR-007` — Generic Integration Approval, Reconnect and Results
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Design references:** [Approval](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-44), [Declined](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-51), [Reconnect](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-57), [No integrations](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-64), [General answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=18-108), [Reversible action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-71), [Irreversible action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=16-43), [Mixed actions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-78), [Partial Undo](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-85) and [Unknown outcome](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=13-91).
 - **Depends on:** `DES-001`, `WKR-027`
 - Update network DTOs, capture screens/controller, queue and history for generic provider names, per-invocation approval, authorization-required/retry, explicit Undo availability, partial Undo and unknown outcomes. Implement approved Figma designs. Keep existing recording, answer, follow-up, linking, and offline behavior.
