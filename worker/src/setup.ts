@@ -20,6 +20,7 @@ import {
   revokeDeviceForUser,
   upsertUserByGoogleSub,
 } from "./db";
+import { deleteConversation, getConversation, listConversations } from "./history";
 import { OidcVerificationError, verifyGoogleIdToken } from "./oidc";
 import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
@@ -367,6 +368,7 @@ function renderSetupPageHtml(model: SetupPageViewModel): string {
           : "";
 
         return `
+          <nav aria-label="Setup navigation" style="margin-bottom: 16px;"><a href="/setup/history" class="btn btn-secondary">Conversation history</a></nav>
           <section class="card">
             <h2>Account</h2>
             <p class="account-line">${accountLabel}</p>
@@ -929,4 +931,83 @@ export async function handleSetupLogout(c: Context<App>): Promise<Response> {
   await deleteSession(c.env.DB, session.id);
   clearCookie(c, SESSION_COOKIE);
   return c.redirect("/setup?status=signed_out", 302);
+}
+
+
+const HISTORY_PAGE_SIZE = 20;
+function historyPage(title: string, content: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} · Conversation history</title><style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; } body { margin:0; padding:24px 16px; background:#0f172a; color:#f8fafc; line-height:1.5; } main { max-width:720px; margin:auto; } a { color:#93c5fd; } nav { display:flex; gap:1rem; flex-wrap:wrap; margin-bottom:1.5rem; } h1 { font-size:1.6rem; overflow-wrap:anywhere; } h2 { font-size:1.05rem; } .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:18px; margin:12px 0; overflow-wrap:anywhere; } .card p { white-space:pre-wrap; } .muted, time { color:#cbd5e1; font-size:.9rem; } ul { padding-left:1.3rem; } button,.button { display:inline-block; background:#991b1b; color:#fff; border:0; border-radius:8px; padding:10px 16px; font:inherit; cursor:pointer; } .row { display:block; text-decoration:none; color:inherit; } .row:hover { border-color:#93c5fd; } .row strong { display:block; } .search { color:#bfdbfe; font-size:.9rem; } @media(max-width:480px) { body { padding:16px 12px; } .card { padding:14px; } }
+  </style></head><body><main><nav aria-label="Setup navigation"><a href="/setup">Setup</a><a href="/setup/history">History</a></nav>${content}</main></body></html>`;
+}
+
+async function historySession(c: Context<App>, unauthMessage?: string) {
+  applySecurityHeaders(c);
+  if (!c.env.DB) return { response: renderErrorHtml(c, 503, "History is unavailable.") };
+  const { session, hadSessionCookie } = await resolveSession(c);
+  if (!session) {
+    if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
+    return { response: unauthMessage ? renderErrorHtml(c, 401, unauthMessage) : c.redirect("/setup", 302) };
+  }
+  return { session, db: c.env.DB };
+}
+
+export async function handleHistoryList(c: Context<App>): Promise<Response> {
+  const auth = await historySession(c);
+  if (!auth.session || !auth.db) return auth.response!;
+  let cursor: {updated_at: string; conversation_id: string} | undefined;
+  const raw = c.req.query("cursor");
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/")));
+      if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || !Number.isFinite(Date.parse(parsed[0])) || typeof parsed[1] !== "string" || !parsed[1]) throw new Error();
+      cursor = {updated_at: parsed[0], conversation_id: parsed[1]};
+    } catch { return renderErrorHtml(c, 400, "Invalid history page."); }
+  }
+  try {
+    const rows = await listConversations(auth.db, auth.session.user_id, HISTORY_PAGE_SIZE, cursor);
+    const page = rows.slice(0, HISTORY_PAGE_SIZE);
+    const last = page[page.length - 1];
+    const next = rows.length > HISTORY_PAGE_SIZE && last ? btoa(JSON.stringify([last.updated_at, last.conversation_id])).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"") : null;
+    const items = page.map(row => `<a class="card row" href="/setup/history/${encodeURIComponent(row.conversation_id)}"><strong>${escapeHtml(row.title || "Conversation")}</strong><time datetime="${escapeHtml(row.updated_at)}">${escapeHtml(row.updated_at)}</time></a>`).join("");
+    return c.html(historyPage("History", `<h1>Conversation history</h1><p class="muted">Your questions and conversations, available across your linked watches.</p>${items || '<p class="card">No conversations yet. Ask a question on your watch to get started.</p>'}${next ? `<p><a href="/setup/history?cursor=${encodeURIComponent(next)}">Older conversations →</a></p>` : ""}`));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+}
+
+export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
+  const auth = await historySession(c);
+  if (!auth.session || !auth.db) return auth.response!;
+  try {
+    const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
+    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.");
+    const title = conversation.title || "Conversation";
+    const turns = conversation.turns.map(turn => {
+      const actions = turn.actions.length ? `<h2>Actions</h2><ul>${turn.actions.map(action => `<li>${escapeHtml(action.detail || action.title)}</li>`).join("")}</ul>` : "";
+      const search = turn.search_used ? `<p class="search">🌐 Searched the web${turn.search_source_count !== undefined ? ` · ${turn.search_source_count} ${turn.search_source_count === 1 ? "source" : "sources"}` : ""}</p>` : "";
+      return `<article class="card"><time datetime="${escapeHtml(turn.created_at)}">${escapeHtml(turn.created_at)}</time><h2>Question</h2><p>${escapeHtml(turn.question)}</p>${turn.answer ? `<h2>Answer</h2><p>${escapeHtml(turn.answer)}</p>` : ""}${search}${actions}</article>`;
+    }).join("");
+    return c.html(historyPage(title, `<p><a href="/setup/history">← All conversations</a></p><h1>${escapeHtml(title)}</h1>${turns}<p><a href="/setup/history/${encodeURIComponent(conversation.conversation_id)}/delete">Delete conversation</a></p>`));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+}
+
+export async function handleHistoryDeleteConfirm(c: Context<App>): Promise<Response> {
+  const auth = await historySession(c);
+  if (!auth.session || !auth.db) return auth.response!;
+  try {
+    const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
+    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.");
+    const title = conversation.title || "Conversation";
+    return c.html(historyPage("Delete conversation", `<h1>Delete conversation?</h1><p>“${escapeHtml(title)}” will be removed from your history on all linked devices.</p><form method="post" action="/setup/history/${encodeURIComponent(conversation.conversation_id)}/delete"><input type="hidden" name="csrf_token" value="${escapeHtml(auth.session.csrf_token)}"><button type="submit">Delete conversation</button> <a href="/setup/history/${encodeURIComponent(conversation.conversation_id)}">Cancel</a></form>`));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+}
+
+export async function handleHistoryDelete(c: Context<App>): Promise<Response> {
+  const auth = await historySession(c, "Sign in before deleting a conversation.");
+  if (!auth.session || !auth.db) return auth.response!;
+  const csrf = await readCsrfToken(c);
+  if (!csrf || !timingSafeEqual(csrf, auth.session.csrf_token)) return renderErrorHtml(c, 403, "Invalid CSRF token.");
+  try {
+    if (!await deleteConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "", new Date().toISOString())) return renderErrorHtml(c, 404, "Conversation not found.");
+    return c.redirect("/setup/history", 303);
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
 }

@@ -11,6 +11,10 @@ import {
 } from "./auth";
 import { handlePairingPoll, handlePairingStart } from "./pairing";
 import {
+  handleHistoryList,
+  handleHistoryDetail,
+  handleHistoryDeleteConfirm,
+  handleHistoryDelete,
   handleSetupGoogleCallback,
   handleSetupGoogleConnect,
   handleSetupLinkDevice,
@@ -84,6 +88,10 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
+app.get("/setup/history", handleHistoryList);
+app.get("/setup/history/:conversation_id", handleHistoryDetail);
+app.get("/setup/history/:conversation_id/delete", handleHistoryDeleteConfirm);
+app.post("/setup/history/:conversation_id/delete", handleHistoryDelete);
 app.get("/setup/signin", handleSetupSignIn);
 app.get("/setup/callback", handleSetupSignInCallback);
 app.post("/setup/google/connect", handleSetupGoogleConnect);

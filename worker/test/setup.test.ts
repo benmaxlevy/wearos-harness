@@ -827,4 +827,165 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     expect(missingCookie.status).toBe(400);
     expect(await missingCookie.text()).toContain("Missing browser sign-in cookie (setup_oauth_tx)");
   });
+
+  it("serves account-scoped paginated web history with escaped text, search count, and CSRF deletion", async () => {
+    const { saveHistoryTurn } = await import("../src/history");
+
+    // Unauthenticated web requests redirect on GET and fail 401 on POST
+    expect((await req("/setup/history")).status).toBe(302);
+    expect((await req("/setup/history/c1")).status).toBe(302);
+    expect((await req("/setup/history/c1/delete", { method: "POST" })).status).toBe(401);
+
+    const owner = await signInUser({ sub: "sub-owner", email: "owner@example.com" });
+    expect(owner.status).toBe(302);
+
+    env.ENROLLMENT_MODE = "open";
+    const other = await signInUser({ sub: "sub-other", email: "other@example.com" });
+    expect(other.status).toBe(302);
+
+    const ownerRow = await db
+      .prepare("SELECT user_id FROM users WHERE google_sub = ?")
+      .bind("sub-owner")
+      .first<{ user_id: string }>();
+    const otherRow = await db
+      .prepare("SELECT user_id FROM users WHERE google_sub = ?")
+      .bind("sub-other")
+      .first<{ user_id: string }>();
+    expect(ownerRow?.user_id).toBeTruthy();
+    expect(otherRow?.user_id).toBeTruthy();
+
+    const setupHtml = await (await req("/setup", {}, owner.jar)).text();
+    expect(setupHtml).toContain('href="/setup/history"');
+
+    // Empty history state
+    const emptyRes = await req("/setup/history", {}, owner.jar);
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.text()).toContain("No conversations yet");
+
+    // Seed 21 conversations for owner (newest first pagination) and 1 private thread for other
+    for (let i = 1; i <= 21; i++) {
+      const id = `conv-${String(i).padStart(2, "0")}`;
+      await saveHistoryTurn(db, {
+        userId: ownerRow!.user_id,
+        clientCaptureId: id,
+        question: i === 21 ? "<script>alert(1)</script> Weather?" : `Question ${i}`,
+        answer: i === 21 ? "Sunny <b>today</b>" : `Answer ${i}`,
+        createdAt: `2026-12-${String(i).padStart(2, "0")}T12:00:00.000Z`,
+        actions: i === 21 ? [{ domain: "tasks", op: "create", title: "Buy milk", external_id: "t1", detail: "Added <Buy milk>" }] : [],
+        searchUsed: i === 21 ? true : i === 20 ? true : undefined,
+        searchSourceCount: i === 21 ? 6 : undefined,
+      });
+    }
+    await saveHistoryTurn(db, {
+      userId: ownerRow!.user_id,
+      clientCaptureId: "conv-21-followup",
+      previousClientCaptureId: "conv-21",
+      question: "And tomorrow?",
+      answer: "Rainy",
+      createdAt: "2026-12-22T12:00:00.000Z",
+      actions: [],
+    });
+    await saveHistoryTurn(db, {
+      userId: otherRow!.user_id,
+      clientCaptureId: "other-secret",
+      question: "Other secret question",
+      answer: "Other secret answer",
+      createdAt: "2026-12-23T12:00:00.000Z",
+      actions: [],
+    });
+
+    const page1 = await req("/setup/history", {}, owner.jar);
+    expect(page1.status).toBe(200);
+    const page1Html = await page1.text();
+    expect(page1Html).toContain("&lt;script&gt;alert(1)&lt;/script&gt; Weather?");
+    expect(page1Html).not.toContain("<script>alert(1)</script>");
+    expect(page1Html).not.toContain("Other secret question");
+    expect(page1Html).not.toContain('href="/setup/history/conv-01"');
+    const cursorMatch = /href="\/setup\/history\?cursor=([^"]+)"/.exec(page1Html);
+    expect(cursorMatch?.[1]).toBeTruthy();
+
+    const page2 = await req(`/setup/history?cursor=${cursorMatch![1]}`, {}, owner.jar);
+    expect(page2.status).toBe(200);
+    const page2Html = await page2.text();
+    expect(page2Html).toContain('href="/setup/history/conv-01"');
+    expect(page2Html).not.toContain("Older conversations");
+
+    expect((await req("/setup/history?cursor=bad", {}, owner.jar)).status).toBe(400);
+
+    // Detail view renders escaped turns, search attribution with count, and actions
+    const detail = await req("/setup/history/conv-21", {}, owner.jar);
+    expect(detail.status).toBe(200);
+    const detailHtml = await detail.text();
+    expect(detailHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt; Weather?");
+    expect(detailHtml).toContain("Sunny &lt;b&gt;today&lt;/b&gt;");
+    expect(detailHtml).toContain("Searched the web · 6 sources");
+    expect(detailHtml).toContain("Added &lt;Buy milk&gt;");
+    expect(detailHtml).toContain("And tomorrow?");
+    expect(detailHtml).toContain("Rainy");
+
+    // Search attribution without source count omits count
+    const detailNoCount = await (await req("/setup/history/conv-20", {}, owner.jar)).text();
+    expect(detailNoCount).toContain("Searched the web");
+    expect(detailNoCount).not.toContain("sources");
+
+    // Account isolation on detail and delete
+    expect((await req("/setup/history/other-secret", {}, owner.jar)).status).toBe(404);
+    expect((await req("/setup/history/other-secret/delete", {}, owner.jar)).status).toBe(404);
+
+    // Delete confirmation page + CSRF check + actual delete reflected on web & watch API
+    const confirm = await req("/setup/history/conv-21/delete", {}, owner.jar);
+    expect(confirm.status).toBe(200);
+    const confirmHtml = await confirm.text();
+    const csrf = extractCsrfToken(confirmHtml, "/setup/history/conv-21/delete");
+
+    const badCsrf = await req(
+      "/setup/history/conv-21/delete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: "wrong" }).toString(),
+      },
+      owner.jar,
+    );
+    expect(badCsrf.status).toBe(403);
+
+    // Cross-account delete attempt with other user's CSRF fails with 404
+    const otherSetup = await (await req("/setup", {}, other.jar)).text();
+    const otherCsrf = extractCsrfToken(otherSetup, "/setup/logout");
+    const crossDelete = await req(
+      "/setup/history/conv-21/delete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: otherCsrf }).toString(),
+      },
+      other.jar,
+    );
+    expect(crossDelete.status).toBe(404);
+
+    const deleted = await req(
+      "/setup/history/conv-21/delete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf_token: csrf }).toString(),
+      },
+      owner.jar,
+    );
+    expect(deleted.status).toBe(303);
+    expect(deleted.headers.get("Location")).toBe("/setup/history");
+    expect((await req("/setup/history/conv-21", {}, owner.jar)).status).toBe(404);
+
+    // Reflected on watch API too
+    await db
+      .prepare("INSERT INTO devices (id, user_id, label, token_hash, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind("dev-h1", ownerRow!.user_id, "Watch", await sha256Hex("watch-token-h1"), "2026-12-23T00:00:00.000Z")
+      .run();
+    const watchGet = await app.request(
+      "https://example.test/v1/conversations/conv-21",
+      { headers: { Authorization: "Bearer watch-token-h1" } },
+      env,
+    );
+    expect(watchGet.status).toBe(404);
+  });
 });
