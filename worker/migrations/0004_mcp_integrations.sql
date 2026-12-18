@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS oauth_profiles (
   credentials_ciphertext TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  UNIQUE (user_id, id),
   FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
@@ -39,7 +40,7 @@ CREATE TABLE IF NOT EXISTS mcp_connections (
   updated_at TEXT NOT NULL,
   UNIQUE (user_id, id),
   FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-  FOREIGN KEY (oauth_profile_id) REFERENCES oauth_profiles(id) ON DELETE SET NULL
+  FOREIGN KEY (user_id, oauth_profile_id) REFERENCES oauth_profiles(user_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_mcp_connections_user_id ON mcp_connections(user_id, updated_at DESC, id);

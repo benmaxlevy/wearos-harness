@@ -45,11 +45,14 @@ function decodeKeyBytes(rawKey: string): Uint8Array<ArrayBuffer> {
     );
   }
   const eqIndex = trimmed.indexOf("=");
-  if (eqIndex !== -1 && !/^=+$/.test(trimmed.slice(eqIndex))) {
-    throw new IntegrationCryptoError(
-      "invalid_encryption_key",
-      "Integration encryption key has malformed base64 padding",
-    );
+  if (eqIndex !== -1) {
+    const padding = trimmed.slice(eqIndex);
+    if (!/^=+$/.test(padding) || padding.length > 2 || trimmed.length % 4 !== 0) {
+      throw new IntegrationCryptoError(
+        "invalid_encryption_key",
+        "Integration encryption key has malformed base64 padding",
+      );
+    }
   }
   const unpadded = trimmed.replace(/=+$/, "");
   if (unpadded.length % 4 === 1) {
@@ -138,15 +141,34 @@ function buildAadBytes(keyVersion: string, aad: IntegrationSecretAad): Uint8Arra
   return copy;
 }
 
-/** Loads and validates versioned AES-256-GCM keys from Worker environment bindings. */
+/**
+ * Loads and validates versioned AES-256-GCM keys from Worker environment bindings.
+ *
+ * Rotation procedure:
+ * 1. Start with `INTEGRATION_ENCRYPTION_KEY=<base64-32-bytes>` (registered as `v1`).
+ * 2. Set `INTEGRATION_ENCRYPTION_KEYS=v1:<old>,v2:<new>` — the last entry (`v2`) becomes active
+ *    for new encryptions and takes precedence over `INTEGRATION_ENCRYPTION_KEY`, which stays
+ *    readable in the decrypt keyring as long as its bytes do not conflict with the same version.
+ * 3. Re-encrypt rows flagged by `needsIntegrationReencryption()`, then remove `v1`.
+ */
 export async function loadIntegrationKeyring(
   env: IntegrationCryptoEnv,
 ): Promise<IntegrationKeyring> {
   const keys = new Map<string, CryptoKey>();
   let activeVersion: string | undefined;
 
+  const singleRaw = env.INTEGRATION_ENCRYPTION_KEY?.trim();
+  if (singleRaw) {
+    const { version, keyMaterial } = singleRaw.includes(":")
+      ? parseVersionedEntry(singleRaw)
+      : { version: DEFAULT_KEY_VERSION, keyMaterial: singleRaw };
+    await addKeyEntry(keys, version, keyMaterial);
+    activeVersion = version;
+  }
+
   const keyringRaw = env.INTEGRATION_ENCRYPTION_KEYS?.trim();
   if (keyringRaw) {
+    const seenInKeyring = new Set<string>();
     const entries = keyringRaw.split(",");
     for (const rawEntry of entries) {
       const entry = rawEntry.trim();
@@ -157,24 +179,16 @@ export async function loadIntegrationKeyring(
         );
       }
       const { version, keyMaterial } = parseVersionedEntry(entry);
-      if (keys.has(version)) {
+      if (seenInKeyring.has(version)) {
         throw new IntegrationCryptoError(
           "invalid_encryption_key",
           `Duplicate integration encryption key version "${version}"`,
         );
       }
+      seenInKeyring.add(version);
       await addKeyEntry(keys, version, keyMaterial);
       activeVersion = version;
     }
-  }
-
-  const singleRaw = env.INTEGRATION_ENCRYPTION_KEY?.trim();
-  if (singleRaw) {
-    const { version, keyMaterial } = singleRaw.includes(":")
-      ? parseVersionedEntry(singleRaw)
-      : { version: DEFAULT_KEY_VERSION, keyMaterial: singleRaw };
-    await addKeyEntry(keys, version, keyMaterial);
-    activeVersion = version;
   }
 
   if (!activeVersion || keys.size === 0) {

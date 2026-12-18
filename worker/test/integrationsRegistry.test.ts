@@ -143,6 +143,37 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
           aad,
         ),
       ).rejects.toBeInstanceOf(IntegrationCryptoError);
+
+      // INTEGRATION_ENCRYPTION_KEYS defines activeVersion even when INTEGRATION_ENCRYPTION_KEY is also set.
+      const dualEnv: IntegrationCryptoEnv = {
+        INTEGRATION_ENCRYPTION_KEY: KEY_V1,
+        INTEGRATION_ENCRYPTION_KEYS: `v1:${KEY_V1},v2:${KEY_V2}`,
+      };
+      const dualEncrypted = await encryptIntegrationSecret(dualEnv, secret, aad);
+      expect(dualEncrypted.keyVersion).toBe("v2");
+      expect(await decryptIntegrationSecret(dualEnv, v1Encrypted, aad)).toBe(secret);
+      expect(await decryptIntegrationSecret(dualEnv, dualEncrypted, aad)).toBe(secret);
+
+      // Duplicate identical version inside INTEGRATION_ENCRYPTION_KEYS still fails closed.
+      await expect(
+        encryptIntegrationSecret(
+          { INTEGRATION_ENCRYPTION_KEYS: `v1:${KEY_V1},v1:${KEY_V1}` },
+          secret,
+          aad,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_encryption_key" });
+
+      // Excess or misaligned base64 '=' padding fails closed.
+      await expect(
+        encryptIntegrationSecret({ INTEGRATION_ENCRYPTION_KEY: `${KEY_V1}===` }, secret, aad),
+      ).rejects.toMatchObject({ code: "invalid_encryption_key" });
+      await expect(
+        encryptIntegrationSecret(
+          { INTEGRATION_ENCRYPTION_KEY: KEY_V1.replace(/=+$/, "") + "==" },
+          secret,
+          aad,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_encryption_key" });
     });
 
     it("prevents cross-user, cross-connection, cross-grant, and version-relabel AAD transplants", async () => {
@@ -650,9 +681,15 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
       expect(reenabled?.enabledToolCount).toBe(1);
       expect(await listEnabledCatalogToolsForUser(db, userA)).toHaveLength(1);
 
+      const oauthDelConn = await createConnection(db, userA, {
+        name: "OAuth Delete MCP",
+        endpointUrl: "https://oauth-del.example.com/mcp",
+        authMode: "oauth",
+        issuer: GOOGLE_ISSUER,
+      });
       await createMcpOAuthTransaction(db, cryptoEnv, userA, {
         sessionId: "sess-del",
-        connectionId: conn.id,
+        connectionId: oauthDelConn.id,
         state: "del-state",
         issuer: GOOGLE_ISSUER,
         redirectUri: "https://harness.example.com/cb",
@@ -661,6 +698,7 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
         expiresAt: "2027-01-01T00:00:00.000Z",
         nowIso: "2026-12-18T10:00:00.000Z",
       });
+      expect(await deleteConnection(db, userA, oauthDelConn.id)).toBe(true);
 
       expect(await deleteConnection(db, userA, conn.id)).toBe(true);
       expect(await getConnection(db, userA, conn.id)).toBeNull();
@@ -683,6 +721,11 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
         .bind(conn.id)
         .first<{ count: number }>();
       expect(remainingSecrets?.count).toBe(0);
+      const remainingTxs = await db
+        .prepare("SELECT COUNT(*) AS count FROM mcp_oauth_transactions WHERE connection_id = ?")
+        .bind(oauthDelConn.id)
+        .first<{ count: number }>();
+      expect(remainingTxs?.count).toBe(0);
     });
   });
 
@@ -952,6 +995,224 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
           ],
         }),
       ).rejects.toBeInstanceOf(IntegrationRegistryError);
+
+      // Identical catalog save does not inflate updatedCount.
+      const unchanged = await saveConnectionCatalog(db, userA, conn.id, {
+        tools: [
+          { name: "read_item", inputSchema: { type: "object" } },
+          { name: "delete_item", inputSchema: { type: "object" } },
+          { name: "ping", inputSchema: { type: "object" } },
+        ],
+      });
+      expect(unchanged?.updatedCount).toBe(0);
+    });
+  });
+
+  describe("concurrency CAS guards, empty-string filters, and DB integrity", () => {
+    function interceptNextBatch(targetDb: D1Database, beforeBatch: () => Promise<void>): D1Database {
+      let intercepted = false;
+      return new Proxy(targetDb, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              if (!intercepted) {
+                intercepted = true;
+                await beforeBatch();
+              }
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }
+
+    it("preserves concurrent deny during saveConnectionCatalog and rejects stale endpoint catalogs", async () => {
+      const conn = await createConnection(db, userA, {
+        name: "Race MCP",
+        endpointUrl: "https://race.example.com/mcp",
+        authMode: "none",
+      });
+      await saveConnectionCatalog(db, userA, conn.id, {
+        tools: [{ name: "risky_op", inputSchema: { type: "object" } }],
+      });
+
+      const racingForDeny = interceptNextBatch(db, async () => {
+        await setToolPermission(db, userA, conn.id, "risky_op", "deny");
+      });
+      const savedAfterRetry = await saveConnectionCatalog(racingForDeny, userA, conn.id, {
+        tools: [{ name: "risky_op", inputSchema: { type: "object" } }],
+      });
+      expect(savedAfterRetry?.catalogRevision).toBe(3);
+      expect((await listConnectionTools(db, userA, conn.id))[0]?.permission).toBe("deny");
+
+      const racingForEndpoint = interceptNextBatch(db, async () => {
+        await updateConnection(db, userA, conn.id, {
+          endpointUrl: "https://race-v2.example.com/mcp",
+        });
+      });
+      await expect(
+        saveConnectionCatalog(racingForEndpoint, userA, conn.id, {
+          tools: [{ name: "stale_tool", inputSchema: { type: "object" } }],
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(await listConnectionTools(db, userA, conn.id)).toEqual([]);
+    });
+
+    it("rejects concurrent saveConnectionSecrets when connection changes or is revoked", async () => {
+      const conn = await createConnection(db, userA, {
+        name: "OAuth Race",
+        endpointUrl: "https://oauth-race.example.com/mcp",
+        authMode: "oauth",
+        issuer: GOOGLE_ISSUER,
+        scopes: ["scope.a"],
+      });
+
+      const racingScope = interceptNextBatch(db, async () => {
+        await updateConnection(db, userA, conn.id, { scopes: ["scope.a", "scope.b"] });
+      });
+      await expect(
+        saveConnectionSecrets(racingScope, cryptoEnv, userA, conn.id, {
+          kind: "oauth",
+          issuer: GOOGLE_ISSUER,
+          accessToken: "should-not-persist",
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(await getConnectionSecrets(db, cryptoEnv, userA, conn.id)).toBeNull();
+      const countAfterScopeRace = await db
+        .prepare("SELECT COUNT(*) AS count FROM mcp_connection_secrets WHERE connection_id = ?")
+        .bind(conn.id)
+        .first<{ count: number }>();
+      expect(countAfterScopeRace?.count).toBe(0);
+
+      await saveConnectionSecrets(db, cryptoEnv, userA, conn.id, {
+        kind: "oauth",
+        issuer: GOOGLE_ISSUER,
+        accessToken: "valid-initial-token",
+      });
+      const racingRevoke = interceptNextBatch(db, async () => {
+        await revokeConnectionGrant(db, userA, conn.id);
+      });
+      await expect(
+        saveConnectionSecrets(racingRevoke, cryptoEnv, userA, conn.id, {
+          kind: "oauth",
+          issuer: GOOGLE_ISSUER,
+          accessToken: "should-not-resurrect",
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect((await getConnection(db, userA, conn.id))?.activeGrantId).toBeNull();
+      expect(await getConnectionSecrets(db, cryptoEnv, userA, conn.id)).toBeNull();
+    });
+
+    it("rejects empty-string expectedGrantId/connectionId, non-oauth tx creation, cross-user FKs, and profile issuer tampering", async () => {
+      const profileA = await createOAuthProfile(db, cryptoEnv, userA, {
+        name: "Alice Profile",
+        issuer: GOOGLE_ISSUER,
+        clientId: "alice-cid-1234",
+        clientSecret: "alice-sec-1234",
+      });
+
+      // DB composite FK blocks cross-user oauth_profile_id even on direct SQL insert.
+      await expect(
+        db
+          .prepare(
+            `INSERT INTO mcp_connections (
+               id, user_id, name, endpoint_url, endpoint_host, auth_mode, status, enabled,
+               oauth_profile_id, issuer, scopes_json, catalog_revision, created_at, updated_at
+             )
+             VALUES ('con_fk_bad', ?, 'Bad FK', 'https://example.com/mcp', 'example.com', 'oauth', 'authorization_required', 1, ?, ?, '[]', 0, '2026-12-18T10:00:00.000Z', '2026-12-18T10:00:00.000Z')`,
+          )
+          .bind(userB, profileA.id, GOOGLE_ISSUER)
+          .run(),
+      ).rejects.toThrow(/FOREIGN KEY/i);
+
+      // updateOAuthProfile fails closed if row issuer diverges from encrypted payload issuer.
+      await db
+        .prepare("UPDATE oauth_profiles SET issuer = ? WHERE id = ?")
+        .bind(OTHER_ISSUER, profileA.id)
+        .run();
+      await expect(
+        updateOAuthProfile(db, cryptoEnv, userA, profileA.id, { clientSecret: "new-secret" }),
+      ).rejects.toMatchObject({ code: "issuer_mismatch" });
+
+      // Bounds lastError length and enforces grantless auto -> pending on re-enable.
+      const autoConn = await createConnection(db, userA, {
+        name: "Auto MCP",
+        endpointUrl: "https://auto.example.com/mcp",
+        authMode: "auto",
+        lastError: "x".repeat(900),
+      });
+      expect(autoConn.lastError?.length).toBe(500);
+      expect(autoConn.status).toBe("pending");
+      await setConnectionEnabled(db, userA, autoConn.id, false);
+      expect((await setConnectionEnabled(db, userA, autoConn.id, true))?.status).toBe("pending");
+
+      // createMcpOAuthTransaction rejects none and token connections.
+      const noneConn = await createConnection(db, userA, {
+        name: "None MCP",
+        endpointUrl: "https://none.example.com/mcp",
+        authMode: "none",
+      });
+      const tokenConn = await createConnection(db, userA, {
+        name: "Token MCP",
+        endpointUrl: "https://token.example.com/mcp",
+        authMode: "token",
+      });
+      for (const bad of [noneConn, tokenConn]) {
+        await expect(
+          createMcpOAuthTransaction(db, cryptoEnv, userA, {
+            sessionId: "sess-x",
+            connectionId: bad.id,
+            state: `state-${bad.id}`,
+            issuer: GOOGLE_ISSUER,
+            redirectUri: "https://harness.example.com/cb",
+            scopes: "",
+            codeVerifier: "ver-x",
+            expiresAt: "2027-01-01T00:00:00.000Z",
+            nowIso: "2026-12-18T10:00:00.000Z",
+          }),
+        ).rejects.toMatchObject({ code: "invalid_input" });
+      }
+
+      // Empty-string expectedGrantId and connectionId must NOT bypass filters.
+      await saveConnectionSecrets(db, cryptoEnv, userA, autoConn.id, {
+        kind: "oauth",
+        issuer: GOOGLE_ISSUER,
+        accessToken: "tok-guard-test",
+      });
+      expect(await getConnectionSecrets(db, cryptoEnv, userA, autoConn.id, "")).toBeNull();
+
+      await createMcpOAuthTransaction(db, cryptoEnv, userA, {
+        sessionId: "sess-empty",
+        connectionId: autoConn.id,
+        state: "state-empty-guard",
+        issuer: GOOGLE_ISSUER,
+        redirectUri: "https://harness.example.com/cb",
+        scopes: "",
+        codeVerifier: "ver-empty-guard",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+        nowIso: "2026-12-18T10:00:00.000Z",
+      });
+      expect(
+        await consumeMcpOAuthTransaction(db, cryptoEnv, {
+          userId: userA,
+          sessionId: "sess-empty",
+          state: "state-empty-guard",
+          connectionId: "",
+          nowIso: "2026-12-18T10:05:00.000Z",
+        }),
+      ).toBeNull();
+      // Valid transaction remains unconsumed.
+      expect(
+        await consumeMcpOAuthTransaction(db, cryptoEnv, {
+          userId: userA,
+          sessionId: "sess-empty",
+          state: "state-empty-guard",
+          connectionId: autoConn.id,
+          nowIso: "2026-12-18T10:05:00.000Z",
+        }),
+      ).not.toBeNull();
     });
   });
 });

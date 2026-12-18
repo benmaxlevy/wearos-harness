@@ -27,7 +27,8 @@ export type IntegrationRegistryErrorCode =
   | "issuer_mismatch"
   | "profile_not_found"
   | "connection_not_found"
-  | "tool_not_found";
+  | "tool_not_found"
+  | "conflict";
 
 export type IntegrationCryptoEnv = Pick<
   Env,
