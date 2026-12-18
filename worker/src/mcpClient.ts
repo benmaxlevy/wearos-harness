@@ -36,6 +36,7 @@ const DEFAULT_CLIENT_INFO = { name: "wearos-harness", version: "1.0.0" };
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_TOOL_PAGES = 8;
 const MODERN_VERSION = "2026-07-28";
+const MAX_SSE_PROBE_BYTES = 4096;
 
 export class McpClientError extends Error {
   constructor(
@@ -74,12 +75,22 @@ export function assertStreamableHttpEndpoint(
 export async function detectLegacySseEndpoint(
   url: string,
   fetchFn: typeof fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<boolean> {
+  let endpointUrl: URL;
+  try {
+    endpointUrl = assertStreamableHttpEndpoint(url);
+  } catch (error) {
+    throw mapSdkError(error);
+  }
+  const safeFetch = createSafeOutboundFetch({ baseFetch: fetchFn, timeoutMs });
+  const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await safeFetch(endpointUrl.href, {
       method: "GET",
       headers: { Accept: "text/event-stream" },
+      signal: timeoutSignal,
     });
   } catch {
     return false;
@@ -89,11 +100,55 @@ export async function detectLegacySseEndpoint(
     await response.body?.cancel().catch(() => {});
     return false;
   }
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let bytesRead = 0;
+
+  const abortPromise = timeoutSignal
+    ? new Promise<never>((_resolve, reject) => {
+        if (timeoutSignal.aborted) reject(timeoutSignal.reason);
+        else timeoutSignal.addEventListener("abort", () => reject(timeoutSignal.reason), { once: true });
+      })
+    : undefined;
+
   try {
-    const chunk = await reader.read();
-    const text = chunk.value ?? "";
-    return /(?:^|\r?\n)event:\s*endpoint\s*(?:\r?\n|$)/i.test(text);
+    for (;;) {
+      const readPromise = reader.read();
+      const { done, value } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (done) {
+        buffer += decoder.decode();
+        return /(?:^|\r?\n)event:\s*endpoint\s*(?:\r?\n|$)/i.test(buffer);
+      }
+      if (value) {
+        const remaining = MAX_SSE_PROBE_BYTES - bytesRead;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        bytesRead += slice.byteLength;
+        buffer += decoder.decode(slice, { stream: bytesRead < MAX_SSE_PROBE_BYTES });
+      }
+      if (/(?:^|\r?\n)event:\s*endpoint\s*\r?\n/i.test(buffer)) return true;
+
+      let boundary: RegExpExecArray | null;
+      while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const meaningfulLines = frame
+          .split(/\r?\n/)
+          .filter((line) => line.trim() !== "" && !line.startsWith(":"));
+        if (meaningfulLines.length === 0) continue;
+        if (meaningfulLines.some((line) => /^event:\s*endpoint\s*$/i.test(line))) return true;
+        return false;
+      }
+
+      if (bytesRead >= MAX_SSE_PROBE_BYTES) {
+        return /(?:^|\r?\n)event:\s*endpoint\s*(?:\r?\n|$)/i.test(buffer);
+      }
+    }
+  } catch {
+    return false;
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -140,9 +195,18 @@ export function buildOAuthProvider(options: McpSpikeOAuthProviderOptions): OAuth
       return stored;
     },
     saveTokens: async (tokens, ctx) => {
-      store.tokens = ctx?.issuer && !tokens.issuer
-        ? { ...tokens, issuer: ctx.issuer }
-        : tokens;
+      const issuer = tokens.issuer ?? ctx?.issuer;
+      const previous = store.tokens;
+      const sameIssuer = Boolean(
+        previous && (!issuer || !previous.issuer || previous.issuer === issuer),
+      );
+      store.tokens = {
+        ...tokens,
+        ...(issuer ? { issuer } : {}),
+        ...(!tokens.refresh_token && sameIssuer && previous?.refresh_token
+          ? { refresh_token: previous.refresh_token }
+          : {}),
+      };
     },
     saveCodeVerifier: async (codeVerifier) => {
       store.codeVerifier = codeVerifier;
@@ -338,14 +402,7 @@ function normalizeToolCallOutcome(raw: unknown): McpToolCallOutcome {
   };
 }
 
-function normalizeDiscoveredTool(tool: {
-  name: string;
-  title?: string;
-  description?: string;
-  inputSchema: Record<string, unknown>;
-  outputSchema?: Record<string, unknown>;
-  annotations?: Record<string, unknown>;
-}): McpDiscoveredTool {
+function normalizeDiscoveredTool(tool: McpDiscoveredTool): McpDiscoveredTool {
   return {
     name: tool.name,
     title: tool.title,
@@ -357,13 +414,19 @@ function normalizeDiscoveredTool(tool: {
 }
 
 export async function connectMcpClient(options: McpClientOptions): Promise<McpClientSession> {
-  const endpointUrl = assertStreamableHttpEndpoint(options.url, options.transport);
-  validateOutboundHeaders(options.headers);
-
+  let endpointUrl: URL;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxToolPagesDefault = options.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES;
   const protocolMode = options.protocolMode ?? "auto";
   const autoFulfill = Boolean(options.inputRequiredAutoFulfill && options.elicitationHandler);
+
+  try {
+    endpointUrl = assertStreamableHttpEndpoint(options.url, options.transport);
+    validateOutboundHeaders(options.headers);
+  } catch (error) {
+    throw mapSdkError(error);
+  }
+
   const safeFetch = createSafeOutboundFetch({
     ...options.outbound,
     timeoutMs: options.outbound?.timeoutMs ?? timeoutMs,
@@ -416,7 +479,7 @@ export async function connectMcpClient(options: McpClientOptions): Promise<McpCl
   });
 
   try {
-    if (options.skipDiscoverProbe) {
+    if (options.skipDiscoverProbe && protocolMode !== "legacy") {
       await client.connect(transport, {
         timeout: timeoutMs,
         prior: {

@@ -163,6 +163,13 @@ export type McpOAuthStateStore = {
   lastState?: string;
 };
 
+export type WorkerdDnsCapabilities = {
+  hasGlobalDns: boolean;
+  hasAbortSignalTimeout: boolean;
+  hasAbortSignalAny: boolean;
+  manualRedirectSupported: boolean;
+};
+
 export type McpSpikeOAuthProviderOptions = {
   redirectUrl: string;
   clientMetadata: OAuthClientMetadata;

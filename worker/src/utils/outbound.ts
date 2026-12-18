@@ -2,6 +2,7 @@ import type {
   OutboundDnsResolver,
   OutboundPolicyErrorCode,
   OutboundPolicyOptions,
+  WorkerdDnsCapabilities,
 } from "../types/mcpClient";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -99,24 +100,31 @@ function isBlockedIpv4Octets(octets: number[]): boolean {
   return false;
 }
 
+function splitIpv6Side(side: string): string[] | null {
+  if (side === "") return [];
+  const parts = side.split(":");
+  if (parts.some((part) => part.length === 0)) return null;
+  return parts;
+}
+
 function parseIpv6Hextets(host: string): number[] | null {
   if (!host.includes(":") || host.includes("%")) return null;
   let working = host;
   const lastColon = working.lastIndexOf(":");
   const tail = working.slice(lastColon + 1);
-  let trailingHextets: string[] = [];
 
   if (tail.includes(".")) {
     const octets = parseIpv4Octets(tail);
     if (!octets) return null;
     const h1 = ((octets[0] ?? 0) << 8) | (octets[1] ?? 0);
     const h2 = ((octets[2] ?? 0) << 8) | (octets[3] ?? 0);
-    trailingHextets = [h1.toString(16), h2.toString(16)];
+    const trailingHextets = [h1.toString(16), h2.toString(16)];
     working = `${working.slice(0, lastColon + 1)}0:0`;
     const segments = working.split("::");
     if (segments.length > 2) return null;
-    const left = segments[0] ? segments[0].split(":").filter(Boolean) : [];
-    const right = segments[1] ? segments[1].split(":").filter(Boolean) : [];
+    const left = splitIpv6Side(segments[0] ?? "");
+    const right = segments.length === 2 ? splitIpv6Side(segments[1] ?? "") : [];
+    if (!left || !right) return null;
     // Replace the placeholder trailing 0:0 with computed IPv4 hextets.
     if (segments.length === 2) {
       if (right.length >= 2) right.splice(right.length - 2, 2, ...trailingHextets);
@@ -136,8 +144,9 @@ function parseIpv6Hextets(host: string): number[] | null {
 
   const segments = working.split("::");
   if (segments.length > 2) return null;
-  const left = segments[0] ? segments[0].split(":").filter(Boolean) : [];
-  const right = segments[1] ? segments[1].split(":").filter(Boolean) : [];
+  const left = splitIpv6Side(segments[0] ?? "");
+  const right = segments.length === 2 ? splitIpv6Side(segments[1] ?? "") : [];
+  if (!left || !right) return null;
   const missing = 8 - (left.length + right.length);
   if (missing < 0 || (segments.length === 1 && missing !== 0)) return null;
   const full = segments.length === 2
@@ -373,6 +382,9 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
     const initialUrl = input instanceof Request ? input.url : input;
     const baseMethod = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const requestHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    const requestBody = baseMethod === "GET" || baseMethod === "HEAD"
+      ? undefined
+      : (init?.body ?? (input instanceof Request ? input.body : undefined));
     validateOutboundHeaders(requestHeaders);
 
     let currentUrl = await validateOutboundUrl(initialUrl, options);
@@ -385,6 +397,8 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
         const nextInit: RequestInit = {
           ...init,
           method: baseMethod,
+          headers: requestHeaders,
+          ...(requestBody !== undefined ? { body: requestBody } : {}),
           redirect: "manual",
           signal,
         };
@@ -437,6 +451,12 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
           `Redirect HTTP ${response.status} would change method ${baseMethod}`,
         );
       }
+      if (requestBody instanceof ReadableStream) {
+        throw new OutboundPolicyError(
+          "redirect_not_allowed",
+          "Cannot replay non-buffered streaming request body across redirect",
+        );
+      }
       if (hop >= maxRedirects) {
         throw new OutboundPolicyError(
           "redirect_limit_exceeded",
@@ -450,12 +470,7 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
   return safeFetch as typeof fetch;
 }
 
-export function probeWorkerdDnsCapabilities(): {
-  hasGlobalDns: boolean;
-  hasAbortSignalTimeout: boolean;
-  hasAbortSignalAny: boolean;
-  manualRedirectSupported: boolean;
-} {
+export function probeWorkerdDnsCapabilities(): WorkerdDnsCapabilities {
   return {
     hasGlobalDns: typeof (globalThis as { dns?: unknown }).dns !== "undefined",
     hasAbortSignalTimeout: typeof AbortSignal.timeout === "function",

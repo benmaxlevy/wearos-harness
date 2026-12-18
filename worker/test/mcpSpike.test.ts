@@ -87,16 +87,60 @@ describe("Streamable HTTP transport enforcement", () => {
     );
   });
 
-  it("detects legacy HTTP+SSE endpoints via GET event: endpoint probe", async () => {
+  it("detects legacy HTTP+SSE endpoints across keepalive/split chunks, validates URL, and enforces timeout", async () => {
     const legacyFetch = vi.fn(async () =>
-      sseResponse(["event: endpoint\r\ndata: /messages?sessionId=abc\r\n\r\n"]),
+      sseResponse([": keepalive\r\n\r\nev", "ent: end", "point\r\ndata: /messages?sessionId=abc\r\n\r\n"]),
+    ) as unknown as typeof fetch;
+    const messageSseFetch = vi.fn(async () =>
+      sseResponse([": keepalive\r\n\r\nevent: message\r\ndata: {}\r\n\r\n"]),
     ) as unknown as typeof fetch;
     const modernFetch = vi.fn(async () =>
       new Response(null, { status: 405 }),
     ) as unknown as typeof fetch;
+    const hangingFetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      }),
+    ) as unknown as typeof fetch;
 
     expect(await detectLegacySseEndpoint("https://old.example.com/sse", legacyFetch)).toBe(true);
+    expect(await detectLegacySseEndpoint("https://new.example.com/mcp", messageSseFetch)).toBe(false);
     expect(await detectLegacySseEndpoint(MODERN_ENDPOINT, modernFetch)).toBe(false);
+    expect(await detectLegacySseEndpoint("https://slow.example.com/sse", hangingFetch, 30)).toBe(false);
+    await expect(detectLegacySseEndpoint("http://old.example.com/sse", legacyFetch)).rejects.toMatchObject({
+      code: "invalid_endpoint",
+    });
+  });
+
+  it("maps invalid endpoint URLs to McpClientError and ignores skipDiscoverProbe in legacy mode", async () => {
+    await expect(connectMcpClient({ url: "http://mcp.example.com/mcp" })).rejects.toMatchObject({
+      code: "invalid_endpoint",
+    });
+
+    const methods: string[] = [];
+    const legacyFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if ((init?.method ?? "GET").toUpperCase() === "GET") return new Response(null, { status: 405 });
+      const rpc = JSON.parse(String(init?.body)) as JsonRpcRequestBody;
+      methods.push(rpc.method);
+      if (rpc.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "leg", version: "1" } },
+        });
+      }
+      return new Response(null, { status: 202 });
+    }) as unknown as typeof fetch;
+
+    const session = await connectMcpClient({
+      url: LEGACY_ENDPOINT,
+      protocolMode: "legacy",
+      skipDiscoverProbe: true,
+      outbound: { baseFetch: legacyFetch },
+    });
+    expect(session.era).toBe("legacy");
+    expect(methods[0]).toBe("initialize");
+    await session.close();
   });
 });
 
@@ -810,12 +854,29 @@ describe("SDK OAuth provider hooks", () => {
     expect(await provider.tokens({ issuer: "https://evil.example.com" })).toBeUndefined();
     expect(await provider.clientInformation({ issuer: "https://evil.example.com" })).toBeUndefined();
 
-    // Step 3: force refresh rotation with scopeForRefresh
+    // Step 3: refresh rotation with scopeForRefresh
     const step3 = await auth(provider, {
       serverUrl,
       fetchFn: mockFetchImpl,
     });
     expect(step3).toBe("AUTHORIZED");
+    expect(tokenRequests).toHaveLength(2);
+    expect(tokenRequests[1]?.get("grant_type")).toBe("refresh_token");
+    expect(tokenRequests[1]?.get("refresh_token")).toBe("refresh-1");
+    expect(tokenRequests[1]?.get("scope")).toBe("mcp.read mcp.write");
+    expect(store.tokens?.access_token).toBe("access-2");
+    expect(store.tokens?.refresh_token).toBe("refresh-2");
+
+    // Preserve prior refresh_token when refresh response omits it (same issuer only)
+    await provider.saveTokens({ access_token: "access-3", token_type: "Bearer" }, { issuer });
+    expect(store.tokens?.access_token).toBe("access-3");
+    expect(store.tokens?.refresh_token).toBe("refresh-2");
+    await provider.saveTokens(
+      { access_token: "other-access", token_type: "Bearer" },
+      { issuer: "https://other-issuer.example.com" },
+    );
+    expect(store.tokens?.refresh_token).toBeUndefined();
+
     await provider.invalidateCredentials?.("tokens");
     expect(store.tokens).toBeUndefined();
     expect(store.clientInformation?.client_id).toBeTruthy();
@@ -947,6 +1008,10 @@ describe("Outbound destination, header, DNS, and redirect protections", () => {
     }
 
     expect(isBlockedIpLiteral("fe80::1%eth0")).toBe(true);
+    expect(isBlockedIpLiteral("2606:4700:::1111")).toBe(true);
+    expect(isBlockedIpLiteral(":2606:4700::1111")).toBe(true);
+    expect(isBlockedIpLiteral("2606:4700::1111:")).toBe(true);
+    expect(isBlockedIpLiteral("2606:::1.2.3.4")).toBe(true);
     expect(isBlockedIpLiteral("8.8.8.8")).toBe(false);
     expect(isBlockedIpLiteral("2606:4700:4700::1111")).toBe(false);
     expect(isBlockedHostname("mcp.example.com")).toBe(false);
@@ -1035,6 +1100,47 @@ describe("Outbound destination, header, DNS, and redirect protections", () => {
     });
     const ok = await sameOriginFetch("https://mcp.example.com/hop1", { method: "POST" });
     expect(await ok.json()).toEqual({ ok: true });
+
+    // Preserve Request headers and body through createSafeOutboundFetch
+    let capturedHeader: string | null = null;
+    let capturedBody = "";
+    const reqFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedHeader = new Headers(init?.headers).get("X-Custom-Auth");
+      if (init?.body instanceof ReadableStream) {
+        capturedBody = await new Response(init.body).text();
+      } else if (typeof init?.body === "string") {
+        capturedBody = init.body;
+      }
+      return Response.json({ echoed: true });
+    }) as unknown as typeof fetch;
+
+    const reqSafeFetch = createSafeOutboundFetch({ baseFetch: reqFetch, redirectMode: "validate-same-origin" });
+    const req = new Request("https://mcp.example.com/echo", {
+      method: "POST",
+      headers: { "X-Custom-Auth": "secret-val", "Content-Type": "application/json" },
+      body: JSON.stringify({ hello: "world" }),
+    });
+    const echoRes = await reqSafeFetch(req);
+    expect(await echoRes.json()).toEqual({ echoed: true });
+    expect(capturedHeader).toBe("secret-val");
+    expect(capturedBody).toBe('{"hello":"world"}');
+
+    // Non-replayable ReadableStream body cannot be replayed across redirect
+    const redirectStreamFetch = vi.fn(async () =>
+      new Response(null, { status: 307, headers: { Location: "/hop2" } }),
+    ) as unknown as typeof fetch;
+    const streamSafeFetch = createSafeOutboundFetch({
+      baseFetch: redirectStreamFetch,
+      redirectMode: "validate-same-origin",
+    });
+    await expect(
+      streamSafeFetch(
+        new Request("https://mcp.example.com/hop1", {
+          method: "POST",
+          body: JSON.stringify({ stream: true }),
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "redirect_not_allowed" });
   });
 });
 
@@ -1045,14 +1151,17 @@ describe("Cloudflare Workers (workerd via Miniflare) runtime verification", () =
     const entryFile = join(workDir, "entry.ts");
     const mcpClientPath = resolve(process.cwd(), "src/mcpClient.ts");
     const outboundPath = resolve(process.cwd(), "src/utils/outbound.ts");
+    const sdkIndexPath = resolve(process.cwd(), "node_modules/@modelcontextprotocol/client/dist/index.mjs");
 
     writeFileSync(
       entryFile,
       `
+import { auth } from ${JSON.stringify(sdkIndexPath)};
 import {
   buildOAuthProvider,
   connectMcpClient,
   createGoogleApprovalContinuation,
+  detectLegacySseEndpoint,
 } from ${JSON.stringify(mcpClientPath)};
 import {
   probeWorkerdDnsCapabilities,
@@ -1064,6 +1173,21 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/caps") {
       return Response.json(probeWorkerdDnsCapabilities());
+    }
+    if (url.pathname === "/auto-modern") {
+      const session = await connectMcpClient({
+        url: "https://auto-mcp.example.com/mcp",
+        protocolMode: "auto",
+      });
+      const tools = await session.listTools();
+      const result = await session.callTool("greet", { who: "workerd" });
+      await session.close();
+      return Response.json({
+        era: session.era,
+        protocolVersion: session.protocolVersion,
+        tools: tools.map(t => t.name),
+        result,
+      });
     }
     if (url.pathname === "/modern") {
       const session = await connectMcpClient({
@@ -1104,6 +1228,10 @@ export default {
         tools: tools.map(t => t.name),
         result,
       });
+    }
+    if (url.pathname === "/legacy-sse-detect") {
+      const isLegacy = await detectLegacySseEndpoint("https://old-sse.example.com/sse", fetch);
+      return Response.json({ isLegacy });
     }
     if (url.pathname === "/outbound") {
       const checks: Record<string, string> = {};
@@ -1150,19 +1278,31 @@ export default {
         return Response.json({ code: (err as { code?: string }).code ?? "error" });
       }
     }
-    if (url.pathname === "/oauth-provider") {
+    if (url.pathname === "/auth") {
       const store: Record<string, unknown> = {};
       const provider = buildOAuthProvider({
         redirectUrl: "https://harness.example.com/cb",
+        clientMetadataUrl: "https://harness.example.com/oauth/client.json",
         clientMetadata: { redirect_uris: ["https://harness.example.com/cb"], client_name: "Harness" },
         googleOfflineAccess: true,
         store,
+        scopeForRefresh: (tokens) => tokens.scope,
       });
-      await provider.saveCodeVerifier("verifier-1");
-      await provider.redirectToAuthorization(new URL("https://accounts.google.com/o/oauth2/v2/auth?client_id=cid"));
+      const step1 = await auth(provider, { serverUrl: "https://oauth-mcp.example.com/mcp", fetchFn: fetch });
+      const step2 = await auth(provider, {
+        serverUrl: "https://oauth-mcp.example.com/mcp",
+        authorizationCode: "workerd-code",
+        fetchFn: fetch,
+      });
+      const afterExchange = { ...(store.tokens as Record<string, unknown>) };
+      const step3 = await auth(provider, { serverUrl: "https://oauth-mcp.example.com/mcp", fetchFn: fetch });
       return Response.json({
-        verifier: await provider.codeVerifier(),
+        step1,
+        step2,
+        step3,
         authUrl: store.lastAuthorizationUrl,
+        afterExchange,
+        afterRefresh: store.tokens,
       });
     }
     return new Response("not found", { status: 404 });
@@ -1182,6 +1322,54 @@ export default {
       await new Promise((resolve) => setTimeout(resolve, 400));
       return new Response("late", { status: 200 });
     }
+    if (url.hostname === "old-sse.example.com") {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(": keepalive\\r\\n\\r\\nev"));
+          controller.enqueue(encoder.encode("ent: endpoint\\r\\ndata: /messages?sid=1\\r\\n\\r\\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.hostname === "oauth-mcp.example.com" && url.pathname.includes("oauth-protected-resource")) {
+      return Response.json({
+        resource: "https://oauth-mcp.example.com/mcp",
+        authorization_servers: ["https://auth-workerd.example.com"],
+        scopes_supported: ["mcp.read"],
+      });
+    }
+    if (url.hostname === "auth-workerd.example.com" && url.pathname.includes("oauth-authorization-server")) {
+      return Response.json({
+        issuer: "https://auth-workerd.example.com",
+        authorization_endpoint: "https://auth-workerd.example.com/authorize",
+        token_endpoint: "https://auth-workerd.example.com/token",
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        client_id_metadata_document_supported: true,
+      });
+    }
+    if (url.hostname === "auth-workerd.example.com" && url.pathname === "/token") {
+      const body = new URLSearchParams(await request.text());
+      if (body.get("grant_type") === "authorization_code") {
+        return Response.json({
+          access_token: "w-access-1",
+          refresh_token: "w-refresh-1",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "mcp.read",
+        });
+      }
+      // Deliberately omit refresh_token to prove provider preserves prior token in workerd
+      return Response.json({
+        access_token: "w-access-2",
+        token_type: "Bearer",
+        expires_in: 3600,
+        scope: body.get("scope") ?? "mcp.read",
+      });
+    }
     if (request.method === "DELETE") {
       return new Response(null, { status: 204 });
     }
@@ -1189,6 +1377,42 @@ export default {
       return new Response(null, { status: 405 });
     }
     const rpc = await request.json();
+    if (url.hostname === "auto-mcp.example.com") {
+      if (rpc.method === "server/discover") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            ttlMs: 0,
+            cacheScope: "private",
+            supportedVersions: ["2026-07-28"],
+            capabilities: { tools: {} },
+          },
+        });
+      }
+      if (rpc.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            resultType: "complete",
+            ttlMs: 0,
+            cacheScope: "private",
+            tools: [{ name: "greet", inputSchema: { type: "object" } }],
+          },
+        });
+      }
+      if (rpc.method === "tools/call") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            resultType: "complete",
+            content: [{ type: "text", text: "hello-" + (rpc.params?.arguments?.who ?? "") }],
+          },
+        });
+      }
+    }
     if (url.hostname === "tasksmcp.googleapis.com") {
       if (rpc.method === "tools/list") {
         if (!rpc.params?.cursor) {
@@ -1270,7 +1494,19 @@ export default {
         return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: [{ name: "ping", inputSchema: { type: "object" } }] } });
       }
       if (rpc.method === "tools/call") {
-        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "legacy-workerd-ok" }] } });
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(": keepalive\\r\\n\\r\\n"));
+            controller.enqueue(encoder.encode("data: " + JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: "legacy-workerd-sse-ok" }] },
+            }) + "\\r\\n\\r\\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
       }
     }
     return new Response("unhandled", { status: 400 });
@@ -1341,6 +1577,15 @@ export default {
         manualRedirectSupported: true,
       });
 
+      const autoModernRes = await mf.dispatchFetch("https://worker.test/auto-modern");
+      expect(autoModernRes.status).toBe(200);
+      expect(await autoModernRes.json()).toMatchObject({
+        era: "modern",
+        protocolVersion: "2026-07-28",
+        tools: ["greet"],
+        result: { kind: "complete", text: "hello-workerd" },
+      });
+
       const modernRes = await mf.dispatchFetch("https://worker.test/modern");
       expect(modernRes.status).toBe(200);
       expect(await modernRes.json()).toMatchObject({
@@ -1358,8 +1603,12 @@ export default {
         sessionId: "w-sess-1",
         terminatedSessionId: null,
         tools: ["ping"],
-        result: { kind: "complete", text: "legacy-workerd-ok" },
+        result: { kind: "complete", text: "legacy-workerd-sse-ok" },
       });
+
+      const legacySseRes = await mf.dispatchFetch("https://worker.test/legacy-sse-detect");
+      expect(legacySseRes.status).toBe(200);
+      expect(await legacySseRes.json()).toEqual({ isLegacy: true });
 
       const outboundRes = await mf.dispatchFetch("https://worker.test/outbound");
       expect(outboundRes.status).toBe(200);
@@ -1382,15 +1631,29 @@ export default {
       expect(timeoutRes.status).toBe(200);
       expect(await timeoutRes.json()).toEqual({ code: "timeout" });
 
-      const oauthRes = await mf.dispatchFetch("https://worker.test/oauth-provider");
-      expect(oauthRes.status).toBe(200);
-      const oauthProvider = await oauthRes.json() as {
-        verifier: string;
+      const authRes = await mf.dispatchFetch("https://worker.test/auth");
+      expect(authRes.status).toBe(200);
+      const authOutcome = await authRes.json() as {
+        step1: string;
+        step2: string;
+        step3: string;
         authUrl: string;
+        afterExchange: { access_token: string; refresh_token?: string };
+        afterRefresh: { access_token: string; refresh_token?: string };
       };
-      expect(oauthProvider.verifier).toBe("verifier-1");
-      expect(oauthProvider.authUrl).toContain("access_type=offline");
-      expect(oauthProvider.authUrl).toContain("prompt=consent");
+      expect(authOutcome.step1).toBe("REDIRECT");
+      expect(authOutcome.step2).toBe("AUTHORIZED");
+      expect(authOutcome.step3).toBe("AUTHORIZED");
+      expect(authOutcome.authUrl).toContain("access_type=offline");
+      expect(authOutcome.authUrl).toContain("prompt=consent");
+      expect(authOutcome.afterExchange).toMatchObject({
+        access_token: "w-access-1",
+        refresh_token: "w-refresh-1",
+      });
+      expect(authOutcome.afterRefresh).toMatchObject({
+        access_token: "w-access-2",
+        refresh_token: "w-refresh-1",
+      });
     } finally {
       await mf?.dispose();
       rmSync(workDir, { recursive: true, force: true });
