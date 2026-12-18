@@ -372,10 +372,59 @@ function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || /timed?\s*out/i.test(error.message));
 }
 
+function wrapBoundedResponse(response: Response, maxResponseBytes: number): Response {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+    const declaredLength = Number(contentLengthHeader.trim());
+    if (declaredLength > maxResponseBytes) {
+      void response.body?.cancel().catch(() => {});
+      throw new OutboundPolicyError(
+        "response_too_large",
+        `Outbound response exceeded ${maxResponseBytes} bytes`,
+      );
+    }
+  }
+  if (!response.body || response.status === 204 || response.status === 205 || response.status === 304) {
+    return response;
+  }
+  const sourceReader = response.body.getReader();
+  let bytesRead = 0;
+  const boundedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await sourceReader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      bytesRead += value.byteLength;
+      if (bytesRead > maxResponseBytes) {
+        await sourceReader.cancel().catch(() => {});
+        controller.error(
+          new OutboundPolicyError(
+            "response_too_large",
+            `Outbound response exceeded ${maxResponseBytes} bytes`,
+          ),
+        );
+        return;
+      }
+      controller.enqueue(value);
+    },
+    async cancel(reason) {
+      await sourceReader.cancel(reason).catch(() => {});
+    },
+  });
+  return new Response(boundedStream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof fetch {
   const redirectMode = options?.redirectMode ?? "reject";
   const maxRedirects = options?.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxResponseBytes = options?.maxResponseBytes;
   const baseFetch = options?.baseFetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
 
   const safeFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -384,7 +433,7 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
     const requestHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
     const requestBody = baseMethod === "GET" || baseMethod === "HEAD"
       ? undefined
-      : (init?.body ?? (input instanceof Request ? input.body : undefined));
+      : (init && "body" in init ? init.body : (input instanceof Request ? input.body : undefined));
     validateOutboundHeaders(requestHeaders);
 
     let currentUrl = await validateOutboundUrl(initialUrl, options);
@@ -398,10 +447,14 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
           ...init,
           method: baseMethod,
           headers: requestHeaders,
-          ...(requestBody !== undefined ? { body: requestBody } : {}),
           redirect: "manual",
           signal,
         };
+        if (requestBody !== undefined) {
+          nextInit.body = requestBody;
+        } else {
+          delete nextInit.body;
+        }
         response = await baseFetch(currentUrl.href, nextInit);
       } catch (error) {
         if (error instanceof OutboundPolicyError) throw error;
@@ -416,7 +469,11 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
         throw new OutboundPolicyError("redirect_opaque", "Opaque redirect cannot be validated");
       }
 
-      if (!REDIRECT_STATUSES.has(response.status)) return response;
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        return maxResponseBytes !== undefined && maxResponseBytes > 0
+          ? wrapBoundedResponse(response, maxResponseBytes)
+          : response;
+      }
 
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => {});

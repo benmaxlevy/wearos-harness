@@ -34,6 +34,7 @@ export type OutboundPolicyErrorCode =
   | "redirect_method_change"
   | "redirect_limit_exceeded"
   | "unsafe_header"
+  | "response_too_large"
   | "timeout";
 
 export type OutboundDnsResolver = (hostname: string) => Promise<string[]>;
@@ -42,6 +43,7 @@ export type OutboundPolicyOptions = {
   redirectMode?: McpRedirectMode;
   maxRedirects?: number;
   timeoutMs?: number;
+  maxResponseBytes?: number;
   resolveHostIps?: OutboundDnsResolver;
   requireDnsResolution?: boolean;
   baseFetch?: typeof fetch;

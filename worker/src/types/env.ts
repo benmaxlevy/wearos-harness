@@ -16,6 +16,8 @@ export type Env = {
   KEEP_BRIDGE_TOKEN: string;
   INTEGRATION_ENCRYPTION_KEY?: string;
   INTEGRATION_ENCRYPTION_KEYS?: string;
+  MCP_OAUTH_REDIRECT_URI?: string;
+  MCP_OAUTH_CLIENT_METADATA_URL?: string;
 };
 export type AppVariables = {
   userId: string;

@@ -106,12 +106,18 @@ export async function detectLegacySseEndpoint(
   let buffer = "";
   let bytesRead = 0;
 
+  let onAbort: (() => void) | undefined;
   const abortPromise = timeoutSignal
     ? new Promise<never>((_resolve, reject) => {
-        if (timeoutSignal.aborted) reject(timeoutSignal.reason);
-        else timeoutSignal.addEventListener("abort", () => reject(timeoutSignal.reason), { once: true });
+        if (timeoutSignal.aborted) {
+          reject(timeoutSignal.reason);
+          return;
+        }
+        onAbort = () => reject(timeoutSignal.reason);
+        timeoutSignal.addEventListener("abort", onAbort, { once: true });
       })
     : undefined;
+  abortPromise?.catch(() => {});
 
   try {
     for (;;) {
@@ -150,6 +156,9 @@ export async function detectLegacySseEndpoint(
   } catch {
     return false;
   } finally {
+    if (timeoutSignal && onAbort) {
+      timeoutSignal.removeEventListener("abort", onAbort);
+    }
     await reader.cancel().catch(() => {});
   }
 }
@@ -198,7 +207,7 @@ export function buildOAuthProvider(options: McpSpikeOAuthProviderOptions): OAuth
       const issuer = tokens.issuer ?? ctx?.issuer;
       const previous = store.tokens;
       const sameIssuer = Boolean(
-        previous && (!issuer || !previous.issuer || previous.issuer === issuer),
+        previous && issuer && previous.issuer && previous.issuer === issuer,
       );
       store.tokens = {
         ...tokens,
@@ -317,6 +326,7 @@ function mapSdkError(error: unknown): McpClientError {
   if (error instanceof McpClientError) return error;
   if (error instanceof OutboundPolicyError) {
     if (error.code === "timeout") return new McpClientError("timeout", error.message);
+    if (error.code === "response_too_large") return new McpClientError("upstream_error", error.message);
     return new McpClientError("invalid_endpoint", error.message);
   }
   if (error instanceof UnauthorizedError) {

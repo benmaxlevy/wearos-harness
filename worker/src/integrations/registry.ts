@@ -8,6 +8,7 @@ import type {
   CreateMcpOAuthTransactionInput,
   CreateOAuthProfileInput,
   IntegrationCryptoEnv,
+  MarkConnectionStatusInput,
   McpConnectionRow,
   McpConnectionSecretPayload,
   McpConnectionSecretRow,
@@ -17,6 +18,7 @@ import type {
   McpEnabledCatalogToolRow,
   McpEnabledCatalogToolView,
   McpOAuthGrantSecretPayload,
+  McpOAuthTransactionMetadata,
   McpOAuthTransactionRow,
   McpOAuthTransactionSecretPayload,
   McpOAuthTransactionView,
@@ -875,6 +877,13 @@ function buildSecretPayload(
     ...(scopes ? { scope: scopes } : {}),
     ...(input.clientId?.trim() ? { clientId: input.clientId.trim() } : {}),
     ...(input.clientSecret?.trim() ? { clientSecret: input.clientSecret.trim() } : {}),
+    ...(input.clientMode ? { clientMode: input.clientMode } : {}),
+    ...(input.tokenEndpoint ? { tokenEndpoint: normalizeOptionalHttpsUrl(input.tokenEndpoint, "token URL") ?? undefined } : {}),
+    ...(input.revocationEndpoint ? { revocationEndpoint: normalizeOptionalHttpsUrl(input.revocationEndpoint, "revocation URL") ?? undefined } : {}),
+    ...(input.tokenEndpointAuthMethodsSupported?.length
+      ? { tokenEndpointAuthMethodsSupported: input.tokenEndpointAuthMethodsSupported }
+      : {}),
+    ...(input.resource ? { resource: input.resource } : {}),
   };
   return { payload, issuer, scopes, expiresAt, nextCustomHeaderName: existing.custom_header_name };
 }
@@ -889,6 +898,16 @@ export async function saveConnectionSecrets(
 ): Promise<McpConnectionView | null> {
   const existing = await getConnectionRow(db, userId, connectionId);
   if (!existing) return null;
+  if (
+    input.kind === "oauth" &&
+    input.expectedGrantId !== undefined &&
+    existing.active_grant_id !== input.expectedGrantId
+  ) {
+    throw new IntegrationRegistryError(
+      "conflict",
+      "Connection active grant changed concurrently; please re-read",
+    );
+  }
 
   const now = resolveNowIso(input.nowIso);
   const grantId = `grt_${crypto.randomUUID()}`;
@@ -901,7 +920,49 @@ export async function saveConnectionSecrets(
   });
 
   const casBindings = connectionCasBindings(userId, existing);
-  const guardSql = `EXISTS (SELECT 1 FROM mcp_connections WHERE ${CONNECTION_CAS_WHERE})`;
+  const nextOAuthProfileId =
+    input.kind === "oauth" && input.oauthProfileId !== undefined
+      ? input.oauthProfileId?.trim() || null
+      : existing.oauth_profile_id;
+  if (input.kind === "oauth" && nextOAuthProfileId) {
+    const profile = await getOAuthProfileRow(db, userId, nextOAuthProfileId);
+    if (!profile) {
+      throw new IntegrationRegistryError("profile_not_found", "OAuth profile not found");
+    }
+    if (built.issuer !== null && profile.issuer !== built.issuer) {
+      throw new IntegrationRegistryError(
+        "issuer_mismatch",
+        "OAuth profile issuer does not match the grant issuer",
+      );
+    }
+  }
+  const nextAuthorizationUrl =
+    input.kind === "oauth" && input.authorizationUrl !== undefined
+      ? normalizeOptionalHttpsUrl(input.authorizationUrl, "authorization URL")
+      : existing.authorization_url;
+  const nextTokenUrl =
+    input.kind === "oauth" && input.tokenUrl !== undefined
+      ? normalizeOptionalHttpsUrl(input.tokenUrl, "token URL")
+      : existing.token_url;
+  const nextRegistrationEndpoint =
+    input.kind === "oauth" && input.registrationEndpoint !== undefined
+      ? normalizeOptionalHttpsUrl(input.registrationEndpoint, "registration endpoint")
+      : existing.registration_endpoint;
+  const nextScopesJson =
+    input.kind === "oauth" && input.connectionScopes !== undefined
+      ? JSON.stringify(normalizeScopes(input.connectionScopes))
+      : existing.scopes_json;
+
+  const profileCheckSql =
+    input.kind === "oauth" && nextOAuthProfileId
+      ? ` AND EXISTS (SELECT 1 FROM oauth_profiles WHERE user_id = ? AND id = ? AND issuer = ?)`
+      : "";
+  const profileCheckBindings =
+    input.kind === "oauth" && nextOAuthProfileId
+      ? [userId, nextOAuthProfileId, built.issuer]
+      : [];
+  const guardSql = `EXISTS (SELECT 1 FROM mcp_connections WHERE ${CONNECTION_CAS_WHERE})${profileCheckSql}`;
+  const guardBindings = [...casBindings, ...profileCheckBindings];
 
   const results = await db.batch([
     db
@@ -910,7 +971,7 @@ export async function saveConnectionSecrets(
          SET revoked_at = ?, updated_at = ?
          WHERE user_id = ? AND connection_id = ? AND revoked_at IS NULL AND ${guardSql}`,
       )
-      .bind(now, now, userId, connectionId, ...casBindings),
+      .bind(now, now, userId, connectionId, ...guardBindings),
     db
       .prepare(
         `INSERT INTO mcp_connection_secrets (
@@ -932,24 +993,43 @@ export async function saveConnectionSecrets(
         built.expiresAt,
         now,
         now,
-        ...casBindings,
+        ...guardBindings,
       ),
     db
       .prepare(
         `UPDATE mcp_connections
          SET active_grant_id = ?,
+             oauth_profile_id = ?,
              issuer = COALESCE(issuer, ?),
+             authorization_url = ?,
+             token_url = ?,
+             registration_endpoint = ?,
+             scopes_json = ?,
              custom_header_name = ?,
              status = CASE WHEN enabled = 1 THEN 'connected' ELSE 'disabled' END,
              last_error = NULL,
              updated_at = ?
-         WHERE ${CONNECTION_CAS_WHERE}`,
+         WHERE ${CONNECTION_CAS_WHERE}${profileCheckSql}`,
       )
-      .bind(grantId, built.issuer, built.nextCustomHeaderName, now, ...casBindings),
+      .bind(
+        grantId,
+        nextOAuthProfileId,
+        built.issuer,
+        nextAuthorizationUrl,
+        nextTokenUrl,
+        nextRegistrationEndpoint,
+        nextScopesJson,
+        built.nextCustomHeaderName,
+        now,
+        ...guardBindings,
+      ),
   ]);
 
   if ((results[results.length - 1]?.meta.changes ?? 0) === 0) {
     if (!(await getConnectionRow(db, userId, connectionId))) return null;
+    if (input.kind === "oauth" && nextOAuthProfileId) {
+      await rethrowProfileConstraintError(db, userId, nextOAuthProfileId, built.issuer);
+    }
     throw new IntegrationRegistryError(
       "conflict",
       "Connection changed while saving credentials; please retry",
@@ -1009,6 +1089,49 @@ export async function getConnectionSecrets(
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+/** Updates connection status atomically, optionally guarded by expectedGrantId so stale failures never downgrade a newer grant. */
+export async function markConnectionStatus(
+  db: D1Database,
+  userId: string,
+  connectionId: string,
+  input: MarkConnectionStatusInput,
+): Promise<McpConnectionView | null> {
+  const status = validateConnectionStatus(input.status);
+  if (status === "disabled") {
+    throw new IntegrationRegistryError(
+      "invalid_input",
+      "Use setConnectionEnabled to disable a connection",
+    );
+  }
+  const now = resolveNowIso(input.nowIso);
+  const lastError = normalizeLastError(input.lastError);
+  const hasGrantGuard = input.expectedGrantId !== undefined;
+  const result = hasGrantGuard
+    ? await db
+        .prepare(
+          `UPDATE mcp_connections
+           SET status = CASE WHEN enabled = 1 THEN ? ELSE 'disabled' END,
+               last_error = ?,
+               updated_at = ?
+           WHERE user_id = ? AND id = ? AND active_grant_id IS ?`,
+        )
+        .bind(status, lastError, now, userId, connectionId, input.expectedGrantId)
+        .run()
+    : await db
+        .prepare(
+          `UPDATE mcp_connections
+           SET status = CASE WHEN enabled = 1 THEN ? ELSE 'disabled' END,
+               last_error = ?,
+               updated_at = ?
+           WHERE user_id = ? AND id = ?`,
+        )
+        .bind(status, lastError, now, userId, connectionId)
+        .run();
+
+  if ((result.meta.changes ?? 0) === 0) return null;
+  return getConnection(db, userId, connectionId);
 }
 
 /** Revokes the active grant and pending OAuth transactions for a user's connection. */
@@ -1079,7 +1202,10 @@ export async function createMcpOAuthTransaction(
   const stateHash = await sha256Hex(state);
   const encrypted = await encryptIntegrationJson(
     env,
-    { codeVerifier } satisfies McpOAuthTransactionSecretPayload,
+    {
+      codeVerifier,
+      ...(input.txMetadata ?? {}),
+    } satisfies McpOAuthTransactionSecretPayload,
     { kind: "oauth_transaction", userId, transactionId: id, connectionId: connection.id },
   );
 
@@ -1185,6 +1311,10 @@ export async function consumeMcpOAuthTransaction(
     },
   );
 
+  const { codeVerifier, ...rawTxMetadata } = payload;
+  const txMetadata: McpOAuthTransactionMetadata | undefined =
+    Object.keys(rawTxMetadata).length > 0 ? rawTxMetadata : undefined;
+
   return {
     id: row.id,
     userId: row.user_id,
@@ -1193,7 +1323,8 @@ export async function consumeMcpOAuthTransaction(
     issuer: row.issuer,
     redirectUri: row.redirect_uri,
     scopes: row.scopes,
-    codeVerifier: payload.codeVerifier,
+    codeVerifier,
+    ...(txMetadata ? { txMetadata } : {}),
     expiresAt: row.expires_at,
     consumedAt: row.consumed_at,
     createdAt: row.created_at,

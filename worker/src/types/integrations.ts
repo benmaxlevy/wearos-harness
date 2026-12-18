@@ -1,4 +1,11 @@
+import type {
+  AuthorizationServerMetadata,
+  OAuthDiscoveryState,
+  OAuthProtectedResourceMetadata,
+} from "@modelcontextprotocol/client";
+import type { OutboundPolicyError } from "../utils/outbound";
 import type { Env } from "./env";
+import type { McpDiscoveredTool, McpProtocolEra, McpTransportKind, OutboundPolicyOptions } from "./mcpClient";
 
 export type McpAuthMode = "auto" | "none" | "token" | "oauth";
 
@@ -165,6 +172,8 @@ export type McpTokenSecretPayload = {
   customHeaderName?: string;
 };
 
+export type McpOAuthClientMode = "cimd" | "dcr" | "profile" | "manual";
+
 export type McpOAuthGrantSecretPayload = {
   kind: "oauth";
   issuer: string;
@@ -175,13 +184,36 @@ export type McpOAuthGrantSecretPayload = {
   scope?: string;
   clientId?: string;
   clientSecret?: string;
+  clientMode?: McpOAuthClientMode;
+  tokenEndpoint?: string;
+  revocationEndpoint?: string;
+  tokenEndpointAuthMethodsSupported?: string[];
+  resource?: string;
 };
 
 export type McpConnectionSecretPayload = McpTokenSecretPayload | McpOAuthGrantSecretPayload;
 
+export type McpOAuthTransactionMetadata = {
+  clientId?: string;
+  clientSecret?: string;
+  clientMode?: McpOAuthClientMode;
+  oauthProfileId?: string;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  revocationEndpoint?: string;
+  registrationEndpoint?: string;
+  tokenEndpointAuthMethodsSupported?: string[];
+  resource?: string;
+  resourceMetadataUrl?: string;
+  authorizationServerUrl?: string;
+  issParameterSupported?: boolean;
+  clientMetadataUrl?: string;
+  discoveryState?: OAuthDiscoveryState;
+};
+
 export type McpOAuthTransactionSecretPayload = {
   codeVerifier: string;
-};
+} & McpOAuthTransactionMetadata;
 
 export type OAuthProfileView = {
   id: string;
@@ -280,6 +312,7 @@ export type ConsumedMcpOAuthTransaction = McpOAuthTransactionView & {
   userId: string;
   sessionId: string;
   codeVerifier: string;
+  txMetadata?: McpOAuthTransactionMetadata;
   consumedAt: string;
 };
 
@@ -361,6 +394,17 @@ export type SaveConnectionSecretsInput =
       scope?: string | string[] | null;
       clientId?: string;
       clientSecret?: string;
+      clientMode?: McpOAuthClientMode;
+      tokenEndpoint?: string;
+      revocationEndpoint?: string;
+      tokenEndpointAuthMethodsSupported?: string[];
+      resource?: string;
+      oauthProfileId?: string | null;
+      authorizationUrl?: string | null;
+      tokenUrl?: string | null;
+      registrationEndpoint?: string | null;
+      connectionScopes?: string[];
+      expectedGrantId?: string | null;
       nowIso?: string;
     };
 
@@ -372,6 +416,7 @@ export type CreateMcpOAuthTransactionInput = {
   redirectUri: string;
   scopes: string;
   codeVerifier: string;
+  txMetadata?: McpOAuthTransactionMetadata;
   expiresAt: string;
   nowIso?: string;
 };
@@ -396,4 +441,342 @@ export type SaveConnectionCatalogInput = {
   tools: CatalogToolInput[];
   protocolVersion?: string | null;
   fetchedAt?: string;
+};
+
+export type MarkConnectionStatusInput = {
+  status: Exclude<McpConnectionStatus, "disabled">;
+  lastError?: string | null;
+  expectedGrantId?: string | null;
+  nowIso?: string;
+};
+
+export type McpOAuthOverridesInput = {
+  issuer?: string | null;
+  authorizationUrl?: string | null;
+  tokenUrl?: string | null;
+  scopes?: string[];
+};
+
+export type ValidatedMcpOAuthOverrides = {
+  issuer: string;
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+};
+
+export type McpDiscoveredOAuthSummary = {
+  issuer: string;
+  authorizationUrl: string | null;
+  tokenUrl: string | null;
+  registrationEndpoint: string | null;
+  revocationEndpoint: string | null;
+  resourceMetadataUrl: string | null;
+  resource: string | null;
+  scopesSupported: string[];
+  cimdSupported: boolean;
+  dcrSupported: boolean;
+  registrationMethod: "cimd" | "dcr" | "manual";
+  requiresManualCredentials: boolean;
+  issParameterSupported: boolean;
+  tokenEndpointAuthMethodsSupported: string[];
+  overridesApplied: boolean;
+};
+
+export type McpProbeResult =
+  | {
+      kind: "anonymous_ok";
+      endpointUrl: string;
+      era: McpProtocolEra;
+      protocolVersion: string | null;
+      tools: McpDiscoveredTool[];
+      anonymousListingSucceeded: true;
+      oauthAllowed: true;
+      oauth?: McpDiscoveredOAuthSummary;
+    }
+  | {
+      kind: "oauth_discovered";
+      endpointUrl: string;
+      anonymousListingSucceeded: boolean;
+      oauth: McpDiscoveredOAuthSummary;
+      challengeScopes: string[];
+      message: string;
+    }
+  | {
+      kind: "manual_credentials_required";
+      endpointUrl: string;
+      anonymousListingSucceeded: boolean;
+      oauth: McpDiscoveredOAuthSummary;
+      challengeScopes: string[];
+      message: string;
+    }
+  | {
+      kind: "token_required";
+      endpointUrl: string;
+      anonymousListingSucceeded: boolean;
+      challengeScopes: string[];
+      message: string;
+    }
+  | {
+      kind: "unsupported_transport";
+      endpointUrl: string;
+      code: "unsupported_transport" | "legacy_sse_rejected";
+      message: string;
+    }
+  | {
+      kind: "error";
+      endpointUrl: string;
+      code: string;
+      message: string;
+      status?: number;
+    };
+
+export type McpProbeInput = {
+  endpointUrl: string;
+  authMode?: McpAuthMode;
+  transport?: McpTransportKind;
+  headers?: Record<string, string>;
+  clientMetadataUrl?: string;
+  overrides?: McpOAuthOverridesInput;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMetadataBytes?: number;
+  maxMcpResponseBytes?: number;
+  maxToolPages?: number;
+};
+
+export type McpClientMetadataDocument = {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  grant_types: string[];
+  response_types: string[];
+  token_endpoint_auth_method: "none";
+};
+
+export type McpManualOAuthCredentialsInput = {
+  clientId: string;
+  clientSecret?: string;
+  saveAsProfileName?: string;
+};
+
+export type McpOAuthStartInput = {
+  connectionId: string;
+  redirectUri: string;
+  clientMetadataUrl?: string;
+  oauthProfileId?: string;
+  manualCredentials?: McpManualOAuthCredentialsInput;
+  scopes?: string[];
+  overrides?: McpOAuthOverridesInput;
+  resourceMetadataUrl?: string;
+  forceReauthorization?: boolean;
+  ttlSeconds?: number;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMetadataBytes?: number;
+  nowIso?: string;
+};
+
+export type McpOAuthStartResult =
+  | {
+      status: "redirect";
+      transactionId: string;
+      connectionId: string;
+      authorizationUrl: string;
+      issuer: string;
+      clientMode: McpOAuthClientMode;
+      oauthProfileId?: string;
+      scopes: string[];
+      expiresAt: string;
+    }
+  | {
+      status: "manual_credentials_required";
+      connectionId: string;
+      oauth: McpDiscoveredOAuthSummary;
+      message: string;
+    }
+  | {
+      status: "error";
+      code: string;
+      message: string;
+      connectionId?: string;
+    };
+
+export type McpOAuthCallbackInput = {
+  code?: string;
+  state?: string;
+  iss?: string;
+  error?: string;
+  errorDescription?: string;
+  connectionId?: string;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMetadataBytes?: number;
+  maxMcpResponseBytes?: number;
+  maxToolPages?: number;
+  nowIso?: string;
+};
+
+export type McpOAuthCallbackResult =
+  | {
+      status: "connected";
+      connection: McpConnectionView;
+      grantId: string;
+      catalog: CatalogRevisionSummary;
+      tools: McpDiscoveredTool[];
+      verified: true;
+      stepUpRequired: false;
+    }
+  | {
+      status: "authorization_required";
+      connection: McpConnectionView;
+      grantId: string;
+      verified: false;
+      stepUpRequired: true;
+      requiredScopes: string[];
+      message: string;
+    }
+  | {
+      status: "connected_unverified";
+      connection: McpConnectionView;
+      grantId: string;
+      verified: false;
+      stepUpRequired: false;
+      errorCode: string;
+      message: string;
+    }
+  | {
+      status: "error";
+      code: string;
+      message: string;
+      connectionId?: string;
+    };
+
+export type McpStaticTokenSetupInput = {
+  connectionId: string;
+  token: string;
+  customHeaderName?: string | null;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMcpResponseBytes?: number;
+  maxToolPages?: number;
+  nowIso?: string;
+};
+
+export type McpStaticTokenSetupResult =
+  | {
+      status: "connected";
+      connection: McpConnectionView;
+      catalog: CatalogRevisionSummary;
+      tools: McpDiscoveredTool[];
+      headerMasked: string;
+    }
+  | {
+      status: "authorization_required" | "unsupported_transport" | "error";
+      code: string;
+      message: string;
+      statusCode?: number;
+    };
+
+export type McpNoneSetupInput = {
+  connectionId: string;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMcpResponseBytes?: number;
+  maxToolPages?: number;
+  nowIso?: string;
+};
+
+export type McpNoneSetupResult =
+  | {
+      status: "connected";
+      connection: McpConnectionView;
+      catalog: CatalogRevisionSummary;
+      tools: McpDiscoveredTool[];
+    }
+  | {
+      status: "authorization_required" | "unsupported_transport" | "error";
+      code: string;
+      message: string;
+      statusCode?: number;
+    };
+
+export type McpRefreshTokenOptions = {
+  expectedGrantId?: string;
+  clientMetadataUrl?: string;
+  force?: boolean;
+  leewayMs?: number;
+  scopeForRefresh?: (grant: McpOAuthGrantSecretPayload) => string | undefined | Promise<string | undefined>;
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxMetadataBytes?: number;
+  nowMs?: number;
+  nowIso?: string;
+  bypassSingleflight?: boolean;
+};
+
+export type McpConnectionAuthHeadersResult =
+  | {
+      kind: "none";
+      headers: Record<string, string>;
+    }
+  | {
+      kind: "headers";
+      grantId: string;
+      headers: Record<string, string>;
+      refreshed: boolean;
+      expiresAt: string | null;
+    }
+  | {
+      kind: "authorization_required";
+      connectionId: string;
+      reason:
+        | "missing_grant"
+        | "missing_refresh_token"
+        | "missing_client_credentials"
+        | "issuer_mismatch"
+        | "refresh_failed"
+        | "insufficient_scope";
+      message: string;
+      requiredScopes?: string[];
+    }
+  | {
+      kind: "error";
+      code: string;
+      message: string;
+    };
+
+export type McpRevokeTokenResult = {
+  attempted: boolean;
+  revoked: boolean;
+  error?: string;
+};
+
+export type AuthorizationServerMetadataWithRevocation = AuthorizationServerMetadata & {
+  revocation_endpoint?: string;
+};
+
+export type CapturedAuthChallenge = {
+  resourceMetadataUrl?: URL;
+  scope?: string;
+  error?: string;
+  errorDescription?: string;
+  status?: number;
+};
+
+export type InstrumentedSafeFetch = {
+  fetch: typeof fetch;
+  getLastPolicyError: () => OutboundPolicyError | undefined;
+  getLastAuthChallenge: () => CapturedAuthChallenge | undefined;
+  clearLastPolicyError: () => void;
+};
+
+export type SafeDiscoveredOAuthInfo = {
+  authorizationServerUrl: string;
+  issuer: string;
+  resourceMetadataUrl?: string;
+  resourceMetadata?: OAuthProtectedResourceMetadata;
+  authorizationServerMetadata?: AuthorizationServerMetadataWithRevocation;
+  effectiveMetadata?: AuthorizationServerMetadataWithRevocation;
+  overridesApplied: boolean;
+  discoveredFromServer: boolean;
 };

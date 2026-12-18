@@ -25,6 +25,10 @@ import {
   handleSetupSignIn,
   handleSetupSignInCallback,
 } from "./setup";
+import {
+  handleClientMetadataDocument,
+  handleIntegrationOAuthCallback,
+} from "./integrations/routes";
 import { runCaptureAgent } from "./agent";
 import { executeUndo } from "./undo";
 import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
@@ -103,6 +107,8 @@ app.get("/setup/signin", handleSetupSignIn);
 app.get("/setup/callback", handleSetupSignInCallback);
 app.post("/setup/google/connect", handleSetupGoogleConnect);
 app.get("/setup/google/callback", handleSetupGoogleCallback);
+app.get("/oauth/client-metadata.json", handleClientMetadataDocument);
+app.get("/setup/integrations/oauth/callback", handleIntegrationOAuthCallback);
 app.post("/setup/devices/link", handleSetupLinkDevice);
 app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);
