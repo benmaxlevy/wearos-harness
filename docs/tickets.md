@@ -667,7 +667,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-027` — Generic Capture Results, History and Undo Contract
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-025`, `WKR-026`
 - Generalize action metadata, approval labels, authentication-required responses, partial outcomes and explicit Undo availability. Preserve original account/connection identity on reversible entries, support mixed reversible/irreversible actions, and persist generic action history. Define response compatibility for older watch clients and stale requests on fresh deployment. Keep grounding/history constraints.
 - **Scope:** Capture API, Undo/history, shared types and end-to-end Worker tests.
