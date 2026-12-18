@@ -130,22 +130,6 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
     });
   }
 
-  const activeCount = model.devices.filter((device) => device.active).length;
-  const bothConnected = model.status.tasksConnected && model.status.calendarConnected;
-  const servicesBadge = bothConnected
-    ? '<span class="badge badge-ok">Ready</span>'
-    : model.status.needsReconnect
-      ? '<span class="badge badge-warn">Reconnect needed</span>'
-      : '<span class="badge badge-muted">Not connected</span>';
-  const watchBadge =
-    activeCount > 0
-      ? `<span class="badge badge-ok">${activeCount} ${activeCount === 1 ? "watch" : "watches"}</span>`
-      : '<span class="badge badge-muted">None linked</span>';
-
-  const accountSummary = model.user.email
-    ? escapeHtml(model.user.email)
-    : `Google account <span class="muted">(${escapeHtml(model.user.maskedSub)})</span>`;
-
   const connectLabel = model.status.needsReconnect ? "Reconnect Google" : "Connect Google";
   const connectedAtHtml = model.status.connectedAt
     ? `<p class="meta">Last connected: ${formatTimestampHtml(model.status.connectedAt)}</p>`
@@ -159,20 +143,6 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
       </div>
     </div>
     ${noticeHtml}
-    <section class="readiness-strip" aria-label="Setup summary">
-      <div class="readiness-item">
-        <span class="readiness-label">Account</span>
-        <span class="readiness-value">${accountSummary}</span>
-      </div>
-      <div class="readiness-item">
-        <span class="readiness-label">Google Services</span>
-        <span class="readiness-value">${servicesBadge}</span>
-      </div>
-      <div class="readiness-item">
-        <span class="readiness-label">Linked Watches</span>
-        <span class="readiness-value">${watchBadge}</span>
-      </div>
-    </section>
     <div class="setup-grid">
       <section class="card card-stack">
         <div>

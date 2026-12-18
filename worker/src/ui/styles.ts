@@ -194,42 +194,6 @@ export const SHARED_STYLES = `
     font-size: 0.94rem;
   }
 
-  /* Readiness strip */
-  .readiness-strip {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 18px;
-  }
-
-  .readiness-item {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .readiness-label {
-    font-size: 0.78rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-    font-weight: 600;
-  }
-
-  .readiness-value {
-    font-size: 0.92rem;
-    font-weight: 600;
-    color: var(--text);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    overflow-wrap: anywhere;
-  }
-
   /* Grid & Cards */
   .setup-grid {
     display: grid;
@@ -634,7 +598,6 @@ export const SHARED_STYLES = `
   }
 
   @media (max-width: 680px) {
-    .readiness-strip { grid-template-columns: 1fr; }
     .setup-grid { grid-template-columns: 1fr; }
     .topbar-inner { padding: 10px 12px; }
     .container { padding: 18px 12px 32px; }
