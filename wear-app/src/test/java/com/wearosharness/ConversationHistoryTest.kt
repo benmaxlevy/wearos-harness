@@ -68,4 +68,36 @@ class ConversationHistoryTest {
             assertTrue(controller.state.value is CaptureState.LinkRequired); assertTrue(store.isAuthPaused())
         } finally { server.shutdown() }
     }
+
+    @Test fun reopenedThreadMixedUndoAndOpenConversationUnauthorized() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "fu-mix" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            controller.initialize()
+
+            server.enqueue(MockResponse().setBody("""{"conversation_id":"conv1","title":"Plan","updated_at":"now","turns":[{"client_capture_id":"t1","question":"Q1","answer":"A1","created_at":"now","actions":[]}]}"""))
+            controller.openConversation("conv1")
+            val rec = controller.beginRecording()!!; files.put("m")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","transcript":"Add reminder","answer":"Done.","actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"tk1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
+            val mixed = controller.submitRecording(rec.clientCaptureId, "m") as CaptureState.Answer
+            assertTrue(mixed.fromHistory); assertTrue(mixed.canUndo); assertEquals(2, mixed.historyTurns.size)
+
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","undone":true,"reverted_count":1}"""))
+            val undone = controller.submitUndo("cap_h_mix") as CaptureState.Answer
+            assertFalse(undone.canUndo); assertEquals("Undone", undone.actionSummary)
+            // Follow-up cancel preserves undone state (does not resurrect Undo button)
+            controller.beginRecording(); controller.cancelRecording()
+            assertEquals(undone, controller.state.value)
+
+            // 401 on openConversation pauses auth and transitions to LinkRequired
+            server.enqueue(MockResponse().setResponseCode(401))
+            controller.openConversation("conv1")
+            assertTrue(controller.state.value is CaptureState.LinkRequired)
+            assertTrue(store.isAuthPaused())
+        } finally { server.shutdown() }
+    }
 }

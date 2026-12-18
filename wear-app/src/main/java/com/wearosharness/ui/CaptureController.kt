@@ -63,6 +63,7 @@ class CaptureController(
     private var reconnectCapture: RetryCapture? = null
     private var historyGeneration = 0
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
+    private var lastPendingCount = 0
 
     suspend fun initialize(): CaptureState {
         val credential = credentialStore.getCredential()
@@ -78,6 +79,7 @@ class CaptureController(
         }
 
         val pendingCount = queueManager.pendingCountForActiveUser()
+        lastPendingCount = pendingCount
         unreadAnswers = queueManager.unreadForUser(credential.userId)
         _state.value = CaptureState.Ready(
             deviceLabel = credential.label.ifBlank { deviceLabel },
@@ -172,6 +174,7 @@ class CaptureController(
                     queueManager.onRelinked(credential)
                     unreadAnswers = queueManager.unreadForUser(credential.userId)
                     val pendingCount = queueManager.pendingCountForActiveUser()
+                    lastPendingCount = pendingCount
                     if (pendingCount > 0) {
                         enqueueBackgroundSync()
                     }
@@ -275,7 +278,7 @@ class CaptureController(
             _state.value = CaptureState.Ready(
                 deviceLabel = credential.label.ifBlank { deviceLabel },
                 userId = credential.userId,
-                pendingCount = 0,
+                pendingCount = lastPendingCount,
                 hasUnread = unreadAnswers.isNotEmpty(),
             )
         }
@@ -307,6 +310,7 @@ class CaptureController(
             timezone = resolvedTimezone,
             previousClientCaptureId = previousAnswer?.clientCaptureId,
         )
+        lastPendingCount = queueManager.pendingCountForActiveUser()
 
         if (!isOnlineProvider()) {
             enqueueBackgroundSync()
@@ -317,6 +321,7 @@ class CaptureController(
         val bytes = readAudioBytes(audioFilePath)
         if (bytes == null || bytes.isEmpty()) {
             queueManager.markPermanentFailure(clientCaptureId, audioFilePath, "Empty audio")
+            lastPendingCount = queueManager.pendingCountForActiveUser()
             _state.value = CaptureState.Error("No audio recorded")
             return _state.value
         }
@@ -428,6 +433,7 @@ class CaptureController(
         }
         return when (val sync = queueManager.syncPendingCaptures()) {
             is QueueSyncOutcome.Completed -> {
+                lastPendingCount = 0
                 unreadAnswers = queueManager.unreadForUser(credential.userId)
                 _state.value = CaptureState.Ready(
                     deviceLabel = credential.label.ifBlank { deviceLabel },
@@ -523,7 +529,12 @@ class CaptureController(
         previousAnswer = null
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) transitionToLinkRequired()
-        else _state.value = CaptureState.Ready(credential.label, credential.userId, hasUnread = unreadAnswers.isNotEmpty())
+        else _state.value = CaptureState.Ready(
+            deviceLabel = credential.label.ifBlank { deviceLabel },
+            userId = credential.userId,
+            pendingCount = lastPendingCount,
+            hasUnread = unreadAnswers.isNotEmpty(),
+        )
     }
 
     fun dismissAnswer() {
@@ -551,6 +562,7 @@ class CaptureController(
             is CaptureApiOutcome.Success -> {
                 reconnectCapture = null
                 queueManager.markUploaded(clientCaptureId, audioFilePath)
+                lastPendingCount = queueManager.pendingCountForActiveUser()
                 val response = outcome.response
                 _state.value = if (!response.answer.isNullOrBlank() || (previousAnswer?.fromHistory == true && response.actions.isNotEmpty())) {
                     CaptureState.Answer(clientCaptureId, response.captureId, response.answer.orEmpty(),
@@ -576,6 +588,7 @@ class CaptureController(
             is CaptureApiOutcome.GoogleAuthRequired -> {
                 reconnectCapture = RetryCapture(clientCaptureId, audioFilePath, mimeType, recordedAtIso, timezone)
                 queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
+                lastPendingCount = queueManager.pendingCountForActiveUser()
                 _state.value = CaptureState.ReconnectGoogle(
                     setupUrl = outcome.setupUrl,
                     displaySummary = outcome.displaySummary,
@@ -584,6 +597,7 @@ class CaptureController(
 
             is CaptureApiOutcome.ApprovalRequired -> {
                 queueManager.markApprovalRequired(clientCaptureId, outcome.displaySummary)
+                lastPendingCount = queueManager.pendingCountForActiveUser()
                 _state.value = CaptureState.ApprovalRequired(
                     approval = outcome.approval,
                     pendingCaptureId = outcome.partialCaptureId,
@@ -598,6 +612,7 @@ class CaptureController(
 
             is CaptureApiOutcome.PermanentError -> {
                 queueManager.markPermanentFailure(clientCaptureId, audioFilePath, outcome.displaySummary)
+                lastPendingCount = queueManager.pendingCountForActiveUser()
                 val message = if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary
                 _state.value = CaptureState.Error(message)
             }
@@ -618,8 +633,14 @@ class CaptureController(
         when (outcome) {
             is UndoApiOutcome.Success -> {
                 _state.value = if (outcome.undone) {
-                    previousAnswer?.takeIf { it.captureId == captureId }?.copy(canUndo = false, actionSummary = "Undone")
-                        ?: CaptureState.Undone(outcome.captureId)
+                    val updated = previousAnswer?.takeIf { it.captureId == captureId }
+                        ?.copy(canUndo = false, actionSummary = "Undone")
+                    if (updated != null) {
+                        previousAnswer = updated
+                        updated
+                    } else {
+                        CaptureState.Undone(outcome.captureId)
+                    }
                 } else {
                     CaptureState.Error("Undo incomplete")
                 }
@@ -670,6 +691,7 @@ class CaptureController(
 
     private fun transitionToLinkRequired(errorMessage: String? = null) {
         unreadAnswers = emptyList()
+        lastPendingCount = 0
         historyGeneration++
         previousAnswer = null
         reconnectCapture = null

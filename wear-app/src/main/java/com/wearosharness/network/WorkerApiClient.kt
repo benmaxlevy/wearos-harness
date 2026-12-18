@@ -485,7 +485,7 @@ class WorkerApiClient(
     private fun sourceCount(json: JSONObject): Int? {
         if (!json.optBoolean("search_used", false)) return null
         val value = json.opt("search_source_count")
-        return (value as? Int)?.takeIf { it >= 0 }
+        return (value as? Int)?.takeIf { it > 0 }
     }
 
     private fun parseCaptureSuccess(json: JSONObject?): CaptureApiOutcome {
