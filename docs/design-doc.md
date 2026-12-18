@@ -1,6 +1,6 @@
 # Design Doc: Wear OS Voice-to-AI Capture Pipeline (v2 — Full CRUD)
 
-**Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later.
+**Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later. The planned question-answering and conversational follow-up extension is tracked in [Wave 10](tickets.md#wave-10--question-answering-and-conversational-follow-ups).
 
 **Target Audience:** Coding Agents (Backend & Wear OS)  
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
@@ -30,7 +30,7 @@ Decouple voice capture from AI reasoning and tool execution:
 * **No companion Android phone app:** Wear OS automatically proxies HTTPS requests over Bluetooth when paired. Do not implement the Wear OS Data Layer API.
 * **No note/task/calendar browsing or editing UI on the watch:** Google Tasks, Google Calendar, and Google Keep remain the reading surfaces.
 * **No OAuth flow on the watch:** Google sign-in and consent happen in a phone or desktop browser. The linked watch stores its own Worker bearer credential and can link again without rebuilding the app.
-* **No conversational follow-up on the watch:** Ambiguous destructive commands fail with a clear response. Google approval is a distinct confirmation of a specific pending action.
+* **Conversational follow-up is planned for Wave 10:** The current capture flow handles each utterance independently. Ambiguous destructive commands fail with a clear response, and Google approval is a distinct confirmation of a specific pending action.
 
 ---
 

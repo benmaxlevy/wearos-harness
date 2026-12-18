@@ -443,3 +443,164 @@ The first release is for the owner. Build and test the account and device bounda
 - Bind the owner's verified Google subject to the existing `userId` and import legacy device credential hashes and status. Have the owner reconnect Google to bind the grant to their verified account. Verify the migration before retiring legacy lookup and provisioning endpoints. Keep the first enrollment restricted to the owner.
 - Update the design and setup walkthrough with local D1 and OAuth configuration, owner setup, watch pairing and revocation, reconnecting Google, migration, and the steps needed before opening enrollment. Keep the existing Postman instructions labeled for the manual flow until it is retired.
 - Migration is repeatable, preserves the existing account's KV records, and keeps revoked keys inactive. Mocked verification includes two accounts and multiple devices. Record the live owner sign-in, Google grant, pairing, capture, Undo, and relink results. Document OAuth verification, usage limits, and service isolation as requirements for broader enrollment.
+
+## Wave 10 — Question Answering and Conversational Follow-ups
+
+Use the existing voice recording interaction for general questions, personal-data lookups, actions, and requests that combine them. Default to one or two sentences, with longer answers when requested or needed. The answer screen supports an immediate spoken follow-up. Dismissal ends the active recording session, and the conversation remains available in the account's shared history on the watch and web portal. Opening a saved conversation allows a spoken follow-up from the watch.
+
+**Watch design:** [Wear OS Harness — Voice Assistant](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO) contains 29 editable screens and a clickable prototype. Implement the full design, including both existing and new capture states, using a responsive round-watch layout based on the 240 × 240 logical reference. The screen names below identify the corresponding Figma designs. Use Jetpack Compose for Wear OS, native scroll/rotary behavior, and the original app's recording, pairing, approval, and retry capabilities.
+
+| Figma screens | Implementation ticket |
+| --- | --- |
+| 01 Ready, 02 Recording, 03 Processing, 11 Task confirmation, 12 Undo complete, 16 Approval needed, 17 Request error, 18 Reconnect Google, 19 First-time pairing, 20 Pairing expired, 26 Approved calendar deletion, 27 Approval declined, 28 Replacement pairing code | `WEAR-005` |
+| 04 Short answer, 05 Follow-up recording, 06 Follow-up processing, 07 Contextual answer, 10 Longer grounded answer, 13 Answer + action, 29 Short grounded answer | `WEAR-002` (search integration in `WKR-018`) |
+| 08 Conversation history, 09 Reopened thread, 21 Empty history, 22 History unavailable, 23 Deleted conversation, 24 Saved meal ideas, 25 Saved running pace | `WEAR-004` (history data in `WKR-019`) |
+| 14 Offline queued, 15 Unread answer | `WEAR-003` |
+
+### `WKR-017` — Answer Questions and Maintain Conversation Context
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-012`, `WKR-015`
+- Extend the Gemini prompt and result types in `worker/src/tools.ts`, `worker/src/agent.ts`, and `worker/src/types/` to answer informational requests directly and use the existing read-only tools for personal-data questions. General questions work without a Tasks/Calendar Google grant. Default to one or two concise sentences and provide longer responses when the question calls for them. Return readable plain text with paragraph breaks as appropriate.
+- Extend `POST /v1/capture` for both JSON and multipart requests. Add optional `answer` text to successful responses, independent of `actions`, and an optional `previous_client_capture_id` to requests for spoken follow-ups. Keep the existing response fields and use a concise `display_summary` for older watch clients. Read-only answers have no undo entries; mixed requests retain Undo for their actual mutations.
+- Use the authenticated account's successful prior captures to recover a bounded sequence of question/answer turns when a previous capture ID is supplied. Use the existing capture retention window initially; `WKR-019` adds durable conversation storage and context recovery for reopening saved conversations. Starting a fresh recording without that reference starts a new conversation. Treat previous actions and tool results as context and execute mutations only when requested in the current turn. Reject missing, expired, or other-account context safely and allow the watch to start a new question.
+- Include the context reference in the request fingerprint and preserve it when retrying a capture or replaying an approval. Retain the existing bounded three-turn Gemini loop per capture, account isolation, error handling, and idempotency. If a read-only lookup exhausts the turn budget before Gemini answers, surface that outcome clearly.
+
+#### Acceptance Criteria
+
+- [ ] General questions return answer text and zero mutations; basic knowledge questions need no Google grant or Search integration.
+- [ ] Calendar, Tasks, and Keep questions use read-only tools when required. Empty lookup results produce a useful answer. Write requests and approval/Undo paths continue to work.
+- [ ] Answer text survives the `/v1/capture` response and idempotent retry without being truncated to the existing summary limits. A mixed answer/action request returns both fields and can Undo the actual writes.
+- [ ] A follow-up such as "And what about tomorrow?" uses the earlier question and answer. Multiple follow-ups work within the bounded context. A new conversation has no prior context, and cross-account/expired references cannot disclose earlier answers.
+- [ ] Mocked Worker tests and typecheck pass, including legacy clients with the new fields absent.
+
+### `WKR-018` — Optional Google Search Grounding
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-017`
+- Add `GEMINI_SEARCH_ENABLED = "false"` to `worker/wrangler.toml`, the environment type and setup documentation. Only enable the tool for an explicit `true` setting, so existing and free-tier deployments continue to answer with model knowledge and existing personal-data tools.
+- Verify search grounding and custom function calling together with the configured Gemini model and its `generateContent` endpoint. Preserve the server-side tool context across turns where required. Gemini chooses whether a search is useful.
+- Return an optional `search_used` boolean derived from actual grounding metadata for the answer. Enabling search alone does not set the indicator. Handle unavailable search or quota failures without duplicating writes or reporting ungrounded information as searched.
+- Keep the main answer view compact, as shown in the [long grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-177) and [short grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40). Display a small blue globe beside Back for actual search use. Google requires its associated search suggestions to accompany grounded results and restricts storing grounded content, while permitting limited storage of answer text for user-visible chat history. Resolve the compact suggestion display and ensure the capture journal, cached responses, conversation context, delayed delivery, and saved history comply before enabling this integration in a deployment. The web history may provide a fuller presentation of search attribution where permitted. [Grounding documentation](https://aistudio.google.com/docs/google-search) · [Grounding terms](https://aistudio.google.com/docs/terms#grounding-with-google-search) · [Pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
+
+#### Acceptance Criteria
+
+- [ ] Missing or disabled configuration sends no search tool; both knowledge questions and existing action flows succeed in that mode.
+- [ ] Enabled configuration permits grounded questions, and `search_used` accurately indicates actual search use. The flag remains absent or false for ordinary answers.
+- [ ] Function calling, mixed requests, retries, and quota/error handling are covered by mocked tests. Verify real search compatibility separately on a paid project when available.
+- [ ] The grounded-result display and temporary data handling satisfy Google's requirements before the optional feature is enabled.
+
+### `WEAR-002` — Answer Screen and Spoken Follow-ups
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-017` (search display depends on `WKR-018`)
+- **Design references:** [Short answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-96), [follow-up recording](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-107), [contextual answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-122), [mixed answer and action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-209), and [grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40).
+- Parse optional `answer` and `search_used` in `WorkerApiClient`; route successful answers from `CaptureController` to an answer state. Accept responses from older Workers. Show Undo on a mixed answer/action result when its capture has reversible mutations. Preserve the existing four-second confirmation for action-only requests.
+- Match the Figma answer layout with a black background, a circular Back control centered at the top, a fixed blue microphone button centered at the bottom, and an independently scrollable answer area between them. Center short answers and left-align longer ones, with approximately 19sp and 16sp text respectively at the 240dp reference size, using responsive circular safe areas. Show a scroll indicator when content overflows, support touch and rotary scrolling, and keep the microphone accessible while scrolling. Give the answer a single completion haptic and keep it visible until dismissed.
+- Back returns a new answer to the main screen and a reopened saved conversation to its list. The main ready screen owns the History icon. For a mixed result, show the answer, green action confirmation, Undo for eligible mutations, and the microphone. Keep controls legible and reachable on the round display with larger accessibility text sizes.
+- Pressing the microphone begins a new recording while retaining the current conversation reference. Return to the previous answer if the new recording is cancelled. Replace the displayed answer when the follow-up succeeds, with scrolling reset to the top. Preserve the session across successive follow-ups while the answer flow is active, including through approval and retry where applicable. Closing the answer flow or launching a fresh capture starts over; relinking clears the active conversation. `WEAR-004` adds access to earlier saved conversations.
+- The follow-up recording screen shows the Follow-up label, red microphone, elapsed time, Tap to send, and Cancel. While the request runs, show the processing spinner and Working text. Use the same answer layout for the next successful answer.
+- Show a subtle blue globe to the right of Back only for answers that actually used web search, with an accessible description. Final suggestion placement for grounded answers follows `WKR-018`; the primary answer text follows the Figma design.
+
+#### Acceptance Criteria
+
+- [ ] A short answer is immediately readable, longer answers scroll without clipping on the Galaxy Watch Ultra, and there is no automatic dismissal timer.
+- [ ] One tap on the microphone starts a follow-up using the previous capture reference; cancellation restores the earlier answer. Further follow-ups continue the conversation and a fresh capture does not.
+- [ ] A fresh response returns to the main screen using Back, while a saved response returns to the history list. History is available from the main screen. The Back and follow-up microphone remain reachable on a scrolling response, and the globe reflects actual search use on both short and long answers.
+- [ ] The normal, follow-up, grounded, and mixed response screens match the corresponding Figma layout and controls.
+- [ ] Action-only confirmation, Undo, mixed results, pairing, approvals, and Google reconnect flows remain functional. Verify the state transitions and API parsing with local tests and the display and rotary input on the watch.
+
+### `WEAR-003` — Deliver Answers from Queued Captures
+
+- **Status:** `TODO`
+- **Depends on:** `WEAR-004`
+- **Design references:** [Saved offline](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-223) and [main screen with unread answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-231).
+- Update `CaptureQueueManager`, `UploadCaptureWorker`, and the Room persistence layer so an answer received after a background upload is available for the original account in conversation history on the next watch launch. Reuse server-backed history for the answer and retain references for unread results locally where needed. Persist the follow-up reference with queued recordings and approval retries, and preserve existing pending captures through a database migration if needed.
+- Show the amber disconnected icon, Saved offline, and Will send when connected after queuing, then exit after the brief confirmation. When an unread delayed answer is available at the next launch, present the main ready screen with a small blue unread dot on its History control instead of immediately auto-starting recording. Tapping History opens the conversation list with an unread dot on the affected thread. Selecting that thread opens its answer with the same Back, scroll, and microphone controls.
+- Viewing or dismissing a received answer marks that result read; clear the main indicator when all queued answers have been read. The saved conversations stay in shared history. The microphone on the main screen remains immediately available to begin a fresh recording.
+- Preserve account isolation across revocation and relinking. Grounded answers use the delivery strategy established in `WKR-018` when search is enabled.
+
+#### Acceptance Criteria
+
+- [ ] An offline question shows the queued confirmation, uploads once connectivity returns, and the next launch opens the main screen with an unread History dot, including after process restart. Tapping History and the corresponding unread row opens the received answer. A retry does not duplicate the unread result.
+- [ ] Action-only offline captures retain their existing sync behavior. Pending approvals and failures retain the correct user and capture context.
+- [ ] Unread answers are visible only to their owning account. Viewed or dismissed results are marked read, and an offline follow-up safely handles unavailable context before upload.
+
+### `WKR-019` — Shared Conversation History and Resume API
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-017`
+- Add conversation and turn storage in D1, owned by the linked account's internal `userId`. Store question transcripts, answer text, timestamps, actual search-use indication, and any action confirmation belonging to the exchange. Group turns into conversations using the follow-up reference. The plan includes question-and-answer conversations and actions within them.
+- Persist each completed conversational capture once by `client_capture_id`, including background uploads, and return its conversation reference alongside the capture response. A retry or resumed approval must reuse the same recorded turn. Derive a short conversation title from the initial question.
+- Add authenticated, paginated `GET /v1/conversations` and `GET /v1/conversations/:conversation_id` endpoints for the watch. Reuse the same account-scoped history queries in the web portal. Return newest conversations first, with title, timestamp, and ordered turns. Use the existing device authentication and browser session boundaries respectively.
+- Allow `POST /v1/capture` to resume a saved conversation through its previous turn reference even after the short-lived capture journal expires. Build a bounded recent context per request, preserve independent conversation ordering and idempotency, and keep the existing 24-hour Undo window. A history read or resume must never replay a prior mutation.
+- Support deleting a conversation from the web portal and apply the deletion to subsequent reads on all devices. Decide the history retention period as part of the history UX, accounting for the grounded-content limits in `WKR-018`.
+
+#### Acceptance Criteria
+
+- [ ] New questions and follow-ups appear in one correctly ordered conversation, including after the capture cache expires and on a second linked watch. New captures without context produce separate conversations.
+- [ ] Retrying a completed or approval-paused capture does not duplicate a history turn or replay a mutation. Queued requests are recorded under their original account.
+- [ ] Device and browser clients can only retrieve their own conversations. Deleted or missing conversations cannot be resumed, and a deletion is reflected on subsequent reads from all clients.
+- [ ] Pagination, account isolation, migration, expiry/deletion, and retry behavior are covered by mocked Worker and local D1 tests.
+
+### `WKR-020` — Web Conversation History
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-019`
+- Add a History link to the signed-in Worker setup portal and a responsive `/setup/history` page. Reuse the existing session cookie scoped to `/setup` and resolve ownership on the server.
+- Present a newest-first list of conversational threads with short titles and dates. Opening a thread shows all user questions and assistant answers in order, with action confirmations where relevant and search attribution consistent with `WKR-018`. Support pagination on the list and deletion of a selected conversation with confirmation and the existing CSRF protection.
+- Keep the first web version focused on reading and managing watch conversations. Use the same history data as the watch.
+
+#### Acceptance Criteria
+
+- [ ] A signed-in user can read the questions and answers recorded on their watch, including follow-ups and delayed captures, using a phone or desktop browser.
+- [ ] History requires browser sign-in, uses safely rendered text, respects account boundaries, and reflects conversation deletion.
+
+### `WEAR-004` — Watch Conversation History and Resume
+
+- **Status:** `TODO`
+- **Depends on:** `WEAR-002`, `WKR-019`
+- **Design references:** [Main screen](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-69), [conversation list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-133), [reopened thread](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-162), [empty history](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-289), [history unavailable](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-302), and [deleted conversation](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-316).
+- Add a history icon to the main ready screen. Preserve immediate recording on a normal linked-watch launch. Cancelling that recording or dismissing a response exposes the ready screen and history control. A saved conversation returns to the history list through Back.
+- Display a scrollable, newest-first History list with a Back arrow and dark rounded rows containing the conversation title, compact date or time, and a trailing chevron. Support touch and rotary scrolling, including partial rows near the round screen edge. Back from the list returns to the main screen.
+- Selecting an entry presents its latest answer with Back and the fixed microphone control. Display the latest question/answer pair first in a reopened multi-turn conversation and let the user scroll through the preceding question/answer pairs. Continue the selected conversation through the microphone. A fresh microphone capture from the ready screen starts a separate conversation. `WEAR-003` adds unread indicators for delayed answers.
+- Read from the authenticated history endpoints and handle loading, empty history, connectivity failures, deleted conversations, and device revocation. Keep stale history from another account out of the UI after relinking.
+- Match the Figma empty-history screen with a Speak action, History unavailable with Try again, and Conversation unavailable with Back to the list. A successful retry refreshes the list.
+
+#### Acceptance Criteria
+
+- [ ] The history icon opens recent conversations from the main ready screen, with usable rotary and touch navigation on a round watch. Response screens provide Back and the microphone control.
+- [ ] An older conversation can be opened, read, and continued through a spoken question. A fresh capture starts a new conversation.
+- [ ] History reflects the same conversations as the shared API, including deletions. Revocation and relinking enforce account isolation.
+
+### `WEAR-005` — Refresh Main Capture and System Screens to Match Figma
+
+- **Status:** `TODO`
+- **Depends on:** `WEAR-003` (includes `WEAR-002` and `WEAR-004`)
+- **Design references:** [Ready](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-69), [Recording](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-81), [Processing](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-91), [Task confirmation](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-192), [Approval](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-244), [Reconnect Google](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-261), and [Pairing](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-273).
+- Establish consistent reusable Wear Compose colors, type, spacing, and controls based on the Figma dark palette. Use black backgrounds, pale blue primary controls, dark secondary pills, green success, red recording and errors, and amber attention states. Respect the round display and accessible touch targets; scale from the logical reference for the actual watch display.
+- Refresh the main screen with the large circular blue microphone, Tap to speak, History with unread indication when applicable, and Relink. The recording screen includes the pulsing red microphone, Tap to send, elapsed time, and Cancel. Preserve the immediate launch-to-record behavior for ordinary launches and the existing capture stop and timing behavior. Show a blue progress indicator and Working while uploading or processing.
+- Render existing action confirmations with a green check, concise operation summary and subtitle, and Undo when reversible. Keep the existing four-second action confirmation and brief Undone completion. Use the actual operation and result rather than the illustrative task or calendar examples shown in Figma.
+- Match the approval screen with the operation preview and vertically stacked Allow once and Deny controls. Show the actual action result when allowed, or Action declined when denied. Preserve pending approval replay and the Undo mechanism. Handle item-not-found and other request errors with clear feedback and Close.
+- Refresh Reconnect Google, first-time pairing, expired pairing codes, and replacement codes to match the corresponding design states. Keep the actual setup URL and code visible and usable. Retry uses the existing reconnect flow; New code requests a fresh pairing attempt. Pairing completion returns to the linked watch's normal flow.
+
+#### Acceptance Criteria
+
+- [ ] The existing Ready, Recording, Processing, action confirmation, Undo, offline, approval, error, reconnect, and pairing states match their Figma layouts and use the real state data.
+- [ ] Normal app launch, tap-to-send, cancellation, haptics, relinking, revocation, code expiry and renewal, Google approval acceptance/denial, retries, and Undo still work through the existing paths.
+- [ ] All controls and text fit the Galaxy Watch Ultra's round display and remain usable with touch, rotary input where relevant, and accessibility text scaling.
+- [ ] Existing Wear OS tests and the new answer/history regression tests pass.
+
+### `WEAR-006` — End-to-End Voice Assistant Verification
+
+- **Status:** `TODO`
+- **Depends on:** `WEAR-005`, `WKR-020` (optional search scenarios use `WKR-018`)
+- Verify each of the 29 Figma screens and its corresponding interaction using a linked watch or emulator against the updated Worker. Exercise a normal recording, general answer, read-only Calendar lookup, two follow-ups, Back to the main screen, opening and resuming a saved conversation, mixed response and Undo, offline delivery with the unread-dot flow, error/reconnect, and approval/pairing states.
+- Verify that the web portal and a second linked watch can retrieve the same saved conversation, history deletion propagates to subsequent reads, and relinking a different account cannot expose the first account's data. Check that retrying a recording or approval creates exactly one appropriate action and one conversational turn.
+- Run the complete Worker and Wear OS local test suites with mocked upstream services. Verify the default search-disabled deployment on the watch. Separately verify short and long grounded responses with search enabled on an eligible paid project, including the actual-use globe indicator and the resolved suggestion presentation from `WKR-018`.
+
+#### Acceptance Criteria
+
+- [ ] Each screen and interaction in the Wave 10 Figma coverage table has been checked against the app, including scroll position, follow-up cancellation, Back navigation, history access from the main screen, search indication, and unread result delivery.
+- [ ] Worker typecheck/tests and Wear OS tests pass. Live watch verification records the results of the physical display, recording, rotary scrolling, haptic feedback, pairing/relinking, and end-to-end history checks.
+- [ ] The default free-project configuration provides the full answer, action, follow-up, and history experience. Record the separate paid-project search verification when the optional integration is ready to enable.
