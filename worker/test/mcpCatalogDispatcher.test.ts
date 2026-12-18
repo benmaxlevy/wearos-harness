@@ -411,22 +411,36 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         { s: "aaaaaaaaaaaaaaaaaaaa!" },
       ).ok,
     ).toBe(false);
-    // Reject all exponential-backtracking ReDoS patterns in both converter and validator.
+    // Reject exponential and polynomial backtracking ReDoS patterns in both converter and validator.
     for (const redos of [
       "(a|a?)+$",
       "^(([a-z])+.)+[A-Z]([a-z])+$",
       "(a{2,})+$",
       "(a|aa)+$",
+      ".*.*.*.*.*.*.*.*.*.*b",
+      "a*a*a*a*a*a*a*a*a*a*b",
+      "a{0,50}a{0,50}a{0,50}a{0,50}a{0,50}b",
     ]) {
       const schemaWithPattern = {
         type: "object",
         properties: { s: { type: "string", pattern: redos } },
       };
-      expect(validateMcpArguments(schemaWithPattern, { s: "aaaaaaaaaaaaaaaaaaaa!" }).ok).toBe(false);
+      expect(validateMcpArguments(schemaWithPattern, { s: "a".repeat(25) }).ok).toBe(false);
       const conv = convertMcpInputSchemaToGemini(schemaWithPattern);
       expect(conv.ok).toBe(false);
       if (!conv.ok) expect(conv.failure.reason).toBe("unsupported_pattern");
     }
+    // Simple safe patterns remain supported.
+    expect(
+      convertMcpInputSchemaToGemini({
+        type: "object",
+        properties: {
+          code: { type: "string", pattern: "^[A-Z]{3}$" },
+          slug: { type: "string", pattern: "^[a-z0-9_-]+$" },
+          date: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+        },
+      }).ok,
+    ).toBe(true);
     // Unsupported 2020-12 keywords and $ref siblings are rejected cleanly.
     for (const keyword of [
       "prefixItems",

@@ -677,26 +677,40 @@ function matchesJsonType(value: unknown, expectedType: string): boolean {
   }
 }
 
-function parseBraceQuantifier(pattern: string, start: number): number | null {
+function parseBraceQuantifier(
+  pattern: string,
+  start: number,
+): { end: number; isUnbounded: boolean; isVariable: boolean } | null {
   let i = start + 1;
-  let digits = 0;
-  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") {
-    digits++;
-    i++;
+  const minStart = i;
+  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
+  if (i === minStart) return null;
+  const minVal = Number(pattern.slice(minStart, i));
+  if (pattern[i] === "}") {
+    if (minVal > MAX_SAFE_REGEX_LENGTH) return { end: i, isUnbounded: true, isVariable: true };
+    return { end: i, isUnbounded: false, isVariable: false };
   }
-  if (digits === 0) return null;
-  if (pattern[i] === ",") {
-    i++;
-    while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
+  if (pattern[i] !== ",") return null;
+  i++;
+  const maxStart = i;
+  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
+  if (pattern[i] !== "}") return null;
+  if (i === maxStart) {
+    return { end: i, isUnbounded: true, isVariable: true };
   }
-  return pattern[i] === "}" ? i : null;
+  const maxVal = Number(pattern.slice(maxStart, i));
+  if (maxVal < minVal || maxVal > MAX_SAFE_REGEX_LENGTH) {
+    return { end: i, isUnbounded: true, isVariable: true };
+  }
+  return { end: i, isUnbounded: false, isVariable: maxVal !== minVal };
 }
 
 /**
  * Restricts remote regex `pattern` validation to a conservative, linear-time
  * subset: rejects backreferences, lookarounds, inline flags, nested groups,
- * consecutive quantifiers, and any quantifier on a group containing
- * alternation, inner quantifiers, or nested groups.
+ * consecutive quantifiers, any quantifier on a group containing alternation,
+ * inner quantifiers, or nested groups, and caps total quantifiers (>1 unbounded
+ * or >2 variable-length) to eliminate polynomial ReDoS.
  */
 function isSafeRegexPattern(pattern: string): boolean {
   if (!pattern || pattern.length > MAX_SAFE_REGEX_LENGTH) return false;
@@ -705,6 +719,8 @@ function isSafeRegexPattern(pattern: string): boolean {
   let inCharClass = false;
   let lastTokenWasQuantifier = false;
   let lastClosedGroup: GroupFrame | null = null;
+  let unboundedQuantifiers = 0;
+  let variableQuantifiers = 0;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
@@ -754,16 +770,23 @@ function isSafeRegexPattern(pattern: string): boolean {
       continue;
     }
     let isQuantifier = ch === "*" || ch === "+" || ch === "?";
+    let isUnbounded = ch === "*" || ch === "+";
+    let isVariable = isQuantifier;
     let endIdx = i;
     if (ch === "{") {
-      const braceEnd = parseBraceQuantifier(pattern, i);
-      if (braceEnd !== null) {
+      const brace = parseBraceQuantifier(pattern, i);
+      if (brace !== null) {
         isQuantifier = true;
-        endIdx = braceEnd;
+        isUnbounded = brace.isUnbounded;
+        isVariable = brace.isVariable;
+        endIdx = brace.end;
       }
     }
     if (isQuantifier) {
       if (lastTokenWasQuantifier) return false;
+      if (isUnbounded) unboundedQuantifiers++;
+      if (isVariable) variableQuantifiers++;
+      if (unboundedQuantifiers > 1 || variableQuantifiers > 2) return false;
       if (
         lastClosedGroup &&
         (lastClosedGroup.hasAlternation ||
