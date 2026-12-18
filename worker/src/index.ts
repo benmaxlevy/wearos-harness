@@ -15,6 +15,7 @@ import {
   handleHistoryDetail,
   handleHistoryDeleteConfirm,
   handleHistoryDelete,
+  handleNotFound,
   handleSetupGoogleCallback,
   handleSetupGoogleConnect,
   handleSetupLinkDevice,
@@ -88,6 +89,8 @@ app.onError((error, c) => {
   const response = errorResponse(error);
   return c.json(response, failureStatus(response.error));
 });
+app.notFound(handleNotFound);
+app.get("/", (c) => c.redirect("/setup", 302));
 app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);

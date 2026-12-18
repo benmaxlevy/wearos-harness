@@ -908,6 +908,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     expect(page2.status).toBe(200);
     const page2Html = await page2.text();
     expect(page2Html).toContain('href="/setup/history/conv-01"');
+    expect(page2Html).toContain("← First page");
     expect(page2Html).not.toContain("Older conversations");
 
     expect((await req("/setup/history?cursor=bad", {}, owner.jar)).status).toBe(400);
@@ -987,5 +988,86 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
       env,
     );
     expect(watchGet.status).toBe(404);
+  });
+
+  it("renders persistent top navbar active states, collapsible removed watches, and styled error pages", async () => {
+    const owner = await signInUser({ sub: "sub-owner", email: "owner@example.com" });
+    expect(owner.status).toBe(302);
+
+    const user = (await db
+      .prepare("SELECT user_id FROM users WHERE google_sub = ?")
+      .bind("sub-owner")
+      .first<{ user_id: string }>())!;
+
+    await db
+      .prepare(
+        "INSERT INTO devices (id, user_id, label, token_hash, created_at, linked_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(
+        "dev-active",
+        user.user_id,
+        "Active Watch",
+        await sha256Hex("tok-active"),
+        "2026-12-16T10:00:00.000Z",
+        "2026-12-16T10:01:00.000Z",
+        null,
+      )
+      .run();
+
+    await db
+      .prepare(
+        "INSERT INTO devices (id, user_id, label, token_hash, created_at, linked_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(
+        "dev-removed",
+        user.user_id,
+        "Old Watch",
+        await sha256Hex("tok-removed"),
+        "2026-12-10T10:00:00.000Z",
+        "2026-12-10T10:01:00.000Z",
+        "2026-12-12T10:00:00.000Z",
+      )
+      .run();
+
+    const setupRes = await req("/setup", {}, owner.jar);
+    expect(setupRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    const setupHtml = await setupRes.text();
+    expect(setupHtml).toContain('<header class="topbar">');
+    expect(setupHtml).toContain('rel="icon" type="image/svg+xml"');
+    expect(setupHtml).toContain('href="/setup" class="nav-link is-active" aria-current="page">Setup</a>');
+    expect(setupHtml).toContain('href="/setup/history" class="nav-link">History</a>');
+    expect(setupHtml).toContain('owner@example.com');
+    expect(setupHtml).not.toContain("sub-...wner");
+    expect(setupHtml).toContain("1 active");
+    expect(setupHtml).toContain("Active Watch");
+    expect(setupHtml).toContain("Confirm remove");
+    expect(setupHtml).toContain("<summary>Removed watches (1)</summary>");
+    expect(setupHtml).toContain("Old Watch");
+
+    const historyHtml = await (await req("/setup/history", {}, owner.jar)).text();
+    expect(historyHtml).toContain('<header class="topbar">');
+    expect(historyHtml).toContain('href="/setup" class="nav-link">Setup</a>');
+    expect(historyHtml).toContain('href="/setup/history" class="nav-link is-active" aria-current="page">History</a>');
+
+    const errorRes = await req("/setup/history/missing-id", {}, owner.jar);
+    expect(errorRes.status).toBe(404);
+    const errorHtml = await errorRes.text();
+    expect(errorHtml).toContain('<header class="topbar">');
+    expect(errorHtml).toContain("Conversation not found.");
+    expect(errorHtml).toContain('href="/setup" class="btn btn-primary">Return to setup</a>');
+
+    const rootRes = await req("/");
+    expect(rootRes.status).toBe(302);
+    expect(rootRes.headers.get("Location")).toBe("/setup");
+
+    const html404 = await req("/nonexistent", { headers: { Accept: "text/html" } }, owner.jar);
+    expect(html404.status).toBe(404);
+    const html404Text = await html404.text();
+    expect(html404Text).toContain('<header class="topbar">');
+    expect(html404Text).toContain("Page not found");
+
+    const api404 = await req("/pairing/nonexistent");
+    expect(api404.status).toBe(404);
+    expect(await api404.json()).toEqual({ error: "not_found", display_summary: "Not found" });
   });
 });

@@ -34,6 +34,18 @@ import type {
 } from "./types/setup";
 import { randomToken } from "./utils/base64";
 import { UpstreamError } from "./utils/http";
+import {
+  LOCAL_TIME_SCRIPT_CSP_HASH,
+  renderErrorPageHtml,
+  type ActiveNavTab,
+  type PageNavContext,
+} from "./ui/layout";
+import { renderSetupViewHtml } from "./ui/setupView";
+import {
+  renderHistoryDeleteConfirmHtml,
+  renderHistoryDetailHtml,
+  renderHistoryListHtml,
+} from "./ui/historyView";
 
 type App = { Bindings: Env; Variables: AppVariables };
 
@@ -52,13 +64,18 @@ const STATUS_NOTICES: Record<string, SetupNotice> = {
   removed: { kind: "success", message: "Watch removed." },
 };
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function buildSessionNav(
+  session: SetupSessionWithUser,
+  activeTab: ActiveNavTab,
+): PageNavContext {
+  const maskedSub = maskGoogleSub(session.google_sub);
+  return {
+    signedIn: true,
+    userLabel: session.email ?? `Google (${maskedSub})`,
+    userTitle: session.email ?? maskedSub,
+    csrfToken: session.csrf_token,
+    activeTab,
+  };
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -108,6 +125,10 @@ function clearCookie(c: Context<App>, name: string): void {
 
 function applySecurityHeaders(c: Context<App>): void {
   c.header("Cache-Control", "no-store");
+  c.header(
+    "Content-Security-Policy",
+    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+  );
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
   c.header("X-Frame-Options", "DENY");
@@ -278,206 +299,14 @@ async function buildSignedInViewModel(
   };
 }
 
-function renderStatusBadge(connected: boolean, wasPreviouslyConnected: boolean): string {
-  if (connected) {
-    return '<span class="badge badge-ok">Connected</span>';
-  }
-  if (wasPreviouslyConnected) {
-    return '<span class="badge badge-warn">Reconnect needed</span>';
-  }
-  return '<span class="badge badge-muted">Not connected</span>';
-}
-
-function renderDeviceBadge(device: SetupDeviceView): string {
-  if (!device.active) {
-    return '<span class="badge badge-muted">Removed</span>';
-  }
-  if (device.linkedAt) {
-    return '<span class="badge badge-ok">Linked</span>';
-  }
-  return '<span class="badge badge-warn">Pending watch</span>';
-}
-
-function renderDevicesSectionHtml(devices: SetupDeviceView[], csrfToken: string): string {
-  const listHtml =
-    devices.length === 0
-      ? '<p class="muted">No watches linked yet.</p>'
-      : `<ul class="device-list">${devices
-          .map((device) => {
-            const timestamp = device.revokedAt
-              ? `Removed ${escapeHtml(device.revokedAt)}`
-              : device.linkedAt
-                ? `Linked ${escapeHtml(device.linkedAt)}`
-                : `Approved ${escapeHtml(device.createdAt)}`;
-            const removeForm = device.active
-              ? `<form method="post" action="/setup/devices/${encodeURIComponent(device.id)}/remove" class="inline-form">
-                  <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
-                  <button type="submit" class="btn btn-danger">Remove</button>
-                </form>`
-              : "";
-            return `
-              <li class="device-row">
-                <div>
-                  <div class="device-title">${escapeHtml(device.label)} ${renderDeviceBadge(device)}</div>
-                  <div class="meta">${timestamp}</div>
-                </div>
-                ${removeForm}
-              </li>`;
-          })
-          .join("")}</ul>`;
-
-  return `
-    <section class="card">
-      <h2>Link watch</h2>
-      <p class="muted">Enter the pairing code displayed on your watch.</p>
-      <form method="post" action="/setup/devices/link" class="stack-form">
-        <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
-        <label class="field">
-          <span>Pairing code</span>
-          <input type="text" name="code" placeholder="ABCD-2345" autocomplete="off" required />
-        </label>
-        <label class="field">
-          <span>Watch name (optional)</span>
-          <input type="text" name="label" placeholder="Galaxy Watch Ultra" maxlength="64" />
-        </label>
-        <button type="submit" class="btn btn-primary">Link watch</button>
-      </form>
-    </section>
-    <section class="card">
-      <h2>Watches</h2>
-      ${listHtml}
-    </section>
-  `;
-}
-
-function renderSetupPageHtml(model: SetupPageViewModel): string {
-  const noticeHtml = model.notice
-    ? `<div class="notice ${model.notice.kind === "error" ? "notice-error" : "notice-success"}">${escapeHtml(model.notice.message)}</div>`
-    : "";
-
-  const bodyContent = model.signedIn
-    ? (() => {
-        const accountLabel = model.user.email
-          ? `${escapeHtml(model.user.email)} <span class="muted">(${escapeHtml(model.user.maskedSub)})</span>`
-          : `Google account <span class="muted">(${escapeHtml(model.user.maskedSub)})</span>`;
-        const connectLabel = model.status.needsReconnect
-          ? "Reconnect Google"
-          : "Connect Google";
-        const connectedAtHtml = model.status.connectedAt
-          ? `<p class="meta">Last connected: ${escapeHtml(model.status.connectedAt)}</p>`
-          : "";
-
-        return `
-          <nav aria-label="Setup navigation" style="margin-bottom: 16px;"><a href="/setup/history" class="btn btn-secondary">Conversation history</a></nav>
-          <section class="card">
-            <h2>Account</h2>
-            <p class="account-line">${accountLabel}</p>
-            <form method="post" action="/setup/logout" class="inline-form">
-              <input type="hidden" name="csrf_token" value="${escapeHtml(model.csrfToken)}" />
-              <button type="submit" class="btn btn-secondary">Sign out</button>
-            </form>
-          </section>
-          <section class="card">
-            <h2>Google Connections</h2>
-            <ul class="status-list">
-              <li>
-                <span>Google Tasks</span>
-                ${renderStatusBadge(model.status.tasksConnected, model.status.needsReconnect)}
-              </li>
-              <li>
-                <span>Google Calendar</span>
-                ${renderStatusBadge(model.status.calendarConnected, model.status.needsReconnect)}
-              </li>
-            </ul>
-            ${connectedAtHtml}
-            <form method="post" action="/setup/google/connect" class="action-form">
-              <input type="hidden" name="csrf_token" value="${escapeHtml(model.csrfToken)}" />
-              <button type="submit" class="btn btn-primary">${escapeHtml(connectLabel)}</button>
-            </form>
-          </section>
-          ${renderDevicesSectionHtml(model.devices, model.csrfToken)}
-        `;
-      })()
-    : `
-        <section class="card">
-          <h2>Sign in</h2>
-          <p class="muted">Sign in with your Google account to check your connection status and link Google Tasks and Calendar.</p>
-          <a href="/setup/signin" class="btn btn-primary">Sign in with Google</a>
-        </section>
-      `;
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Wear OS Capture Setup</title>
-  <style>
-    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; padding: 24px 16px; background: #0f172a; color: #f8fafc; }
-    .container { max-width: 520px; margin: 0 auto; }
-    h1 { font-size: 1.5rem; margin: 0 0 8px; }
-    h2 { font-size: 1.1rem; margin: 0 0 12px; }
-    .subtitle { color: #94a3b8; margin: 0 0 20px; font-size: 0.95rem; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
-    .muted { color: #94a3b8; font-size: 0.9rem; }
-    .meta { color: #94a3b8; font-size: 0.85rem; margin: 6px 0 0; }
-    .account-line { margin: 0 0 14px; word-break: break-word; }
-    .status-list, .device-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-    .status-list li, .device-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid #334155; }
-    .status-list li:last-child, .device-row:last-child { border-bottom: none; }
-    .device-title { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .badge { padding: 3px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
-    .badge-ok { background: #14532d; color: #86efac; }
-    .badge-warn { background: #78350f; color: #fde68a; }
-    .badge-muted { background: #334155; color: #cbd5e1; }
-    .btn { display: inline-block; padding: 10px 16px; border-radius: 8px; border: none; font-size: 0.95rem; font-weight: 600; cursor: pointer; text-decoration: none; }
-    .btn-primary { background: #2563eb; color: #ffffff; }
-    .btn-secondary { background: #334155; color: #f8fafc; }
-    .btn-danger { background: #991b1b; color: #fee2e2; padding: 7px 12px; font-size: 0.85rem; }
-    .stack-form { display: grid; gap: 12px; margin-top: 12px; }
-    .field { display: grid; gap: 6px; font-size: 0.9rem; }
-    .field input { padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
-    .action-form { margin-top: 16px; }
-    .inline-form { margin: 0; }
-    .notice { padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.92rem; }
-    .notice-success { background: #14532d; color: #bbf7d0; border: 1px solid #166534; }
-    .notice-error { background: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; }
-  </style>
-</head>
-<body>
-  <main class="container">
-    <h1>Wear OS Capture Setup</h1>
-    <p class="subtitle">Manage your Google account, Tasks/Calendar access, and linked watches.</p>
-    ${noticeHtml}
-    ${bodyContent}
-  </main>
-</body>
-</html>`;
-}
-
 function renderErrorHtml(
   c: Context<App>,
   status: 400 | 401 | 403 | 404 | 429 | 502 | 503,
   message: string,
+  nav: PageNavContext = { signedIn: false },
 ): Response {
   applySecurityHeaders(c);
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Setup Error</title>
-</head>
-<body>
-  <main>
-    <h1>Setup could not be completed</h1>
-    <p>${escapeHtml(message)}</p>
-    <p><a href="/setup">Return to setup</a></p>
-  </main>
-</body>
-</html>`;
-  return c.html(html, status);
+  return c.html(renderErrorPageHtml(message, nav), status);
 }
 
 async function beginOAuthTransaction(
@@ -547,11 +376,11 @@ export async function handleSetupPage(c: Context<App>): Promise<Response> {
 
   if (!session) {
     if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
-    return c.html(renderSetupPageHtml({ signedIn: false, notice }));
+    return c.html(renderSetupViewHtml({ signedIn: false, notice }));
   }
 
   const viewModel = await buildSignedInViewModel(c.env, c.env.DB, session, notice);
-  return c.html(renderSetupPageHtml(viewModel));
+  return c.html(renderSetupViewHtml(viewModel));
 }
 
 /** Initiates OIDC sign-in via `GET /setup/signin`. */
@@ -837,7 +666,7 @@ export async function handleSetupLinkDevice(c: Context<App>): Promise<Response> 
       kind: "error",
       message: "Too many link attempts. Please wait a few minutes and try again.",
     });
-    return c.html(renderSetupPageHtml(viewModel), 429);
+    return c.html(renderSetupViewHtml(viewModel), 429);
   }
 
   const normalizedCode = normalizePairingCode(fields["code"] ?? "");
@@ -846,7 +675,7 @@ export async function handleSetupLinkDevice(c: Context<App>): Promise<Response> 
       kind: "error",
       message: "Enter the 8-character pairing code shown on your watch.",
     });
-    return c.html(renderSetupPageHtml(viewModel), 400);
+    return c.html(renderSetupViewHtml(viewModel), 400);
   }
 
   const labelOverride = (fields["label"] ?? "").trim().slice(0, 64);
@@ -868,7 +697,7 @@ export async function handleSetupLinkDevice(c: Context<App>): Promise<Response> 
       kind: "error",
       message,
     });
-    return c.html(renderSetupPageHtml(viewModel), status);
+    return c.html(renderSetupViewHtml(viewModel), status);
   }
 
   return c.redirect("/setup?status=linked", 302);
@@ -935,11 +764,6 @@ export async function handleSetupLogout(c: Context<App>): Promise<Response> {
 
 
 const HISTORY_PAGE_SIZE = 20;
-function historyPage(title: string, content: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} · Conversation history</title><style>
-    :root { color-scheme: dark; font-family: system-ui, sans-serif; } body { margin:0; padding:24px 16px; background:#0f172a; color:#f8fafc; line-height:1.5; } main { max-width:720px; margin:auto; } a { color:#93c5fd; } nav { display:flex; gap:1rem; flex-wrap:wrap; margin-bottom:1.5rem; } h1 { font-size:1.6rem; overflow-wrap:anywhere; } h2 { font-size:1.05rem; } .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:18px; margin:12px 0; overflow-wrap:anywhere; } .card p { white-space:pre-wrap; } .muted, time { color:#cbd5e1; font-size:.9rem; } ul { padding-left:1.3rem; } button,.button { display:inline-block; background:#991b1b; color:#fff; border:0; border-radius:8px; padding:10px 16px; font:inherit; cursor:pointer; } .row { display:block; text-decoration:none; color:inherit; } .row:hover { border-color:#93c5fd; } .row strong { display:block; } .search { color:#bfdbfe; font-size:.9rem; } @media(max-width:480px) { body { padding:16px 12px; } .card { padding:14px; } }
-  </style></head><body><main><nav aria-label="Setup navigation"><a href="/setup">Setup</a><a href="/setup/history">History</a></nav>${content}</main></body></html>`;
-}
 
 async function historySession(c: Context<App>, unauthMessage?: string) {
   applySecurityHeaders(c);
@@ -949,7 +773,7 @@ async function historySession(c: Context<App>, unauthMessage?: string) {
     if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
     return { response: unauthMessage ? renderErrorHtml(c, 401, unauthMessage) : c.redirect("/setup", 302) };
   }
-  return { session, db: c.env.DB };
+  return { session, db: c.env.DB, nav: buildSessionNav(session, "history") };
 }
 
 export async function handleHistoryList(c: Context<App>): Promise<Response> {
@@ -962,16 +786,15 @@ export async function handleHistoryList(c: Context<App>): Promise<Response> {
       const parsed: unknown = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/")));
       if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || !Number.isFinite(Date.parse(parsed[0])) || typeof parsed[1] !== "string" || !parsed[1]) throw new Error();
       cursor = {updated_at: parsed[0], conversation_id: parsed[1]};
-    } catch { return renderErrorHtml(c, 400, "Invalid history page."); }
+    } catch { return renderErrorHtml(c, 400, "Invalid history page.", auth.nav); }
   }
   try {
     const rows = await listConversations(auth.db, auth.session.user_id, HISTORY_PAGE_SIZE, cursor);
     const page = rows.slice(0, HISTORY_PAGE_SIZE);
     const last = page[page.length - 1];
-    const next = rows.length > HISTORY_PAGE_SIZE && last ? btoa(JSON.stringify([last.updated_at, last.conversation_id])).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"") : null;
-    const items = page.map(row => `<a class="card row" href="/setup/history/${encodeURIComponent(row.conversation_id)}"><strong>${escapeHtml(row.title || "Conversation")}</strong><time datetime="${escapeHtml(row.updated_at)}">${escapeHtml(row.updated_at)}</time></a>`).join("");
-    return c.html(historyPage("History", `<h1>Conversation history</h1><p class="muted">Your questions and conversations, available across your linked watches.</p>${items || '<p class="card">No conversations yet. Ask a question on your watch to get started.</p>'}${next ? `<p><a href="/setup/history?cursor=${encodeURIComponent(next)}">Older conversations →</a></p>` : ""}`));
-  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+    const nextCursor = rows.length > HISTORY_PAGE_SIZE && last ? btoa(JSON.stringify([last.updated_at, last.conversation_id])).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"") : null;
+    return c.html(renderHistoryListHtml({ nav: auth.nav, rows: page, nextCursor, hasPrev: Boolean(cursor) }));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }
 
 export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
@@ -979,15 +802,14 @@ export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
   if (!auth.session || !auth.db) return auth.response!;
   try {
     const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
-    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.");
-    const title = conversation.title || "Conversation";
-    const turns = conversation.turns.map(turn => {
-      const actions = turn.actions.length ? `<h2>Actions</h2><ul>${turn.actions.map(action => `<li>${escapeHtml(action.detail || action.title)}</li>`).join("")}</ul>` : "";
-      const search = turn.search_used ? `<p class="search">🌐 Searched the web${turn.search_source_count !== undefined ? ` · ${turn.search_source_count} ${turn.search_source_count === 1 ? "source" : "sources"}` : ""}</p>` : "";
-      return `<article class="card"><time datetime="${escapeHtml(turn.created_at)}">${escapeHtml(turn.created_at)}</time><h2>Question</h2><p>${escapeHtml(turn.question)}</p>${turn.answer ? `<h2>Answer</h2><p>${escapeHtml(turn.answer)}</p>` : ""}${search}${actions}</article>`;
-    }).join("");
-    return c.html(historyPage(title, `<p><a href="/setup/history">← All conversations</a></p><h1>${escapeHtml(title)}</h1>${turns}<p><a href="/setup/history/${encodeURIComponent(conversation.conversation_id)}/delete">Delete conversation</a></p>`));
-  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.", auth.nav);
+    return c.html(renderHistoryDetailHtml({
+      nav: auth.nav,
+      conversationId: conversation.conversation_id,
+      title: conversation.title,
+      turns: conversation.turns,
+    }));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }
 
 export async function handleHistoryDeleteConfirm(c: Context<App>): Promise<Response> {
@@ -995,19 +817,46 @@ export async function handleHistoryDeleteConfirm(c: Context<App>): Promise<Respo
   if (!auth.session || !auth.db) return auth.response!;
   try {
     const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
-    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.");
-    const title = conversation.title || "Conversation";
-    return c.html(historyPage("Delete conversation", `<h1>Delete conversation?</h1><p>“${escapeHtml(title)}” will be removed from your history on all linked devices.</p><form method="post" action="/setup/history/${encodeURIComponent(conversation.conversation_id)}/delete"><input type="hidden" name="csrf_token" value="${escapeHtml(auth.session.csrf_token)}"><button type="submit">Delete conversation</button> <a href="/setup/history/${encodeURIComponent(conversation.conversation_id)}">Cancel</a></form>`));
-  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+    if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.", auth.nav);
+    return c.html(renderHistoryDeleteConfirmHtml({
+      nav: auth.nav,
+      conversationId: conversation.conversation_id,
+      title: conversation.title,
+      csrfToken: auth.session.csrf_token,
+    }));
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }
 
 export async function handleHistoryDelete(c: Context<App>): Promise<Response> {
   const auth = await historySession(c, "Sign in before deleting a conversation.");
   if (!auth.session || !auth.db) return auth.response!;
   const csrf = await readCsrfToken(c);
-  if (!csrf || !timingSafeEqual(csrf, auth.session.csrf_token)) return renderErrorHtml(c, 403, "Invalid CSRF token.");
+  if (!csrf || !timingSafeEqual(csrf, auth.session.csrf_token)) return renderErrorHtml(c, 403, "Invalid CSRF token.", auth.nav);
   try {
-    if (!await deleteConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "", new Date().toISOString())) return renderErrorHtml(c, 404, "Conversation not found.");
+    if (!await deleteConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "", new Date().toISOString())) return renderErrorHtml(c, 404, "Conversation not found.", auth.nav);
     return c.redirect("/setup/history", 303);
-  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again."); }
+  } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
+}
+
+/** Serves a styled 404 page for browser HTML requests and JSON 404 for API callers. */
+export async function handleNotFound(c: Context<App>): Promise<Response> {
+  const path = c.req.path;
+  const accept = c.req.header("Accept") ?? "";
+  const isApiPath = path.startsWith("/v1/") || path.startsWith("/pairing/") || path === "/health";
+  if (isApiPath || !accept.includes("text/html")) {
+    return c.json({ error: "not_found", display_summary: "Not found" }, 404);
+  }
+
+  applySecurityHeaders(c);
+  const { session } = await resolveSession(c);
+  const nav = session ? buildSessionNav(session, "none") : ({ signedIn: false } as const);
+  return c.html(
+    renderErrorPageHtml(
+      "The page you requested could not be found.",
+      nav,
+      "Page not found",
+      "Page not found · Wear OS Capture",
+    ),
+    404,
+  );
 }
