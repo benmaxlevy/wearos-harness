@@ -1,234 +1,233 @@
-# Design Doc: Wear OS Voice-to-AI Capture Pipeline (v2 — Full CRUD)
+# Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later. The planned question-answering and conversational follow-up extension is tracked in [Wave 10](tickets.md#wave-10--question-answering-and-conversational-follow-ups).
+**Status:** Waves 1–11 are implemented (`WKR-001`–`WKR-027`, `WEAR-002`–`WEAR-005`, `WEAR-007`) and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0006`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Verification Status](../README.md#verification-status-wkr-028) and [Section 7.5](#75-pending-manual-live-checks)).
 
-**Proposed next architecture:** [Wave 11 — User-managed MCP integrations](custom-mcp-plan.md) and [implementation tickets](tickets.md#wave-11--user-managed-mcp-integrations). The current architecture described below remains the implementation baseline until the proposal is approved and delivered.
+**Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
-**Target Audience:** Coding Agents (Backend & Wear OS)  
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono) · Gemini API (Function Calling) · Google Tasks MCP · Google Calendar MCP · Google Keep Adapter
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0006`) + KV (`PIPELINE_KV`) · Room (`v4`) · Gemini API
 
 ---
 
 ## 1. System Overview & Goals
 
 ### Problem
-Default Wear OS voice assistants use lightweight models that fail on compound utterances, technical vocabulary, relative date/time extraction, and multi-app modifications.
+Default Wear OS voice assistants use lightweight models that struggle with compound utterances, technical vocabulary, relative date/time extraction, conversational follow-ups, and multi-service actions.
 
 ### Solution
-Decouple voice capture from AI reasoning and tool execution:
-1. **Wear OS App (Thin Client):** Launches instantly via hardware shortcut or complication, records a small compressed audio clip (`.m4a`) with the local capture timestamp, uploads it directly to a Cloudflare Worker (over Wi-Fi or Bluetooth-proxied HTTPS), and renders a brief confirmation card with an **Undo** button.
-2. **Cloudflare Worker (Bounded Agentic Brain):** Authenticates the watch, runs a short bounded Gemini API tool-calling loop (max 3 turns) over the raw audio + `recorded_at` timestamp, executes full **Read / Create / Modify / Delete** operations across **Google Tasks**, **Google Calendar**, and **Google Keep**, saves a reversible Undo snapshot in KV, and returns a concise summary to the watch.
-3. **Setup page (`/setup`):** A page served by the Worker lets users sign in with Google, connect or reconnect Tasks and Calendar, and link or remove watches. The first rollout admits the owner's Google account via `ENROLLMENT_MODE = "restricted"`. The D1 schema supports additional accounts and multiple watches per account.
+Decouple voice capture from AI reasoning and remote tool execution:
+1. **Wear OS App (`wear-app/`):** Thin client that records compressed mono AAC audio (`.m4a`) with the local `recorded_at` timestamp and IANA `timezone`, uploads it directly to the Worker over HTTPS, renders answers, follow-ups, shared conversation history, generic integration approvals, reconnect prompts, mixed/irreversible results, partial Undo, and offline queues.
+2. **Cloudflare Worker (`worker/`):** Authenticates watches via primary-pinned D1 device token hashes, runs a bounded 3-turn Gemini loop with dynamic user-scoped MCP tools plus service-specific Google Tasks and Google Calendar adapters, enforces `Deny` / `Ask` / `Allow` permissions and server-side elicitation, persists atomic invocation claims in D1 (`mcp_execution_invocations`), saves shared conversation history in D1, and stores reversible Undo snapshots in KV.
+3. **Browser Setup Portal (`/setup`):** Uses Google OpenID Connect sign-in for identity only, lets users manage remote HTTPS Streamable HTTP MCP integrations (`/setup/integrations`) and reusable OAuth profiles (`/setup/integrations/profiles`), configure per-tool `Deny` / `Ask` / `Allow` permissions, review/delete shared conversation history (`/setup/history`), and link or revoke watches.
 
 ### Capabilities Matrix
-| Domain | Target Service | Read / Resolve | Create | Modify | Delete |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tasks** | Google Tasks | `list_tasks` | `create_task` | `update_task` | `delete_task` |
-| **Events** | Google Calendar | `list_events` | `create_event` | `update_event` | `delete_event` |
-| **Notes** | Google Keep | `search_notes` | `create_note` | `update_note` | `delete_note` |
+| Surface | Execution path | Capabilities |
+| :--- | :--- | :--- |
+| **General Q&A** | Gemini directly (no integrations required) | Informational questions with plain-text `answer`, zero mutations (`outcome: "answer"`), optional Search grounding (disabled by default) |
+| **Google Tasks** | Optional user-managed MCP connection (`https://tasksmcp.googleapis.com/mcp/v1`) via adapter | `list_tasks`, `create_task`, `update_task`, `delete_task` (with schedules, deadlines, lookup guardrails, server approvals, snapshot Undo) |
+| **Google Calendar** | Optional user-managed MCP connection (`https://calendarmcp.googleapis.com/mcp/v1`) via adapter | `list_events`, `create_event`, `update_event`, `delete_event` (with DST-safe local times, popup reminders, lookup guardrails, server approvals, snapshot Undo) |
+| **Generic MCP servers** | Any user-managed remote HTTPS Streamable HTTP server (`2026-07-28` stateless or legacy session-based) | Dynamic namespaced Gemini declarations, JSON Schema validation, `Deny`/`Ask`/`Allow`, server-side approval elicitation, irreversible action reporting (`undoAvailable: false`) |
+| **Google Keep** | **Removed** | Execution bridge, tools, env vars, and health flags removed. Historical history entries remain readable (display-only); legacy Keep/REST Undo records return `410 legacy_integration_removed`. |
 
 ### Explicit Non-Goals
-* **No companion Android phone app:** Wear OS automatically proxies HTTPS requests over Bluetooth when paired. Do not implement the Wear OS Data Layer API.
-* **No note/task/calendar browsing or editing UI on the watch:** Google Tasks, Google Calendar, and Google Keep remain the reading surfaces.
-* **No OAuth flow on the watch:** Google sign-in and consent happen in a phone or desktop browser. The linked watch stores its own Worker bearer credential and can link again without rebuilding the app.
-* **Conversational follow-up is planned for Wave 10:** The current capture flow handles each utterance independently. Ambiguous destructive commands fail with a clear response, and Google approval is a distinct confirmation of a specific pending action.
+* **No companion Android phone app:** Wear OS proxies HTTPS over Bluetooth when paired.
+* **No OAuth consent on the watch:** Google identity sign-in and all MCP OAuth flows run in a browser. The watch authenticates solely with its per-device Worker bearer token stored via Android Keystore encryption.
+* **No `stdio` or legacy HTTP+SSE MCP transports:** Only remote HTTPS Streamable HTTP is accepted; unsafe/internal destinations and unsafe headers are blocked by `worker/src/utils/outbound.ts`.
 
 ---
 
 ## 2. End-to-End Request Lifecycle
 
-1. **Trigger:** User double-presses the Galaxy Watch Ultra Home button (or taps a Watch Face Complication).
-2. **Capture:** A linked watch launches straight into `RECORDING`, vibrates briefly, and records mono AAC audio while saving `recorded_at` (ISO-8601 with an offset), the IANA `timezone`, and a UUID `client_capture_id`. An unlinked watch opens **Link watch** first.
-3. **Stop:** User taps anywhere on screen (or 2.0s of silence / 60s max duration triggers auto-stop).
-4. **Transport:**
-   * **Online:** App sends `POST /v1/capture` (`multipart/form-data`) directly to the Cloudflare Worker.
-   * **Offline:** App saves the `.m4a` and metadata locally, enqueues a `WorkManager` job (`NetworkType.CONNECTED`), displays *"Saved offline"*, and exits.
-5. **Agentic Execution (Worker):** Worker checks `client_capture_id` for idempotency, sends audio + `recorded_at` and `timezone` to the Gemini API with all 12 tool declarations, runs up to 3 tool-calling turns (Lookup → Mutate), snapshots prior state before any update/delete, and writes a reversible Undo log to KV (TTL: 24h).
-6. **Confirmation (Watch):** Watch displays `display_summary` and `display_subtitle` for 4 seconds with an **Undo** button that calls `DELETE /v1/capture/:capture_id`. Show Google approval as pending and show Undo as complete after the Worker returns `undone: true`.
+1. **Trigger:** User launches `CaptureActivity` (Home button double-press, Complication, or Tile). Unlinked watches open **Link watch** first (`POST /pairing/start` → browser approval → `POST /pairing/poll`).
+2. **Capture:** Records mono AAC (`.m4a`, `audio/mp4`, 16 kHz, 32 kbps, max 60s) saving `recorded_at` (ISO-8601 with offset), IANA `timezone`, UUID `client_capture_id`, and optional `previous_client_capture_id` for spoken follow-ups.
+3. **Transport:**
+   * **Online:** Sends `POST /v1/capture` (`multipart/form-data` with audio up to 2 MB, or `application/json` with `transcript`) and `Idempotency-Key: <client_capture_id>`.
+   * **Offline:** Persists the `.m4a` and metadata in Room (`pending_captures`, v4) and enqueues `UploadCaptureWorker` (`NetworkType.CONNECTED`). Received delayed answers are recorded in `unread_answers` for the owning account.
+4. **Agentic Execution (Worker):**
+   * Checks durable history (`conversation_turns`) and KV idempotency (`idem:<userId>:<client_capture_id>`) using a SHA-256 request fingerprint.
+   * Builds Gemini declarations from the authenticated user's enabled, non-denied connections: Google Tasks/Calendar adapter declarations (suppressing duplicate raw tools on the canonical Google connection) plus collision-free dynamic MCP declarations.
+   * Runs at most **3 Gemini turns** within a 25s budget, executing tools sequentially so local `Ask` or upstream server elicitation can pause the request cleanly.
+   * Atomically claims each invocation in D1 (`mcp_execution_invocations`) to prevent double-dispatch across isolates.
+5. **Result & Undo (Watch):** Displays answers (with Back + follow-up mic, no auto-dismiss), confirmations (with explicit Undo availability for reversible, irreversible, or mixed captures), per-invocation approval prompts (`Allow once` / `Deny`), provider-specific reconnect prompts, `No integrations` guidance, or `Unknown outcome` warnings without auto-resending writes.
 
 ---
 
 ## 3. Part 1: Cloudflare Worker Backend (`worker/`)
 
-### 3.1 Stack & Cloudflare Bindings
-* **Runtime:** Cloudflare Workers (Free Tier: 100k req/day, 10 ms CPU limit, 50 subrequests/req; `fetch()` I/O does not count toward CPU).
-* **Language:** TypeScript (strict mode, `type` over `interface`, all shared/domain types in `src/types/`), using Web Standards (`fetch`, `FormData`, `crypto.subtle`) and **Hono**.
-* **KV Namespace (`PIPELINE_KV`):** Stores per-user Google OAuth tokens, MCP tool/list caches, idempotency records, and Undo snapshots.
-* **D1 Database (`DB`):** Configured via `wrangler.toml` (`database_name = "wearos-harness"`, `migrations_dir = "migrations"` with `0001_setup_auth.sql` and `0002_watch_pairing.sql`). Stores `users`, `sessions`, `oauth_transactions`, `devices`, `pairing_attempts`, and `rate_limits`. Uses primary-pinned reads (`withSession("first-primary")`) for session/device checks and `db.batch()` transactions for pairing approval, and credential delivery so a removed watch loses access on its next request. [D1 Worker API](https://developers.cloudflare.com/d1/worker-api/d1-database/) · [D1 read routing](https://developers.cloudflare.com/d1/best-practices/read-replication/)
+### 3.1 Stack, Bindings & Configuration
+* **Runtime:** Cloudflare Workers (`compatibility_date = "2025-01-01"`, no `nodejs_compat` required). Zero Node.js-only runtime imports in `worker/src/`.
+* **MCP SDK:** `@modelcontextprotocol/client@2.6.0` (exact pin). Supports stateless `2026-07-28` and legacy session-based Streamable HTTP (`2025-11-25`, `2025-06-18`, `2025-03-26`).
+* **KV Namespace (`PIPELINE_KV`):** Caches Google OIDC JWKS, per-connection task list caches, capture idempotency responses, execution journals, short-lived follow-up context, and 24-hour Undo snapshots/metadata. Integration OAuth tokens and secrets are **not** stored in KV.
+* **D1 Database (`DB`, `database_name = "wearos-harness"`, `migrations_dir = "migrations"`):** Uses primary-pinned reads (`withSession("first-primary")` via `primaryD1()`) and conditional SQL updates / `db.batch()` transactions.
 
-
-#### Environment Variables & Secrets (`wrangler.toml` + `wrangler secret put`)
-| Name | Type | Description |
+#### Environment Variables & Secrets (`worker/wrangler.toml` + `worker/.dev.vars.example`)
+| Name | Source | Description |
 | :--- | :--- | :--- |
-| `GEMINI_SEARCH_ENABLED` | `vars` | Defaults to `false`; only the exact string `true` enables Search. Keep disabled until the client displays the associated Google Search suggestions and grounded retry/history handling is approved. |
-| `GEMINI_MODEL` | `vars` | Configurable model ID (e.g., `gemini-2.5-flash`). |
-| `DEFAULT_TASKS_LIST` | `vars` | Default Google Tasks list name (e.g., `"My Tasks"`). |
-| `DEFAULT_CALENDAR_ID` | `vars` | Default Google Calendar ID (`"primary"`). |
-| `KEEP_BRIDGE_URL` | `vars` | Base URL for the Google Keep HTTP sidecar bridge. |
-| `GOOGLE_SIGNIN_REDIRECT_URI` | `vars` | OIDC sign-in callback URL for `/setup/callback`. |
-| `GOOGLE_CONNECT_REDIRECT_URI` | `vars` | Session-bound Tasks/Calendar consent callback URL for `/setup/google/callback`. |
-| `ENROLLMENT_MODE` | `vars` | `"restricted"` (default, allowlist only) or `"open"` (self-service signup). |
-| `ALLOWED_GOOGLE_SUBS` | `vars` | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is `"restricted"`. |
-| `GEMINI_API_KEY` | `secret` | Gemini API key. |
-| `GOOGLE_CLIENT_ID` | `secret` | OAuth 2.0 Web Client ID from Google Cloud Console. |
-| `GOOGLE_CLIENT_SECRET` | `secret` | OAuth 2.0 Client Secret from Google Cloud Console. |
-| `KEEP_BRIDGE_TOKEN` | `secret` | Shared bearer token for the Google Keep HTTP bridge. |
+| `GEMINI_MODEL` | `wrangler.toml` `[vars]` | Default `"gemini-3.5-flash-lite"`. |
+| `GEMINI_SEARCH_ENABLED` | `wrangler.toml` `[vars]` | Defaults to `"false"`. Only exact string `"true"` enables experimental Google Search grounding. |
+| `GOOGLE_SIGNIN_REDIRECT_URI` | `wrangler.toml` `[vars]` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
+| `ENROLLMENT_MODE` | `wrangler.toml` `[vars]` | Template sets `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
+| `ALLOWED_GOOGLE_SUBS` | `wrangler.toml` `[vars]` | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
+| `MCP_OAUTH_REDIRECT_URI` | Optional env var (`env.ts`) | Overrides the default integration OAuth callback `<origin>/setup/integrations/oauth/callback`. |
+| `MCP_OAUTH_CLIENT_METADATA_URL` | Optional env var (`env.ts`) | Overrides the default CIMD URL `<origin>/oauth/client-metadata.json`. |
+| `GEMINI_API_KEY` | `.dev.vars` / Worker secret | Gemini API key. |
+| `GOOGLE_CLIENT_ID` | `.dev.vars` / Worker secret | Google OAuth 2.0 Web Client ID for **OIDC sign-in only** (separate from per-user MCP OAuth profiles). |
+| `GOOGLE_CLIENT_SECRET` | `.dev.vars` / Worker secret | Google OAuth 2.0 Web Client Secret for **OIDC sign-in only**. |
+| `INTEGRATION_ENCRYPTION_KEY` | `.dev.vars` / Worker secret | 32-byte base64 or base64url AES-256-GCM key used as version `"v1"` (also accepts `version:base64`). |
+| `INTEGRATION_ENCRYPTION_KEYS` | Optional `.dev.vars` / secret | Comma-separated `version:base64` rotation keyring. The last entry is active for new encryptions and takes precedence over `INTEGRATION_ENCRYPTION_KEY` (earlier versions remain readable for decryption). |
 
----
+Removed legacy variables/secrets (no longer read anywhere): `KEEP_BRIDGE_URL`, `KEEP_BRIDGE_TOKEN`, `DEFAULT_TASKS_LIST`, `DEFAULT_CALENDAR_ID`, `GOOGLE_CONNECT_REDIRECT_URI`, `AUTH_SETUP_SECRET`.
 
-### 3.2 Authentication & Security
+### 3.2 Authentication, Encryption & Security
 
-#### Browser setup and device linking
+1. **Browser Identity Sign-In (Google OIDC):** `/setup/signin` → `/setup/callback` requests `openid email` only, verifies the RS256 ID token signature/issuer/audience/expiry/nonce against cached Google JWKS (`cache:google:oidc:jwks`, 300s TTL), maps verified `sub` to a stable internal `user_id`, enforces `ENROLLMENT_MODE` / `ALLOWED_GOOGLE_SUBS`, and issues an `HttpOnly; Path=/setup; SameSite=Lax` cookie (`setup_session`, `Secure` on HTTPS, 7-day TTL) with a per-session CSRF token checked on all state-changing POST routes.
+2. **Per-User Integration Credentials (D1 + AES-256-GCM):**
+   * **Modes:** `auto`, `none`, `token` (Bearer or validated custom header), and `oauth` (CIMD via `/oauth/client-metadata.json`, DCR fallback, manual pre-registered credentials, or reusable per-user OAuth profiles).
+   * **Encryption (`worker/src/integrations/crypto.ts`):** Versioned AES-256-GCM envelopes (`{ v: 1, iv, ct }`) with AAD bound to `["wearos-mcp-v1", keyVersion, kind, userId, ...]` for `oauth_profile`, `connection_grant`, and `oauth_transaction` rows. Saved secrets are never returned in HTML views, logs, prompts, or capture journals.
+   * **Google offline refresh:** `augmentGoogleAuthorizationUrl()` (`worker/src/mcpClient.ts`) adds both `access_type=offline` and `prompt=consent` when missing from SDK-generated Google OAuth URLs. Same-isolate refresh requests coalesce; cross-isolate refresh rotation uses conditional updates and records lineage in `mcp_grant_rotations` so valid rotated tokens are preserved and `Undo` stays safely bound across refreshes.
+   * **Outbound SSRF Policy (`worker/src/utils/outbound.ts`):** HTTPS-only, rejects URL userinfo and unsafe headers, blocks localhost/internal/single-label hostnames and private/reserved/mapped IPv4/IPv6 literals, disables automatic redirects (`redirect: "manual"`), and enforces bounded response sizes and timeouts. Note: Cloudflare Workers expose no raw DNS API, so live egress protection against DNS rebinding must be confirmed on the deployed Worker.
+3. **Watch Pairing & Device Auth:**
+   * `POST /pairing/start` creates a short-lived (600s) pairing attempt with an 8-character code and separate `poll_secret` (IP rate-limited: 10/10m).
+   * Browser approves via `POST /setup/devices/link` (CSRF-protected, user rate-limited: 10/10m) in a D1 batch transaction.
+   * `POST /pairing/poll` atomically binds `devices.token_hash` and stores AES-GCM encrypted delivery ciphertext derived from `poll_secret` so retries never mint duplicate credentials.
+   * All `/v1/*` routes verify `Authorization: Bearer <token>` against `devices.token_hash` via primary-pinned D1 lookup so revocation (`POST /setup/devices/:deviceId/remove`) takes effect immediately.
 
-1. **Sign in to the setup page.** Serve a small, responsive page at `/setup` from the Hono Worker. Verify the Google OpenID Connect ID token and bind the callback to the initiating browser using OAuth state and an OpenID Connect nonce. Map the verified Google subject (`sub`) to an internal `userId`. Use an HTTP-only, secure session cookie and protect state-changing actions against CSRF. The Worker derives the account for each action from the session. Emails can change, so use them for display and use the Google subject for account ownership. [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)
-2. **Connect Google Tasks and Calendar.** From the signed-in page, request offline access to the two existing scopes. Bind the authorization attempt to the browser session and verify that the Google account granting access matches the signed-in account before saving tokens. Reuse the Worker's per-user token refresh flow. Show connection status for the signed-in account, and offer **Reconnect Google** when the grant has expired or been revoked. Reconnecting uses the same account and device records.
-3. **Link a watch.** The watch starts a pairing attempt over HTTPS and displays a short-lived code. The user enters the code on the signed-in page and confirms the link. The watch polls using a separate, high-entropy secret. Rate-limit attempts, expire unclaimed codes, and use a D1 transaction to bind the attempt to one account and issue one device credential. Allow the same watch to retry delivery until the attempt expires without creating another credential. Store the device credential by hash and keep any temporary delivery data protected. [Device authorization flow](https://www.rfc-editor.org/rfc/rfc8628.html)
-4. **Manage watches.** Show a device label and link date for each of the signed-in user's watches. **Remove** revokes that device's credential. Each `/v1/*` request still uses `Authorization: Bearer <token>`, and the Worker resolves the account from the active credential. Keep Google tokens, captures, cached data, and Undo scoped by the same internal `userId`. Return `401` for invalid or revoked device credentials.
-5. **Start with a private rollout.** Restrict enrollment to an operator-configured allowlist of verified Google subjects (`ENROLLMENT_MODE = "restricted"` and `ALLOWED_GOOGLE_SUBS`) and add only the owner's account initially. Use that same account model when opening self-service signup later (`ENROLLMENT_MODE = "open"`), with one account per Google subject and no application-level user-count cap. See [rollout and migration](#7-rollout-and-migration).
+### 3.3 Implemented HTTP Route Inventory
 
-All watch requests authenticate against D1 device credential hashes. Google access tokens are cached per user in KV and refreshed using the stored refresh token.
+#### Public & Pairing
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /` | `302` redirect to `/setup`. |
+| `GET /health` | Returns `{ "status": "ok" }` (no legacy OAuth or Keep fields). |
+| `GET /oauth/client-metadata.json` | Serves the OAuth Client ID Metadata Document (CIMD) for MCP servers advertising CIMD support. |
+| `POST /pairing/start` | Starts a watch pairing attempt (`attempt_id`, `user_code`, `poll_secret`, `setup_url`, `expires_at`, `expires_in`, `interval_seconds`). |
+| `POST /pairing/poll` | Polls pairing status (`202 pending`, `200 linked` with `device_token`, `403 device_revoked`, `410 pairing_expired`). |
 
----
+#### Browser Portal (`/setup`, session cookie + CSRF on POST)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /setup` | Signed-out Google sign-in landing, or signed-in integration summary, watch linking form, and device list. |
+| `GET /setup/signin` · `GET /setup/callback` | Google OpenID Connect sign-in (`openid email` only). |
+| `POST /setup/logout` | Deletes session and clears `setup_session` cookie. |
+| `POST /setup/devices/link` | Approves an 8-character watch pairing code. |
+| `POST /setup/devices/:deviceId/remove` | Revokes a watch owned by the signed-in user. |
+| `GET /setup/history` · `GET /setup/history/:conversation_id` | Paginated shared conversation list and thread detail (escaped HTML, historical Keep entries display-only). |
+| `GET` / `POST /setup/history/:conversation_id/delete` | Confirmation view and CSRF-protected soft-delete with tombstones (`deleted_conversation_captures`). |
+| `GET /setup/integrations` | Integration list (status, endpoint host, enabled tool count, actions). |
+| `GET` / `POST /setup/integrations/new` | Add server form; POST probes endpoint and renders `200` auth selection step. |
+| `GET /setup/integrations/:id` · `/auth` | Connection detail and auth-step selector. |
+| `POST /setup/integrations/:id/connect-none` | Finalizes an unauthenticated (`none`) connection and discovers its tool catalog. |
+| `GET` / `POST /setup/integrations/:id/edit` | Updates name/endpoint/auth settings/overrides (invalidating grants/catalog when required). |
+| `GET` / `POST /setup/integrations/:id/token` | Saves encrypted Bearer or custom-header token (`303` to `/tools`). |
+| `GET` / `POST /setup/integrations/:id/oauth` | Configures CIMD/DCR/manual/profile OAuth and redirects (`302`) to provider authorization URL. |
+| `GET /setup/integrations/oauth/callback` | Session-bound single-use OAuth callback; exchanges token, discovers tools, renders connected/step-up/unverified/error outcome. |
+| `GET /setup/integrations/:id/tools` | Lists discovered tools, read/write annotation hints, schema diagnostics, and `Deny`/`Ask`/`Allow` controls. |
+| `POST /setup/integrations/:id/tools/permission` | Updates a single tool's permission (`deny`, `ask`, `allow`). Setting `deny` cancels pending invocations. |
+| `POST /setup/integrations/:id/refresh` | Refreshes remote tool catalog (resets `allow` → `ask` on material schema/identity changes; preserves `deny`). |
+| `GET` / `POST /setup/integrations/:id/reconnect` | Re-runs auth selection / OAuth / token setup without affecting device credentials. |
+| `GET` / `POST /setup/integrations/:id/disable` · `POST /setup/integrations/:id/enable` | Disables (suppresses tools) or re-enables a connection. |
+| `GET` / `POST /setup/integrations/:id/delete` | Confirms and deletes a connection (best-effort RFC 7009 token revocation). |
+| `GET /setup/integrations/profiles` · `GET` / `POST /setup/integrations/profiles/new` · `GET` / `POST /setup/integrations/profiles/:profileId` · `POST /setup/integrations/profiles/:profileId/delete` | Manage reusable per-user OAuth profiles (`client_id` masked; `client_secret` never re-displayed; deleting a profile is `POST`-only and revokes/detaches dependent grants). |
 
-### 3.3 HTTP API Contract
+#### Watch API (`/v1/*`, `Authorization: Bearer <device_token>`)
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /v1/capture` | Accepts `multipart/form-data` (`audio` ≤ 2 MB in `audio/mp4`, `audio/m4a`, `audio/aac`, `audio/ogg`, plus `recorded_at`, `timezone`, `client_capture_id`, optional `previous_client_capture_id`) or `application/json` (`transcript` + same metadata). Requires `Idempotency-Key === client_capture_id`. Supports `X-Approval-Id` + `X-Approval-Decision: allow_once \| deny`. |
+| `DELETE /v1/capture/:capture_id` | Reverts reversible MCP adapter entries in reverse order. Supports `X-Approval-Id` + `X-Approval-Decision: allow_once \| deny`. |
+| `GET /v1/conversations` | Paginated list (`limit` 1–100 default 20, optional base64url `cursor`). |
+| `GET /v1/conversations/:conversation_id` | Ordered conversation turns enriched with live KV Undo progress (`undo_available`, `remaining_count`, `total_reverted_count`). |
 
-#### `GET /health`
-* **Auth:** None.
-* **Response (`200 OK`):** `{ "status": "ok", "oauth_configured": boolean, "keep_configured": boolean }` (checks presence of OAuth tokens and `KEEP_BRIDGE_URL` without exposing secrets or token values).
+Removed legacy routes: `/setup/google/connect`, `/setup/google/callback`, `/admin/keys`, `/auth/login`, `/auth/callback`.
 
-#### `POST /v1/capture`
-Accepts either **raw audio** (`multipart/form-data`, primary watch path) or **text** (`application/json`, for testing/fallback).
+### 3.4 Capture, Permission, Approval, Reconnect & Undo Contracts
 
-* **Headers:**
-  * `Authorization: Bearer <DEVICE_TOKEN>`
-  * `Idempotency-Key: <uuid>` (matches `client_capture_id`)
-* **Request (`multipart/form-data`):**
-  * `audio`: Binary file (`audio/mp4`, `audio/m4a`, `audio/aac`, or `audio/ogg`). Max size: **2 MB** (reject larger with `413 Payload Too Large`).
-  * `recorded_at`: ISO-8601 timestamp with timezone offset (e.g., `2026-12-15T17:33:00-05:00`). Required.
-  * `timezone`: IANA timezone string (e.g., `America/New_York`). Required.
-  * `client_capture_id`: UUID string generated on the watch. Required.
-* **Request (`application/json` alternative):**
-  ```json
-  {
-    "transcript": "Move my dentist appointment to Thursday at 4pm",
-    "recorded_at": "2026-12-15T17:33:00-05:00",
-    "timezone": "America/New_York",
-    "client_capture_id": "550e8400-e29b-41d4-a716-446655440000"
+#### Tool Permissions (`mcp_connection_tools.permission`)
+New tools default to `ask`. Material changes to tool identity, schema, or behavior reset `allow` → `ask` and invalidate pending approvals; explicit `deny` is preserved across revisions.
+
+| Policy | Exposed to Gemini | Runtime enforcement |
+| :--- | :--- | :--- |
+| `deny` | Hidden | Rejected with `403 tool_denied` even for cached model calls; cancels pending invocations. |
+| `ask` | Visible | Creates a `pending_approval` row bound to exact connection, grant, catalog revision, tool, `material_hash`, and arguments. Requires `allow_once` or `deny` per invocation. Changing `ask` → `allow` does **not** auto-execute an existing pending prompt. |
+| `allow` | Visible | Executes immediately subject to schema validation, active grant, and any upstream server-side elicitation (`input_required` / `elicitation/create`), which is always honored independently. |
+
+#### `POST /v1/capture` Response Shape (`CaptureResponse`)
+* `capture_id`, `client_capture_id`, optional `conversation_id`, `transcript`
+* `actions`: `CaptureAction[]` (`domain`, `op`, `title`, `external_id`, optional `backend`, `detail`, `provider`, `connection_id`, `connection_name`, `reversible`, `undo_reason`)
+* Optional `mcp_actions`: `DynamicMcpExecutionSummary[]` (`invocationId`, `connectionId`, `connectionName`, `toolName`, `isReadOnly`, `isError`, `summary`, `truncated`, `undoAvailable: false`)
+* `undo_available`: `"available" | "partial" | "unavailable"`
+* `irreversible_count`, `confirmed_action_count`
+* `outcome`: `"answer" | "completed" | "partial" | "failed" | "unknown" | "no_changes"`
+* Optional `answer`, `search_used`, `search_source_count`, live-only `search_suggestions_html` (never persisted to D1/KV)
+* Optional error metadata: `error`, `message`, `connection_id`, `connection_name`, `tool_name`
+* `display_summary` (≤ 48 chars), `display_subtitle` (≤ 32 chars)
+
+#### Approval Prompt (`409 approval_required`)
+```json
+{
+  "error": "approval_required",
+  "display_summary": "Team Notes approval needed",
+  "approval": {
+    "id": "<uuid>",
+    "kind": "mcp_tool",
+    "source": "local_permission",
+    "service": "Team Notes",
+    "connection_id": "<id>",
+    "connection_name": "Team Notes",
+    "tool": "send_note",
+    "action_label": "Send note",
+    "message": "...",
+    "question": "...",
+    "arguments_preview": "...",
+    "redacted_arguments": {},
+    "allow_once": true
   }
-  ```
-* **Idempotency Behavior:**
-  * Check KV key `idem:<userId>:<client_capture_id>`. If found, return the cached JSON response with `200 OK` immediately without re-calling Gemini or mutating sinks.
-* **Response (`201 Created`):**
-  ```json
-  {
-    "capture_id": "cap_01J...",
-    "client_capture_id": "550e8400-e29b-41d4-a716-446655440000",
-    "transcript": "Move my dentist appointment to Thursday at 4pm",
-    "actions": [
-      {
-        "domain": "calendar",
-        "op": "update",
-        "title": "Dentist",
-        "external_id": "evt_123",
-        "detail": "Thu 4:00 PM"
-      }
-    ],
-    "display_summary": "Updated: Dentist",
-    "display_subtitle": "Thu 4:00 PM · Calendar"
-  }
-  ```
-* **Error Responses:**
-  * `400 Bad Request`: Missing fields, invalid audio MIME type, or empty/unintelligible speech (`{ "error": "empty_transcript", "display_summary": "No speech detected" }`).
-  * `401 Unauthorized`: Invalid or missing bearer token.
-  * `404 Not Found`: Target item for modify/delete could not be found (`{ "error": "target_not_found", "display_summary": "Item not found" }`).
-  * `409 Conflict` with `ambiguous_target` means there are multiple matches. `approval_required` means Google paused the action for review. `write_outcome_unknown` means a write may have reached Google and the Worker has no confirmed response. Check the item in Google before deciding whether to issue a new capture.
-  * `403 Forbidden` with `approval_denied`, `google_policy_block`, or `google_authorization_required` means the action was declined, blocked by policy, or requires Google authorization.
-  * `413 Payload Too Large`: Audio exceeds 2 MB.
-  * `502 Bad Gateway`: Upstream Gemini, Google API, or Keep Bridge failure (retryable by watch `WorkManager`).
+}
+```
+Google adapter server-side elicitation returns the same structure with `source: "server_elicitation"`. Clients replay the **exact original request** adding `X-Approval-Id: <approval.id>` and `X-Approval-Decision: allow_once | deny` (never modified arguments).
 
-#### `DELETE /v1/capture/:capture_id` (Snapshot-Based Undo)
-* **Headers:** `Authorization: Bearer <DEVICE_TOKEN>`
-* **Behavior:** Reads KV key `undo:<userId>:<capture_id>`, iterates over the stored reversible action log in **reverse order**, and rolls back each mutation:
-  * `op: "create"` → Deletes the created Task, Event, or trashes the Keep Note.
-  * `op: "update"` restores the changed fields from the pre-mutation snapshot, including the previous Task schedule or Calendar reminder settings.
-  * `op: "delete"` uses Tasks MCP `undelete_task` on the original ID where Google supports restoration. Calendar MCP recreates the event from supported snapshot fields, meaning it gets a new event ID and Google-managed metadata can differ. Keep untrashes its saved note.
-  * Records with `backend: "mcp"` use the MCP ID and tool. Existing REST records without a backend still go to their original APIs.
-* **Response (`200 OK`):**
-  ```json
-  {
-    "capture_id": "cap_01J...",
-    "undone": true,
-    "reverted_count": 2
-  }
-  ```
-* **Idempotency:** Calling `DELETE` twice on the same `capture_id` returns `200 OK` with `undone: true`. Missing/expired ID (or another user's `capture_id`) returns `404 Not Found`.
+#### Key Error Status Codes
+* `400`: `invalid_request`, `empty_transcript`, `invalid_arguments`
+* `401`: `unauthorized` (invalid/revoked watch bearer token)
+* `403`: `approval_denied`, `google_policy_block`, `google_authorization_required`, `connection_authorization_required`, `connection_disabled`, `authorization_changed`, `tool_denied`
+* `404`: `target_not_found`, `context_not_found`, `not_found`
+* `409`: `ambiguous_target`, `no_integrations`, `approval_required`, `approval_unavailable`, `approval_invalidated`, `write_outcome_unknown`, `capture_cancelled`, `undo_unavailable`, `stale_capture`, `search_mixed_unavailable`, `search_replay_unavailable`
+* `410`: `legacy_integration_removed` (removed Keep or legacy Google REST Undo entries)
+* `413`: `payload_too_large` (> 2 MB audio)
+* `502`: `upstream_error`, `connection_unavailable`, `tool_unavailable`, `request_rejected`, `google_request_rejected`, `answer_unavailable`, `search_attribution_unavailable`
 
----
+#### `DELETE /v1/capture/:capture_id` (`UndoResponse`)
+* Returns `{ capture_id, undone, reverted_count, undo_available, partial, irreversible_count, reversible_count, remaining_count, total_reverted_count, message? }`.
+* **Reversible-only:** reverts Tasks/Calendar MCP entries in reverse order (strictly bound to original `userId`, `connection_id`, and `grant_id` or proven refresh rotation lineage in `mcp_grant_rotations`).
+* **Irreversible-only:** returns `undone: false`, `reverted_count: 0`, `partial: false`, `undo_available: "unavailable"` (never claims undone).
+* **Mixed reversible + irreversible:** reverts only reversible entries and returns `undone: false`, `partial: true`, `undo_available: "unavailable"`, `message: "Some actions cannot be undone"`.
+* **Deleted/disabled/disconnected/changed connection:** fails explicitly (`409 undo_unavailable`, `403 connection_disabled`, or `403 connection_authorization_required`) and never dispatches Undo against a different account or replacement connection.
+* **Legacy Keep / REST Undo entries:** return `410 legacy_integration_removed` with zero outbound HTTP calls.
 
-#### Approval and retries
+### 3.5 D1 Schema (`migrations/0001`–`0006`) & KV Key Schema
 
-When Google asks for form approval, the Worker returns `409 approval_required` with `display_summary: "Google approval needed"` and an `approval` object containing `id`, `service`, `tool`, `message`, `question` and `allow_once`. The Google continuation stays in KV and is bound to the original call, meaning the client sends a decision without sending tool arguments. After showing the prompt, submit the **same request** with `X-Approval-Id: <approval.id>` and `X-Approval-Decision: allow_once`. Send `deny` to decline. If Google requests another decision, use the new ID. Pending Undo also includes `undone: false`. If earlier actions in a capture already completed, the pending response includes their `actions` and `capture_id`. Calling Undo on that ID cancels the uncompleted part and reverses the confirmed actions. [Google approval protocol](https://developers.google.com/workspace/guides/mcp-elicitation)
+#### D1 Migrations
+| Migration | Tables & key indexes |
+| :--- | :--- |
+| `0001_setup_auth.sql` | `users`, `sessions`, `oauth_transactions` (`idx_sessions_user_id`, `idx_sessions_expires_at`, `idx_oauth_transactions_expires_at`) |
+| `0002_watch_pairing.sql` | `devices`, `pairing_attempts`, `rate_limits` (`idx_devices_user_id`, `idx_devices_token_hash`, `idx_pairing_attempts_expires_at`) |
+| `0003_conversations.sql` | `conversations`, `conversation_turns`, `deleted_conversation_captures` (`idx_conversations_owner_updated`, `idx_turns_conversation`) |
+| `0004_mcp_integrations.sql` | `oauth_profiles`, `mcp_connections`, `mcp_connection_secrets`, `mcp_oauth_transactions`, `mcp_connection_tools` (per-user FKs, `CHECK` constraints on `auth_mode`, `status`, `permission`, `kind`) |
+| `0005_mcp_execution_journal.sql` | `mcp_execution_invocations` (`UNIQUE(user_id, client_capture_id, step_key)`, unique partial `idx_mcp_exec_approval_id`, `idx_mcp_exec_user_conn_tool_status`, `idx_mcp_exec_user_capture`) |
+| `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
 
-Retries reuse saved Gemini responses and confirmed MCP results. If a write was sent and its response was lost, the Worker reports `write_outcome_unknown` without resending it. The KV journal and isolate-local guard preserve replay behavior, and KV's eventual consistency leaves a race between separate isolates that receive simultaneous requests for the same capture.
-
-### 3.4 Gemini API Function Calling & Bounded Agentic Loop
-
-Call `POST https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent` with header `x-goog-api-key: ${env.GEMINI_API_KEY}`, passing `tools: [{ functionDeclarations: [...] }]` and `temperature: 0.1`.
-
-#### Complete Tool Matrix (12 Tools)
-
-The Worker hosts the official Google MCP connections at `https://tasksmcp.googleapis.com/mcp/v1` and `https://calendarmcp.googleapis.com/mcp/v1`. It discovers and caches each server's advertised tools and schemas with `tools/list`, then invokes mapped operations with `tools/call` over stateless Streamable HTTP. The client sends the user's OAuth bearer, JSON content type, JSON/SSE accept header, language, protocol version, and form elicitation capability. The HTTP `Mcp-Method` header mirrors the JSON-RPC method, and `Mcp-Name` mirrors the tool name on `tools/call`, including approval replays. It reads JSON and SSE replies and checks the JSON-RPC ID, result, and errors. Gemini sees the fixed commands below, meaning a newly advertised Google tool requires an explicit Worker mapping before Gemini can use it. [Google tool reference](https://developers.google.com/workspace/guides/mcp-server-tools) · [Google transport and elicitation](https://developers.google.com/workspace/guides/mcp-elicitation)
-
-1. **Google Tasks**
-   * `list_tasks(list_name?, query?, include_completed?)` maps to `list_task_lists` when a named list is needed and `list_tasks` for paginated lookup.
-   * `create_task(title, scheduled_iso?, due_iso?, notes?, list_name?)` maps to `create_task`. A timed Task sends `scheduledDate` (`YYYY-MM-DD`), `scheduledTime` (`HH:MM:SS`), and the IANA `timeZone`. A day-only schedule omits the time on creation. A request such as "due by Friday" sets the separate `deadlineDate` field. [Tasks create schema](https://developers.google.com/workspace/tasks/reference/mcp/tools_list/create_task)
-   * `update_task(task_id, list_id, title?, scheduled_iso?, due_iso?, notes?, status?)` reads `get_task` for the snapshot and runs `update_task` or the status tools `complete_task` and `uncomplete_task`.
-   * `delete_task(task_id, list_id)` snapshots via `get_task` and deletes a single item with `delete_task`. Google can restore a deleted item with `undelete_task` where supported. [Tasks restore schema](https://developers.google.com/workspace/tasks/reference/mcp/tools_list/undelete_task)
-2. **Google Calendar**
-   * `list_events(time_min_iso?, time_max_iso?, query?, calendar_id?)` maps to `list_events` and defaults to `[recorded_at - 1d, recorded_at + 14d]` and `primary`.
-   * `create_event(summary, start_iso, end_iso?, all_day?, location?, description?, calendar_id?, popup_reminder_minutes?)` sends local `startTime` and `endTime` with the capture's IANA `timeZone`. Timed events default to a 30-minute duration. All-day events have an exclusive end date. Explicit popup reminders send `useDefaultReminders: false` and `overrideReminders: [{ "method": "popup", "minutes": N }]`, including `0` for the event start. [Calendar create schema](https://developers.google.com/workspace/calendar/api/v3/reference/mcp/tools_list/create_event)
-   * `update_event(event_id, calendar_id?, summary?, start_iso?, end_iso?, all_day?, location?, description?, popup_reminder_minutes?, use_default_reminders?)` snapshots with `get_event`, then calls `update_event` for requested changes. If Undo restores a reminder override, it sends the original list. If the event used calendar defaults, Undo restores that setting. [Calendar update schema](https://developers.google.com/workspace/calendar/api/v3/reference/mcp/tools_list/update_event)
-   * `delete_event(event_id, calendar_id?)` snapshots with `get_event` before `delete_event`.
-3. **Google Keep (via Keep Adapter / Sidecar)**
-   * `search_notes(query, labels?, include_archived?)` — Caps at top 5 matches.
-   * `create_note(title, body?, list_items?, labels?)`
-   * `update_note(note_id, title?, replace_body?, append_text?, add_list_items?, remove_list_items?, check_list_items?)` — Granular list/body operations prevent overwriting untouched items; snapshots prior note before mutating.
-   * `delete_note(note_id)` — Soft delete (`POST /notes/:id/trash`) so Undo can untrash it.
-
-#### Execution Loop & Safety Guardrails
-1. **Bounded Tool-Call Loop (Max 3 Turns):** Turn 1 sends audio/text + `recorded_at`; Worker executes tool calls in order so each approval can pause the request and feeds `functionResponse` parts back up to a hard cap of 3 Gemini calls.
-2. **Routing Rules:**
-   * **Calendar Event vs. Task:** Specific time block, appointment, or commitment → `create_event`; action item or reminder → `create_task`.
-   * **Note vs. Task:** Reference info, ideas, or multi-item lists without a deadline → `create_note`.
-   * **Multi-Tool Utterances:** Emit all needed tool calls in one turn; Worker executes them in order and bundles all confirmed `UndoEntry` records under one `capture_id`.
-3. **Read Before Mutate & Ambiguity Guardrail:**
-   * Always resolve IDs via `list_*` / `search_notes` before `update_*` / `delete_*`.
-   * 0 matches → `404 target_not_found`. 2+ ambiguous matches on destructive/ambiguous ops → `409 ambiguous_target` without mutating.
-4. **Relative time:** The Worker gives Gemini the original capture instant, local wall clock, and time zone. It resolves `today`, `tomorrow`, `yesterday` and elapsed `+Nm` arguments from that instant, including after delayed upload. Gemini interprets other phrases such as "next Thursday" using the same local anchor. The Worker uses IANA zone rules at the target date and preserves elapsed Calendar duration across a DST transition. Local wall times in a spring-forward gap fail before a write. Ambiguous wall times use the first occurrence when a specific offset is absent.
-5. **Watch Display Formatting:** `display_summary` (<= 48 chars) and `display_subtitle` (<= 32 chars).
-
----
-
-### 3.5 KV Key Schema (Per-User Namespaced)
-
-D1 (`0001_setup_auth.sql`, `0002_watch_pairing.sql`) holds user mappings, browser sessions, OAuth transactions, pairing attempts, rate limits, and device credential hashes; `cache:google:oidc:jwks` caches Google OIDC public keys in KV (`3600s` TTL).
-
+#### KV Key Schema (`PIPELINE_KV`)
 | Key Pattern | Value | TTL |
 | :--- | :--- | :--- |
-| `oauth:google:refresh_token:<userId>` | Raw refresh token string | None (persistent) |
-| `oauth:google:access_token:<userId>` | Short-lived access token | `expires_in - 120s` |
-| `cache:gtasks:mcp:lists:<userId>` | MCP list IDs and titles with `backend: "mcp"` | `900s` (15 min) |
-| `cache:google-mcp:tools:<service>:<userId>` | Discovered Google MCP schemas | `900s` (15 min) |
-| `work:idem:<userId>:<client_capture_id>:*` and `work:undo:<userId>:<capture_id>:*` | Request fingerprint, Gemini/tool results, write attempts and approval continuations | `86400s` (24h) |
-| `capture:pending:<userId>:<capture_id>` | Capture key used to stop a pending capture on partial Undo | `86400s` (24h) |
-| `idem:<userId>:<client_capture_id>` | Serialized `201` JSON response | `86400s` (24h) |
-| `undo:<userId>:<capture_id>` | JSON array of `UndoEntry` snapshots | `86400s` (24h) |
-
----
+| `cache:google:oidc:jwks` | Google OIDC public JWKS | `300s` |
+| `cache:gtasks:mcp:lists:<userId>:<connectionId>:<grantId>` | Cached Google Task list IDs/titles (`backend: "mcp"`) | `900s` |
+| `idem:<userId>:<client_capture_id>` | Serialized capture response (omitted for `search_used`) | `86400s` |
+| `context:<userId>:<client_capture_id>` | Short-lived follow-up turns (backup when D1 history unavailable) | `86400s` |
+| `work:idem:<userId>:<client_capture_id>:*` / `work:undo:<userId>:<capture_id>:*` | Capture/Undo journal memos & `contractVersion: 1` guard | `86400s` |
+| `capture:pending:<userId>:<capture_id>` | Pending capture lock key for partial Undo cancellation | `86400s` |
+| `undo:<userId>:<capture_id>` | Serialized `UndoEntry[]` snapshots | `86400s` |
+| `undo-meta:<userId>:<capture_id>` | `{ irreversible_count }` for Undo summary | `86400s` |
 
 ### 3.6 Worker Directory Structure
-
 ```text
 worker/
 ├── wrangler.toml
@@ -237,350 +236,133 @@ worker/
 ├── vitest.config.ts
 ├── .dev.vars.example
 ├── migrations/
-│   ├── 0001_setup_auth.sql   # users, sessions, oauth_transactions
-│   └── 0002_watch_pairing.sql# devices, pairing_attempts, rate_limits
+│   ├── 0001_setup_auth.sql
+│   ├── 0002_watch_pairing.sql
+│   ├── 0003_conversations.sql
+│   ├── 0004_mcp_integrations.sql
+│   ├── 0005_mcp_execution_journal.sql
+│   └── 0006_grant_rotation_lineage.sql
 └── src/
-    ├── types/
-    │   ├── env.ts            # Env bindings, ErrorCode, ApiErrorResponse
-    │   ├── auth.ts           # Google token response type
-    │   ├── capture.ts        # CaptureJsonRequest, CaptureResponse, UndoResponse, HealthResponse
-    │   ├── sinks.ts          # Task/Event/Keep item & snapshot types, UndoEntry, 12 tool I/O types
-    │   ├── sinks.ts          # Task/Event/Keep item & snapshot types, UndoEntry, 12 tool I/O types
-    │   ├── gemini.ts         # Gemini FunctionDeclaration, Content, GenerateRequest/Response
-    │   ├── setup.ts          # /setup view models, D1 session/user/OAuth tx types, OIDC claims
-    │   └── pairing.ts        # /pairing/start & /pairing/poll contracts, D1 device/attempt rows
-    ├── utils/
-    │   ├── base64.ts         # Chunk-safe ArrayBuffer -> base64 (8 KB chunks, avoids stack overflow)
-    │   ├── format.ts         # Watch display_summary (<=48 chars) & display_subtitle (<=32 chars)
-    │   └── http.ts           # Shared fetchJson + UpstreamError helper
-    ├── sinks/
-    │   ├── googleTasks.ts    # list/create/update/delete + snapshot & list cache
-    │   ├── googleCalendar.ts # list/create/update/delete + snapshot
-    │   └── googleKeep.ts     # Keep HTTP bridge client (search/create/update/trash/untrash)
-    ├── auth.ts               # Device token hashing, Bearer middleware, OAuth & token refresh
-    ├── db.ts                 # Primary-pinned D1 queries & atomic batch transactions
-    ├── oidc.ts               # Google OIDC ID token signature & nonce verification
-    ├── setup.ts              # /setup portal, Google sign-in/consent & device management
-    ├── pairing.ts            # /pairing/start & /pairing/poll handlers + encrypted delivery
-    ├── tools.ts              # All 12 Gemini FunctionDeclaration schemas & system prompt
-    ├── agent.ts              # Bounded 3-turn Gemini loop and fixed command dispatch
-    ├── mcp.ts                # Google MCP transport, discovery, approvals, and checkpoints
-    ├── undo.ts               # Reverse-order snapshot Undo executor
-    └── index.ts              # Hono router, /health, /pairing/*, /setup/*, /v1/*
+    ├── types/                 # All shared/domain types (`type` over `interface`)
+    ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, time.ts
+    ├── integrations/          # crypto.ts, helpers.ts, registry.ts, oauth.ts, authLifecycle.ts, schema.ts, journal.ts, dispatcher.ts, routes.ts
+    ├── sinks/                 # googleAdapter.ts, googleTasks.ts, googleCalendar.ts
+    ├── ui/                    # layout.ts, styles.ts, setupView.ts, historyView.ts, integrationsView.ts
+    ├── auth.ts                # timingSafeEqual, sha256Hex, requireWatchAuth, minimal /health
+    ├── db.ts                  # primaryD1(), users/sessions/oauth_tx/devices/pairing/rate_limits
+    ├── oidc.ts                # Google OIDC token exchange & verification
+    ├── pairing.ts             # /pairing/start & /pairing/poll + encrypted delivery
+    ├── setup.ts               # /setup, /setup/signin, /setup/callback, /setup/history, device management
+    ├── history.ts             # Shared D1 conversation storage & tombstones
+    ├── history-routes.ts      # /v1/conversations routes
+    ├── mcpClient.ts           # @modelcontextprotocol/client@2.6.0 wrapper
+    ├── mcp.ts                 # KV Journal + Google elicitation/approval helpers
+    ├── tools.ts               # Google adapter Gemini declarations & system prompt
+    ├── agent.ts               # Bounded 3-turn Gemini loop & adapter/dynamic dispatch
+    ├── undo.ts                # Reverse-order snapshot Undo executor with partial/legacy handling
+    └── index.ts               # Hono router
 ```
 
 ---
 
 ## 4. Part 2: Wear OS App (`wear-app/`)
 
-### 4.1 Platform & Hardware Specs
-* **Device:** Samsung Galaxy Watch Ultra (Wear OS 5+, circular 480×480 AMOLED display, Wi-Fi / Bluetooth only).
-* **SDK Targets:** `minSdk = 30`, `targetSdk = 34`, `compileSdk = 35`.
-* **Language & UI:** Kotlin, Jetpack Compose for Wear OS, Coroutines, `OkHttp`, `WorkManager`, `Room` (offline queue metadata).
-* **Permissions:** `RECORD_AUDIO`, `INTERNET`, `ACCESS_NETWORK_STATE`, `VIBRATE`, `POST_NOTIFICATIONS`.
+* **Targets:** `minSdk = 30`, `targetSdk = 34`, `compileSdk = 35` · Kotlin + Jetpack Compose for Wear OS · OkHttp · WorkManager · Room (`wearos_harness.db`, **version 4**) · Android Keystore encrypted device credential storage (`KeystoreDeviceCredentialStore`).
+* **Configuration:** Only `WORKER_BASE_URL` in gitignored root `local.properties` (copied from `local.properties.example`). Never embed API keys in the APK.
 
-### 4.2 Entry Points (Zero-Friction Launch)
-1. **Primary Hardware Trigger:** Map **Settings → Buttons and gestures → Home button → Double press** to `CaptureActivity` (the orange Quick Button is restricted by Samsung).
-2. **Watch Face Complication:** `SuspendingComplicationDataSourceService` launching `CaptureActivity`.
-3. **Optional Tile (`TileService`):** Single circular Mic action button + 1-line status subtitle (`"X queued offline"` or last `display_summary`).
+### 4.1 Room Schema (`wearos_harness.db`, version `4`)
+* **`pending_captures` (`PendingCaptureEntity`):**
+  * `clientCaptureId` (PK), `audioFilePath`, `mimeType`, `recordedAtIso`, `timezone`, `ownerUserId`, `status`, `lastError`, `previousClientCaptureId` (migration `1→2`), `createdAtEpochMs`, `connectionId` + `connectionName` (migration `3→4`).
+  * Index on `(ownerUserId, status)`.
+  * `CaptureSyncStatus`: `QUEUED`, `PAUSED_AUTH`, `PAUSED_GOOGLE_AUTH`, `APPROVAL_REQUIRED`, `UNKNOWN_OUTCOME`, `FAILED_PERMANENT`.
+* **`unread_answers` (`UnreadAnswerEntity`, migration `2→3`):**
+  * Composite PK `(ownerUserId, clientCaptureId)`, `conversationId`, `isRead`.
 
-### 4.3 Audio Recording Spec
-`MediaRecorder` writing to `context.filesDir/captures/<client_capture_id>.m4a`:
-* **Format / Encoder:** `MPEG_4` (`.m4a`, `audio/mp4`) · `AAC` · `16000` Hz · `1` (Mono) · `32000` bps · `60_000` ms max.
-* **Auto-Start & Stop:** Starts recording on launch with short haptic pulse; tap anywhere to send, bottom `Cancel` chip to discard, or optional 2,000 ms silence auto-stop.
-
-### 4.4 UI State Machine (`CaptureActivity`)
-| State | Visuals (Dark AMOLED) | Haptic & Behavior |
-| :--- | :--- | :--- |
-| `LINK_REQUIRED` | **Link watch**, followed by the setup page address and pairing code | Wait for browser approval and offer a fresh code if the attempt expires. Open this screen again if the Worker rejects the saved credential. |
-| `RECORDING` | Pulsing mic ring + elapsed timer + `"Tap to send"` + `Cancel` chip. | Short buzz on start; `FLAG_KEEP_SCREEN_ON`. |
-| `UPLOADING` | Circular progress indicator + `"Working..."`. | Immediate `OkHttp` upload (20s connect/read timeout to allow up to 3 tool turns). |
-| `CONFIRMED` | Green check + `display_summary` + `display_subtitle` + **Undo** chip. | Double-tick haptic; 4s countdown ring; auto-`finish()`. |
-| `UNDOING` | Spinner + `"Undoing..."`. | Calls `DELETE /v1/capture/:capture_id`. Shows `"Undone"` for 1.2s after `undone: true`. |
-| `APPROVAL_REQUIRED` (watch follow-up) | Show Google's preview, question, and review choices. | Resume with the same capture or Undo request and the chosen decision. Older clients can display the Worker's `display_summary` through their error path. |
-| `QUEUED_OFFLINE` | Cloud-off icon + `"Saved offline"` + `"Will sync automatically"`. | Single buzz; auto-`finish()` after 2.0s. |
-| `ERROR` | Red icon + server `display_summary` (`"No speech detected"`, `"Item not found"`, `"Multiple matches found"`) + **Close** button. | Triple-buzz on error. Network/5xx errors fall through to `QUEUED_OFFLINE`. |
-
-### 4.5 Offline Queue & `WorkManager` Sync
-* Persist every recording to Room (`PendingCaptureEntity` with `recordedAtIso` captured at **recording start**) before attempting upload.
-* Foreground upload if `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; otherwise enqueue `UploadCaptureWorker` (`NetworkType.CONNECTED`, 15s exponential backoff).
-* Treat invalid input and unmatched targets as permanent errors. An approval-aware client retains the original capture for `409 approval_required` and waits for the user's decision. For `write_outcome_unknown`, surface the need to check Google before starting a new capture.
-* On device `401`, pause uploads and prompt the user to link the watch again. Resume queued captures only when the watch links to the same account that recorded them. For `google_authorization_required`, direct the user to **Reconnect Google** on the setup page.
-
-### 4.6 Watch Configuration & Sideloading
-* Configure **only** `WORKER_BASE_URL` in gitignored `local.properties` at the repository root (copied from `local.properties.example`; never bake a watch API key into the APK). At runtime, the watch calls `/pairing/start` and stores the paired `device_token` in app-private storage encrypted with a key held in Android Keystore. The same APK can link again after revocation or reinstall. [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
-* Sideload over Wireless Debugging (`adb pair` / `adb connect` / `./gradlew :wear-app:installDebug`).
+### 4.2 UI States & Offline Behavior (`CaptureState`)
+* Core capture & history states: `LinkRequired`, `Ready` (with unread dot & paused auth count), `Recording` (fresh or follow-up), `Uploading`, `Answer` (with optional search globe + count, Back, mic follow-up, optional Undo on mixed answers), `HistoryLoading`, `HistoryList`, `HistoryUnavailable`, `ConversationUnavailable`, `QueuedOffline`, `Undoing`, `Undone`, `Error`.
+* Wave 11 generic integration states (`WEAR-007`):
+  * `ApprovalRequired`: shows provider/connection name, action label, optional server elicitation detail, redacted `arguments_preview`, and `Allow once` / `Deny`.
+  * `Declined`: shows provider-specific declined label plus any earlier completed actions and partial Undo option.
+  * `ReconnectIntegration` / `ReconnectGoogle`: provider-specific reconnect prompt pointing to `/setup`, pausing queued retries until reconnected.
+  * `NoIntegrations`: directs the user to connect a service in browser setup.
+  * `Confirmed`: differentiates reversible (4s auto-dismiss with Undo), irreversible (no Undo button), and mixed reversible + irreversible actions (stays open with targeted Undo hint/button).
+  * `PartialUndo`: explicitly shows what was reverted and what remains irreversible.
+  * `UnknownOutcome`: warns the user to check the integration before retrying (never silently resends writes).
 
 ---
 
-## 5. Agent Implementation & Verification Plan
+## 5. Verification Strategy
 
-### Milestone 1: Cloudflare Worker (`worker/`) + Keep Bridge
-* **Deliverables:** Working Worker with `PIPELINE_KV` bound, multi-user API key provisioning, Google OAuth (`tasks` + `calendar.events`), Keep Bridge adapter, and full mocked unit + E2E test suites.
-* **Acceptance Tests:**
-  1. `GET /health` returns `{ "status": "ok", "oauth_configured": true, "keep_configured": true }`.
-  2. **Create across all 3 domains:** Single compound utterance creates a Google Task, Calendar Event, and Keep Note (`201`).
-  3. **Modify (Lookup → Mutate):** Moves a Calendar event preserving untouched fields; appends to a Keep checklist without overwriting existing items.
-  4. **Delete + Ambiguity Guardrail:** Unique delete succeeds; 0 matches returns `404`; 2+ matches returns `409` without mutating.
-  5. **Snapshot Undo:** `DELETE /v1/capture/:capture_id` reverts creates, updates, and deletes in reverse order.
-  6. **Idempotency & Isolation:** Re-sending `client_capture_id` returns cached `200` without duplicating mutations; users cannot access or undo another user's captures.
-  7. **MCP timing and approval:** Mock delayed uploads around midnight UTC and DST, timed Tasks, Calendar popups, capture and Undo approvals, and retry using stored checkpoints within the KV retention window.
+* **Automated local suite (zero live external calls):**
+  * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked KV/`fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/e2e/legacyUndo.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
+  * `wear-app/`: `:wear-app:testDebugUnitTest :wear-app:assembleDebug` (JUnit + MockWebServer).
+* **Separate manual live checks:** live Google Tasks/Calendar MCP, live non-Google HTTPS MCP server, deployed Worker egress check, and physical Galaxy Watch Ultra verification. See [Section 7.5](#75-pending-manual-live-checks).
 
-### Milestone 2: Wear OS App (`wear-app/`)
-* **Deliverables:** Installable APK pointing at the deployed Worker, with runtime watch pairing and relinking through the setup page.
-* **Acceptance Tests:**
-  1. **Online CRUD flow:** Double-press Home → speak create/modify command → tap screen → confirmation card appears → change reflected in Tasks / Calendar / Keep.
-  2. **Undo flow:** Tap **Undo** → created item removed or modified/deleted item restored.
-  3. **Error display:** Delete non-existent item → watch shows `"Item not found"` cleanly without retrying.
-  4. **Offline flow:** Airplane Mode → speak *"Remind me in 2 hours to stretch"* → `"Saved offline"` → reconnect 10 min later → the Worker resolves time relative to `recorded_at` and `timezone`, syncs, and leaves 0 `.m4a` files.
-  5. **Pairing and recovery:** Link a fresh install, capture and undo, revoke the watch from the page, then link it again using the same APK. Verify that the revoked key cannot make new requests, a second watch keeps working, and queued recordings cannot move to another account.
+---
 
-### Planned account and pairing work
+## 6. Per-User Google MCP OAuth Profile Setup
 
-Implement the setup page and Google account connection, then the Worker pairing endpoints and Wear OS link screen. Verify with the owner's live Google account and two isolated accounts in automated tests. See [implementation tickets](tickets.md#wave-9--web-setup-and-watch-pairing).
+Google Tasks and Calendar are configured **per user** in `/setup/integrations` using the same flow as other OAuth MCP servers (deployment-wide Google Tasks/Calendar consent routes are removed).
 
-## 6. Google setup and Postman verification
+1. **Google Cloud Console (integration project):**
+   * Enable **Tasks MCP API** (`tasksmcp.googleapis.com`), **Calendar MCP API** (`calendarmcp.googleapis.com`), and **Google Calendar API** (`calendar-json.googleapis.com`).
+   * Under **Google Auth Platform → Clients**, create or configure a **Web application** client with **Use this client for an AI-powered agent** enabled. (Keep this separate from the Worker's Google **sign-in** OAuth client.)
+   * Add Authorized redirect URI: `http://localhost:8787/setup/integrations/oauth/callback` (and `https://<worker-domain>/setup/integrations/oauth/callback` for production).
+   * Configure scopes under **Data Access**: `https://www.googleapis.com/auth/tasks` and `https://www.googleapis.com/auth/calendar.events`.
+2. **Create a reusable OAuth profile in the browser portal:**
+   * Open `/setup/integrations/profiles/new`, enter a label, issuer `https://accounts.google.com`, your Google Cloud client ID, and client secret. Credentials are encrypted in D1 and masked after saving.
+3. **Add Google Tasks / Calendar MCP servers:**
+   * Open `/setup/integrations/new`:
+     * Google Tasks: `https://tasksmcp.googleapis.com/mcp/v1` (scope `https://www.googleapis.com/auth/tasks`)
+     * Google Calendar: `https://calendarmcp.googleapis.com/mcp/v1` (scope `https://www.googleapis.com/auth/calendar.events`)
+   * Choose **OAuth 2.0**, supply issuer/endpoints (`https://accounts.google.com`, `https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`) if metadata discovery is incomplete, select the saved OAuth profile, and complete consent. The Worker's `augmentGoogleAuthorizationUrl()` adds both `access_type=offline` and `prompt=consent` automatically when missing on Google authorization URLs.
+4. **Review tool permissions:** Newly discovered tools default to **Ask**. Explicitly choose **Allow** for read/write tools you want executed without a watch prompt, or **Deny** to hide and block them.
+5. **Non-Google MCP servers:**
+   * **Static token / API key:** Enter the HTTPS endpoint, choose **Token / API key**, supply `Authorization` (Bearer) or a validated custom header.
+   * **OAuth 2.0 (CIMD / DCR / manual):** Enter the HTTPS endpoint, choose **Auto-detect** or **OAuth 2.0**; the Worker prefers CIMD (`/oauth/client-metadata.json`), falls back to DCR when advertised, or prompts for manual/profile client credentials.
 
-Use the D1-backed setup portal to sign in, connect Google, and pair a watch before testing captures. See [Local D1 and OAuth setup](#71-local-d1--oauth-setup).
+---
 
-### Google Cloud Console
+## 7. Rollout and Migration
 
-1. Select the project that owns the Worker's Google OAuth client. Go to **APIs & Services → Library**, open **Tasks MCP API** (`tasksmcp.googleapis.com`), and click **Enable**. Repeat for **Calendar MCP API** (`calendarmcp.googleapis.com`) and **Google Calendar API** (`calendar-json.googleapis.com`). Keep **Google Tasks API** (`tasks.googleapis.com`) enabled if you have REST-backed Task Undo records to verify. [Tasks setup](https://developers.google.com/workspace/tasks/guides/configure-mcp-server) · [Calendar setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server)
-2. In **Google Auth Platform → Clients**, open the existing **Web application** client. Check **Use this client for an AI-powered agent** and save it if the setting can be edited. If the existing client cannot be updated, or also handles a separate non-agent app, use **Create Client → Web application**, select that setting and use the new ID and secret in the Worker.
-3. Under **Authorized redirect URIs** add `http://localhost:8787/setup/callback` and `http://localhost:8787/setup/google/callback` exactly. In **Google Auth Platform → Data Access → Add or Remove Scopes**, configure the scopes below. For an External app in Testing, add the Google account under **Audience → Test users**. Testing refresh tokens for these scopes can expire after seven days. Google's Personal mode setup is also available for a single Google account. [Tasks OAuth setup](https://developers.google.com/workspace/tasks/guides/configure-mcp-server) · [Calendar OAuth setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server)
-   * `https://www.googleapis.com/auth/tasks`
-   * `https://www.googleapis.com/auth/calendar.events`
-
-### Wrangler configuration
-
-Use `worker/.dev.vars` for the local credentials. Keep your working Gemini key. Use empty values for Keep if it is disabled.
-
-```dotenv
-GEMINI_API_KEY="<GEMINI_API_KEY>"
-GOOGLE_CLIENT_ID="<AI_AGENT_WEB_CLIENT_ID>.apps.googleusercontent.com"
-GOOGLE_CLIENT_SECRET="<AI_AGENT_WEB_CLIENT_SECRET>"
-KEEP_BRIDGE_TOKEN=""
-```
-
-Here is the local shape of `worker/wrangler.toml`. Keep the namespace ID, model, and any working Keep configuration you already have, and set the callback to the exact Google redirect URI.
-
-```toml
-name = "wearos-harness"
-main = "src/index.ts"
-compatibility_date = "2025-01-01"
-
-[[kv_namespaces]]
-binding = "PIPELINE_KV"
-id = "<EXISTING_PIPELINE_KV_NAMESPACE_ID>"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "wearos-harness"
-database_id = "<D1_DATABASE_ID>"
-migrations_dir = "migrations"
-
-[vars]
-GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_TASKS_LIST = "My Tasks"
-DEFAULT_CALENDAR_ID = "primary"
-KEEP_BRIDGE_URL = ""
-GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
-GOOGLE_CONNECT_REDIRECT_URI = "http://localhost:8787/setup/google/callback"
-```
-
-Stop the old Wrangler process with **Ctrl+C**, then restart it from `worker/` using the same persistence directory as before. This preserves D1 accounts and paired devices. If you already used `--persist-to`, pass that same path again. [Wrangler local data](https://developers.cloudflare.com/workers/development-testing/local-data/)
-
-```powershell
-cd C:\Users\Ben\Documents\wearos-harness\worker
-npm run dev -- --port 8787
-```
-
-Open `/setup` in your browser, sign in to the intended Google account, and click **Connect Google** to grant both scopes. Send `GET http://localhost:8787/health` and check `oauth_configured: true`. The health flag means that a refresh token exists in KV. Successful authenticated captures in both Google services verify that the new grant works. Keep `.dev.vars`, `.wrangler/`, and any custom persistence directory containing OAuth and device credential state out of Git. Use a local secret variable for the watch bearer in Postman.
-
-### Postman live test
-
-Sign in at `/setup` and connect Google. For Postman testing, pair a test device through `/pairing/start`, approve its code in the setup portal, and obtain its device token through `/pairing/poll`. Store the returned token as a local secret variable.
-
-Set local Postman variables `base_url = http://localhost:8787`, `watch_key = <EXISTING_WATCH_BEARER>` and `timezone = America/New_York`. Use the IANA time zone of the phone/watch you are testing if it differs. To set representatively short times, run this pre-request script once on a throwaway `GET {{base_url}}/health` request, then remove the script or leave it only on that request. It records a single anchor at the current minute. Generate a fresh pair for each new run, and keep the same values while retrying a capture or approval.
-
-```javascript
-const now = new Date(Math.floor(Date.now() / 60000) * 60000);
-pm.environment.set("recorded_at", now.toISOString());
-pm.environment.set("task_capture_id", pm.variables.replaceIn("{{$guid}}"));
-pm.environment.set("calendar_capture_id", pm.variables.replaceIn("{{$guid}}"));
-console.log("Task notification", new Date(now.getTime() + 5 * 60000).toISOString());
-console.log("Calendar popup", new Date(now.getTime() + 7 * 60000).toISOString());
-console.log("Calendar start", new Date(now.getTime() + 8 * 60000).toISOString());
-```
-
-**Task request**
-
-```http
-POST {{base_url}}/v1/capture
-Authorization: Bearer {{watch_key}}
-Content-Type: application/json
-Idempotency-Key: {{task_capture_id}}
-```
-
-```json
-{
-  "transcript": "Remind me in 5 minutes to take out the trash. Title it Postman Trash.",
-  "recorded_at": "{{recorded_at}}",
-  "timezone": "{{timezone}}",
-  "client_capture_id": "{{task_capture_id}}"
-}
-```
-
-Expect `201 Created` on first completion, with the capture ID, the echoed client capture ID, and one action like the example below. Save `capture_id` as `task_undo_id`.
-
-```json
-{
-  "capture_id": "cap_<uuid>",
-  "client_capture_id": "<task_capture_id>",
-  "transcript": "Remind me in 5 minutes to take out the trash. Title it Postman Trash.",
-  "actions": [
-    {
-      "domain": "tasks",
-      "op": "create",
-      "title": "Postman Trash",
-      "external_id": "<Google Tasks MCP ID>",
-      "backend": "mcp",
-      "detail": "<YYYY-MM-DD HH:MM IANA time zone>"
-    }
-  ],
-  "display_summary": "Postman Trash",
-  "display_subtitle": ""
-}
-```
-
-**Calendar request**
-
-```http
-POST {{base_url}}/v1/capture
-Authorization: Bearer {{watch_key}}
-Content-Type: application/json
-Idempotency-Key: {{calendar_capture_id}}
-```
-
-```json
-{
-  "transcript": "Put Postman Dinner on my calendar in 8 minutes for 30 minutes with a popup reminder 1 minute before.",
-  "recorded_at": "{{recorded_at}}",
-  "timezone": "{{timezone}}",
-  "client_capture_id": "{{calendar_capture_id}}"
-}
-```
-
-Expect `201 Created` with the same response fields, a distinct `capture_id`, and an action like this one. Save `capture_id` as `calendar_undo_id`. Display text may vary with Gemini.
-
-```json
-{
-  "domain": "calendar",
-  "op": "create",
-  "title": "Postman Dinner",
-  "external_id": "<Google Calendar event ID>",
-  "backend": "mcp",
-  "detail": "<saved event start>"
-}
-```
-
-**Approvals and retry**
-
-If either capture or Undo responds `409` with the following fields, review Google's preview before choosing. Keep the method, URL, bearer, and original capture body and idempotency key. Add `X-Approval-Id: <approval.id>` and `X-Approval-Decision: allow_once` when the response offers `allow_once: true`, or use `deny` to decline. The same capture returns `201` when Google completes it. An identical repeat after successful completion returns `200` with the cached capture and no extra write. Undo returns `200` after all reversals complete. A denial returns `403 approval_denied` and there may be a capture ID and action list if earlier commands in that capture completed.
-
-```json
-{
-  "error": "approval_required",
-  "display_summary": "Google approval needed",
-  "approval": {
-    "id": "<approval UUID>",
-    "service": "calendar",
-    "tool": "create_event",
-    "message": "<Google action preview>",
-    "question": "<Google confirmation question>",
-    "allow_once": true
-  }
-}
-```
-
-**Verify the saved items, notifications, and Undo**
-
-1. In your signed-in Google Tasks app, open **Postman Trash** and check the scheduled date and time against the Task timestamp from Postman. In Google Calendar, open **Postman Dinner** and check the local start, 30-minute duration, and a notification one minute before the start.
-2. With notifications allowed on the phone and mirrored or enabled on the Galaxy Watch, wait for the Task notification at +5 minutes and the Calendar popup at +7 minutes. Record what arrives on Android and what arrives on the watch separately. Check the apps' notification settings if either is missing. [Google Tasks notification settings](https://support.google.com/tasks/answer/13486720?co=GENIE.Platform%3DAndroid&hl=en)
-3. After the notifications, send the following request first with `{{task_undo_id}}`, then with `{{calendar_undo_id}}`. There is no body or idempotency header. If Google asks for approval to delete, use the same DELETE with the approval headers above.
-
-```http
-DELETE {{base_url}}/v1/capture/{{task_undo_id}}
-Authorization: Bearer {{watch_key}}
-```
-
-```json
-{
-  "capture_id": "cap_<uuid>",
-  "undone": true,
-  "reverted_count": 1
-}
-```
-
-4. Refresh Google Tasks and Calendar and confirm both test items are gone. Repeat either DELETE and expect `200` with `reverted_count: 0`. To check live update Undo, make a fresh capture that reschedules the same test Task or changes the test event popup before deleting the test items, then Undo that update and compare the restored schedule/reminder in Google. The automated suite already exercises update and delete restoration, including older REST captures. The live test covers provider behavior and notification delivery on the account and devices.
-
-## 7. Rollout and migration
-
-### 7.1 Local D1 & OAuth setup
-
-1. **Apply D1 migrations locally** (and against the remote D1 database before deploying):
-   ```powershell
-   cd C:\Users\Ben\Documents\wearos-harness\worker
+### 7.1 Local D1, Key Configuration & Worker Startup
+1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
+2. Apply migrations `0001`–`0006` locally (or add `--remote` for deployed D1):
+   ```bash
+   cd worker
    npx wrangler d1 migrations apply wearos-harness --local
    npx wrangler d1 migrations list wearos-harness --local
    ```
-   This applies `migrations/0001_setup_auth.sql` (`users`, `sessions`, `oauth_transactions`) and `migrations/0002_watch_pairing.sql` (`devices`, `pairing_attempts`, `rate_limits`). Use separate local and deployed `PIPELINE_KV` and `DB` bindings so local testing stays isolated from production.
-2. **Register Google OAuth redirect URIs:** In Google Cloud Console (**Google Auth Platform → Clients → Authorized redirect URIs**), register all active environment callbacks:
-   * Local dev: `http://localhost:8787/setup/callback` and `http://localhost:8787/setup/google/callback`.
-   * Deployed Worker: `https://<worker-domain>/setup/callback` and `https://<worker-domain>/setup/google/callback`.
-   * Keep `openid`, `email`, `https://www.googleapis.com/auth/tasks`, and `https://www.googleapis.com/auth/calendar.events` configured under **Data Access → Add or Remove Scopes**, with **Use this client for an AI-powered agent** enabled.
-3. **Configure restricted enrollment (`wrangler.toml` / `.dev.vars`):**
-   ```toml
-   [vars]
-   GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
-   GOOGLE_CONNECT_REDIRECT_URI = "http://localhost:8787/setup/google/callback"
-   ENROLLMENT_MODE = "restricted"
-   ALLOWED_GOOGLE_SUBS = "<OWNER_GOOGLE_SUB>"
-   ```
-   Keep `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `KEEP_BRIDGE_TOKEN` in `worker/.dev.vars` locally or `wrangler secret put` in production.
+3. Start the Worker: `npm run dev -- --port 8787`. Confirm `GET http://localhost:8787/health` returns `{ "status": "ok" }`.
+4. To deploy: push secrets via `wrangler secret put` (`GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INTEGRATION_ENCRYPTION_KEY`), apply remote D1 migrations, and run `npx wrangler deploy`.
 
-### 7.2 First rollout — owner only
+### 7.2 Encryption Key Rotation (`INTEGRATION_ENCRYPTION_KEYS`)
+1. Initial state: `INTEGRATION_ENCRYPTION_KEY=<v1-base64-32-bytes>` (registered as `"v1"`).
+2. Add new key: set `INTEGRATION_ENCRYPTION_KEYS="v1:<old-base64>,v2:<new-base64>"`. The last entry (`v2`) encrypts new writes; `v1` stays readable for decryption.
+3. Re-encrypt existing rows whose key version differs from active (`needsIntegrationReencryption()`).
+4. Once no rows reference `v1`, remove `v1` from `INTEGRATION_ENCRYPTION_KEYS` (or move `v2` into `INTEGRATION_ENCRYPTION_KEY="v2:<new-base64>"`).
 
-1. Start the Worker (`npm run dev -- --port 8787` or deploy with `npx wrangler deploy`).
-2. Open `/setup` on a phone or desktop browser, click **Sign in with Google** (`/setup/signin`), and confirm only the allowlisted owner `sub` is admitted (`403` for any other Google account).
-3. On `/setup`, click **Connect Google** (or **Reconnect Google**) and grant Google Tasks and Google Calendar access. Confirm both badges show **Connected**.
-4. Configure `local.properties` at the repository root (copied from `local.properties.example`) with **only** `WORKER_BASE_URL` (no static API key), then pair and sideload the APK to the Galaxy Watch Ultra:
-   ```powershell
-   adb pair <WATCH_IP>:<PAIRING_PORT>
-   adb connect <WATCH_IP>:<DEBUG_PORT>
-   ./gradlew :wear-app:installDebug
-   ```
-5. Open **Link watch** on the watch (`POST /pairing/start`), enter the 8-character code on `/setup` (`POST /setup/devices/link`), and wait for the watch to receive and encrypt its `device_token` in Android Keystore via `POST /pairing/poll`.
-6. Verify a live voice capture and **Undo** on the watch, then test **Remove** on `/setup` (`POST /setup/devices/:deviceId/remove`), confirm the watch returns `401` and re-opens **Link watch**, and relink using the exact same installed APK without reinstalling.
+### 7.3 Existing Data & Compatibility Behavior
+* Upgrading an existing deployment **does not** silently delete accounts, watches, or conversation history.
+* Existing device credentials and `users` rows remain valid; users configure their own MCP connections in `/setup/integrations`.
+* Historical Keep history entries remain readable in `/v1/conversations` and `/setup/history` (display-only).
+* Legacy Keep/REST Undo entries return `410 legacy_integration_removed` with zero outbound HTTP calls.
+* Incomplete pre-Wave-11 capture journals without `contractVersion: 1` return `409 stale_capture` rather than resuming against a different connection or account.
+* Completed idempotent capture responses remain replayable from D1 (`conversation_turns.response_json`) even after KV expires.
 
-### 7.3 Existing accounts
+### 7.4 Optional Fresh-Start Reset (Manual Only)
+> **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
-Accounts and active device credentials already stored in D1 continue to work. Watches with KV-only keys must be paired through the setup page. Existing Google tokens and Undo records remain scoped to their original internal user IDs.
+1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0006` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database and KV namespace, update `database_id` / `id` in `worker/wrangler.toml`, apply `0001`–`0006` with `--remote`, and deploy. Keep the old database/KV intact until cutover is confirmed.
+4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
-### 7.4 Opening self-service enrollment later
+### 7.5 Pending Manual Live Checks
+Automated local suites are 100% mocked. Perform and record these separately when credentials, servers, and hardware are available:
 
-Do **not** set `ENROLLMENT_MODE = "open"` in production until all three prerequisites below are satisfied:
-
-1. **Google OAuth verification:** Use a dedicated External production Google OAuth client with **Use this client for an AI-powered agent** enabled and complete Google OAuth verification for `https://www.googleapis.com/auth/tasks` and `https://www.googleapis.com/auth/calendar.events`. Unverified External apps presenting the unverified-app screen are capped at **100 new users**, and Google authorization/API rate limits still apply after verification. [Workspace MCP OAuth setup](https://developers.google.com/workspace/guides/configure-mcp-servers) · [Google OAuth user caps](https://support.google.com/cloud/answer/15549945?hl=en) · [Google authorization rate limits](https://support.google.com/cloud/answer/9028764)
-2. **Per-account usage limits & shared Gemini budget:** Enforce per-account capture/pairing rate limits (beyond the existing `/pairing/start` IP and `/setup/devices/link` user windows) and configure alerts/caps for the shared `GEMINI_API_KEY` and Cloudflare Workers/D1/KV quotas so one account cannot exhaust capacity for other users.
-3. **Google Keep bridge multi-user isolation:** The Keep adapter forwards `X-User-Id` (`worker/src/sinks/googleKeep.ts`) to `KEEP_BRIDGE_URL`. Before allowing additional accounts to use Keep, verify that the Keep bridge enforces strict per-`X-User-Id` credential and note isolation (or leave `KEEP_BRIDGE_URL` disabled for multi-user deployments until verified).
-
-### 7.5 Pending live owner & physical Galaxy Watch checks
-
-Automated tests (`npm test`) run 100% locally with Miniflare D1, in-memory KV, and mocked `fetch` (zero live Google, Gemini, or Keep calls). The following checks require manual owner execution:
-
-* **Live Google OAuth & MCP (`WKR-013`):** Complete `/setup/signin` and `/setup/google/connect` with the live owner Google account, run the Tasks/Calendar schedule, popup reminder, and Undo checks against live Google services, and verify notification delivery on Android and the paired watch.
-* **Physical Samsung Galaxy Watch Ultra (`WEAR-001`):** Sideload the APK built with `WORKER_BASE_URL`, complete **Link watch** via `/setup`, verify foreground + offline `WorkManager` capture and Undo, revoke via **Remove** on `/setup`, confirm queued captures pause on `401` and resume only after relinking to the same account, and confirm `google_authorization_required` prompts browser reconnection.
-
-
-Search grounding is experimental and defaults off. A live grounded response includes `search_used`, optional distinct `search_source_count`, and the associated `search_suggestions_html`. Google requires the associated suggestions to be displayed with the grounded result; the watch globe and source count alone do not meet that requirement. The HTML is Google-provided and must be rendered only in a suitable isolated presentation. Raw search results, server tool parts, URLs, and suggestions are not stored in the capture journal, short-lived conversation context, or durable history (`conversation_turns` retains only permitted answer text, `search_used`, and `search_source_count`). Grounded retries without a saved durable history response return `409 search_replay_unavailable` rather than repeating a possibly completed write. Before any search-enabled generation after a confirmed write, the Worker saves its Undo snapshot. A grounded candidate that also requests custom function calls returns `409 search_mixed_unavailable` without executing those calls; split the request into a search and an action. Grounded turns cannot resume an approval. Keep Search disabled until these delivery, recovery, and UI gaps are addressed and the configured model is checked with a paid project.
+* **Live Google Tasks & Calendar MCP (`WKR-013`):** Configure per-user Google OAuth profile, verify offline token refresh, task scheduling/deadlines, calendar popups, server-side elicitation approvals, Undo, and Android notification delivery.
+* **Live non-Google HTTPS MCP server:** Test static token and/or OAuth (CIMD/DCR), permission changes (`Deny`/`Ask`/`Allow`), irreversible action reporting, and mixed partial Undo against a public HTTPS Streamable HTTP server.
+* **Deployed Worker egress protection:** Confirm private/internal destination blocking and DNS-rebinding behavior on the live Cloudflare Workers runtime.
+* **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and mixed/partial Undo.
+* **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.

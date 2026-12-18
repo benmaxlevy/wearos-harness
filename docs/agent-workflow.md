@@ -1,6 +1,6 @@
 # Agentic Loop Workflow: wearos-harness (`worker/` API)
 
-**Purpose:** Autonomous, walk-away execution protocol for an **Orchestrator** managing **6.1 Terra Subagents** via Codex to implement and test the `worker/` Cloudflare Worker API locally on PC.
+**Purpose:** Autonomous, walk-away execution protocol for an **Orchestrator** managing subagents to implement and test the `worker/` Cloudflare Worker API and `wear-app/` locally on PC.
 
 ---
 
@@ -69,19 +69,19 @@ The Orchestrator **must reject** any submission that violates these rules:
    - **Use `type` over `interface`** everywhere unless `interface` is strictly required (e.g., module augmentation).
 2. **KISS & DRY:**
    - Keep functions small, single-purpose, and readable without deep nesting.
-   - Extract shared HTTP/JSON/error-mapping helpers (`src/utils/http.ts`) rather than duplicating `fetch()` + status-check + `502` wrapping across `auth.ts`, `googleTasks.ts`, `googleCalendar.ts`, and `googleKeep.ts`.
+   - Extract shared HTTP/JSON/error-mapping helpers (`src/utils/http.ts`) rather than duplicating `fetch()` + status-check + `502` wrapping across `oidc.ts`, `sinks/googleTasks.ts`, `sinks/googleCalendar.ts`, and `integrations/`.
    - No speculative abstractions, unused parameters, or over-engineered class hierarchies.
 3. **Cloudflare Workers Constraints:**
    - Use Web Standards APIs and Cloudflare bindings (`KVNamespace`, `D1Database`). Zero Node.js-only runtime imports (`fs`, `path`, `Buffer`, `process`).
    - **Base64 rule:** Audio buffers must be encoded in **8 KB chunks** (`src/utils/base64.ts`). Never use `String.fromCharCode(...new Uint8Array(buf))`.
    - **Account and device auth:**
-     - The browser setup uses D1 for account mappings, sessions, OAuth transactions, pairing attempts, and device credential hashes. Use transactions for pairing and current primary data when checking revocation.
-     - Resolve `userId` from a verified browser session or active device credential. Keep Google tokens, caches, idempotency records, and Undo in their per-user KV namespaces. Preserve the internal `userId` during migration so existing records remain accessible to their owner.
-     - Store deployment secrets in Worker Secrets or local `.dev.vars`. The watch app stores its credential at runtime using Android Keystore-backed encryption.
+     - The browser setup uses D1 (`0001`–`0006`) for account mappings, sessions, sign-in OAuth transactions, pairing attempts, device credential hashes, conversation history, reusable OAuth profiles, MCP connections/secrets/tools, execution invocation claims (`mcp_execution_invocations`), and grant rotation lineage (`mcp_grant_rotations`). Use transactions and conditional updates for pairing, revocation, and atomic invocation claims (`primaryD1()`).
+     - Resolve `userId` from a verified browser session or active device credential. Keep encrypted integration credentials in D1 using `INTEGRATION_ENCRYPTION_KEY` / `INTEGRATION_ENCRYPTION_KEYS` (AES-256-GCM with AAD binding), keep durable MCP invocation claims and execution journals in D1 (`mcp_execution_invocations`), and keep idempotency responses, KV journal memos, list caches, and Undo snapshots under per-user key prefixes in `PIPELINE_KV`.
+     - Store deployment secrets in Worker Secrets or local `.dev.vars` (never commit secrets). The watch app stores its credential at runtime using Android Keystore-backed encryption.
    - **Bounded loop:** Hard cap of **3 Gemini turns** per capture request.
 4. **Testing Policy (Local PC, Zero Live Calls):**
    - Run Worker tests via `vitest` with Hono's `app.request()`, an in-memory KV mock, and mocked `fetch`. Verify actual D1 migrations and transaction behavior against a local test binding. Keep the live owner and Galaxy Watch checks separate.
-   - **Zero real HTTP calls** to Google, Gemini, or Keep Bridge during `npm test`.
+   - **Zero real HTTP calls** to Google, Gemini, or remote MCP servers during `npm test`.
 
 ---
 
@@ -161,7 +161,7 @@ The Orchestrator **must reject** any submission that violates these rules:
 | **Wave 8** | `WKR-012` | `WKR-011` | Google Tasks and Calendar MCP, approvals, and backwards-compatible Undo |
 | **Wave 9** | `WKR-014` → `WKR-015` → `WEAR-001` → `WKR-016` | `WKR-012` | Setup page, Google sign-in and consent, runtime watch pairing, and owner migration |
 
-Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-setup-and-watch-pairing). Before the owner rollout, exercise two isolated accounts in tests and verify linking, revocation, and relinking on the same watch install. Keep enrollment restricted to the owner until the public rollout work is complete. [Rollout and migration](design-doc.md#7-planned-rollout-and-migration)
+Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-setup-and-watch-pairing). Before the owner rollout, exercise two isolated accounts in tests and verify linking, revocation, and relinking on the same watch install. Keep enrollment restricted to the owner until the public rollout work is complete. [Rollout and migration](design-doc.md#7-rollout-and-migration)
 
 ---
 
@@ -171,13 +171,15 @@ Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-
 
 After owner approval, follow the [Wave 11 tickets](tickets.md#wave-11--user-managed-mcp-integrations) and [MCP plan](custom-mcp-plan.md). The ticket-specific dependency graph governs ordering. Complete the Figma design ticket after plan approval and before UI implementation. Use Terra or Luna subagents for implementation and review, returning concrete feedback and rechecking until the review gate passes or the documented retry limit is reached. Run local SDK/Worker runtime and D1 checks, Worker typecheck/tests, Wear tests, and separate live integration/watch checks. Coordinate tickets that overlap files sequentially.
 
-## 6. Google MCP migration review
+## 6. Historical Google MCP migration review (`WKR-012`)
 
-- Verify discovery and execution separately in the mock requests. Both Google endpoints use `tools/list` and `tools/call` with the documented Streamable HTTP headers, stateless client metadata, JSON-RPC correlation, and JSON/SSE parsing. Verify that new Google tools do not add Gemini commands, and that Keep still uses the bridge.
+This checklist records the original Wave 8 Google Tasks/Calendar migration review (Google Keep was subsequently removed and Google Workspace consent moved to user-managed integrations in Wave 11):
+
+- Verify discovery and execution separately in the mock requests. Both Google endpoints use `tools/list` and `tools/call` with the documented Streamable HTTP headers, stateless client metadata, JSON-RPC correlation, and JSON/SSE parsing.
 - Review midnight UTC and DST cases against the original `recorded_at` and IANA `timezone`. Tasks set the actual scheduled fields and use a separate deadline. Calendar sends the capture's local start/end and supports an explicit popup.
-- Check lookup evidence before updates and deletes. Confirm Google's write before recording success. Show approval as pending and verify that the decision replays the exact saved Google call, with no second write on an ordinary retry. Treat an unknown write outcome as a separate state.
-- Check Undo with MCP and pre-migration REST records. Verify Task schedule and Calendar reminder restoration, Task undelete, Calendar recreation, and pending approvals during capture and Undo.
-- Run `npm run typecheck` and `npm test` from `worker/` before local integration. [Set up Google OAuth and run the local Postman walkthrough](design-doc.md#6-google-setup-and-postman-verification). Track the live Google account and Galaxy Watch checks separately.
+- Check lookup evidence before updates and deletes. Confirm Google's write before recording success. Show approval as pending and verify that the decision replays the exact saved call, with no second write on an ordinary retry. Treat an unknown write outcome as a separate state.
+- Check Undo with MCP records and verify explicit `410 legacy_integration_removed` handling for removed legacy REST/Keep records. Verify Task schedule and Calendar reminder restoration, Task undelete, Calendar recreation, and pending approvals during capture and Undo.
+- Run `npm run typecheck` and `npm test` from `worker/` before local integration. Follow the current [Wave 11 rollout and verification guide](design-doc.md#7-rollout-and-migration). Track live Google account, non-Google MCP server, and Galaxy Watch checks separately.
 
 ## 7. Subagent Prompt Template
 

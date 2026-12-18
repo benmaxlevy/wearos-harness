@@ -1,6 +1,6 @@
 # Wave 11 — User-managed MCP integrations
 
-**Status:** Owner-approved plan. Designs are organized in the [Wear OS page](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=0-1) and [Dashboard page](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-43). Implementation is tracked separately. See [implementation tickets](tickets.md#wave-11--user-managed-mcp-integrations).
+**Status:** Implemented across `WKR-021` through `WKR-027` and `WEAR-007`; rollout verification and docs updated in `WKR-028`. Designs are organized in the [Wear OS page](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=0-1) and [Dashboard page](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-43). See [implementation tickets](tickets.md#wave-11--user-managed-mcp-integrations) and [verification status](../README.md#verification-status-wkr-028).
 
 ## 1. Product scope
 
