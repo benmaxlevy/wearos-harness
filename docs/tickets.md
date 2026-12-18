@@ -659,7 +659,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-026` — Google Tasks/Calendar Adapter Migration and Keep Removal
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-025`, `WKR-023`
 - Route existing Google adapters via the generic SDK and user connections, retaining date/time semantics, target evidence, snapshots, Undo and server approvals. Map adapter operations to user-visible permissions. Remove dedicated Workspace consent routes, deployment integration token storage/defaults as appropriate, and Keep bridge tools, adapter, settings and health indicators. Preserve Google sign-in. Retain read compatibility for historical actions if data is kept; fail explicitly for unavailable legacy Undo or stale queued captures.
 - **Scope:** Existing sinks, agent tool mappings, setup/auth, configuration, legacy/contract tests.
