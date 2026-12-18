@@ -1,0 +1,429 @@
+import { primaryD1 } from "../db";
+import type {
+  ClaimInvocationResult,
+  McpExecutionInvocationRow,
+} from "../types/integrations";
+import { resolveNowIso } from "./helpers";
+
+/** Reads an invocation row by `(userId, clientCaptureId, stepKey)` from primary D1. */
+export async function getInvocationByStep(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  stepKey: string,
+): Promise<McpExecutionInvocationRow | null> {
+  return primaryD1(db)
+    .prepare(
+      `SELECT * FROM mcp_execution_invocations
+       WHERE user_id = ? AND client_capture_id = ? AND step_key = ?`,
+    )
+    .bind(userId, clientCaptureId, stepKey)
+    .first<McpExecutionInvocationRow>();
+}
+
+/** Reads an invocation row by `(userId, invocationId)` from primary D1. */
+export async function getInvocationById(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+): Promise<McpExecutionInvocationRow | null> {
+  return primaryD1(db)
+    .prepare(
+      `SELECT * FROM mcp_execution_invocations
+       WHERE user_id = ? AND invocation_id = ?`,
+    )
+    .bind(userId, invocationId)
+    .first<McpExecutionInvocationRow>();
+}
+
+/** Reads an invocation row by active `(userId, approvalId)` from primary D1. */
+export async function getInvocationByApprovalId(
+  db: D1Database,
+  userId: string,
+  approvalId: string,
+): Promise<McpExecutionInvocationRow | null> {
+  return primaryD1(db)
+    .prepare(
+      `SELECT * FROM mcp_execution_invocations
+       WHERE user_id = ? AND approval_id = ?`,
+    )
+    .bind(userId, approvalId)
+    .first<McpExecutionInvocationRow>();
+}
+
+/**
+ * Inserts a new `pending_approval` invocation bound to the exact connection,
+ * grant, catalog revision, tool, material hash, and arguments. If another
+ * isolate raced the same step, returns the existing stored row.
+ */
+export async function createPendingApprovalInvocation(
+  db: D1Database,
+  input: {
+    invocationId: string;
+    userId: string;
+    clientCaptureId: string;
+    stepKey: string;
+    connectionId: string;
+    connectionName: string;
+    grantId: string | null;
+    catalogRevision: number;
+    toolName: string;
+    materialHash: string;
+    argumentsJson: string;
+    isReadOnly: boolean;
+    nowIso?: string;
+  },
+): Promise<McpExecutionInvocationRow> {
+  const now = resolveNowIso(input.nowIso);
+  await db
+    .prepare(
+      `INSERT INTO mcp_execution_invocations (
+         invocation_id, user_id, client_capture_id, step_key,
+         connection_id, connection_name, grant_id, catalog_revision,
+         tool_name, material_hash, arguments_json, is_read_only,
+         local_approved, approval_id, elicitation_json,
+         status, result_json, error_code, error_message,
+         created_at, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'pending_approval', NULL, NULL, NULL, ?, ?)
+       ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
+    )
+    .bind(
+      input.invocationId,
+      input.userId,
+      input.clientCaptureId,
+      input.stepKey,
+      input.connectionId,
+      input.connectionName,
+      input.grantId,
+      input.catalogRevision,
+      input.toolName,
+      input.materialHash,
+      input.argumentsJson,
+      input.isReadOnly ? 1 : 0,
+      input.invocationId,
+      now,
+      now,
+    )
+    .run();
+
+  const row = await getInvocationByStep(db, input.userId, input.clientCaptureId, input.stepKey);
+  if (!row) {
+    throw new Error("Failed to persist pending MCP invocation");
+  }
+  return row;
+}
+
+/**
+ * Atomically inserts and claims a direct (`allow`) invocation only while the
+ * connection is enabled, the grant matches, the tool is present, permission is
+ * still `allow`, and `material_hash` matches.
+ */
+export async function claimDirectInvocation(
+  db: D1Database,
+  input: {
+    invocationId: string;
+    userId: string;
+    clientCaptureId: string;
+    stepKey: string;
+    connectionId: string;
+    connectionName: string;
+    grantId: string | null;
+    catalogRevision: number;
+    toolName: string;
+    materialHash: string;
+    argumentsJson: string;
+    isReadOnly: boolean;
+    nowIso?: string;
+  },
+): Promise<ClaimInvocationResult> {
+  const now = resolveNowIso(input.nowIso);
+  const result = await db
+    .prepare(
+      `INSERT INTO mcp_execution_invocations (
+         invocation_id, user_id, client_capture_id, step_key,
+         connection_id, connection_name, grant_id, catalog_revision,
+         tool_name, material_hash, arguments_json, is_read_only,
+         local_approved, approval_id, elicitation_json,
+         status, result_json, error_code, error_message,
+         created_at, updated_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, 'claimed', NULL, NULL, NULL, ?, ?
+       WHERE EXISTS (
+         SELECT 1
+         FROM mcp_connections c
+         INNER JOIN mcp_connection_tools t
+           ON t.user_id = c.user_id AND t.connection_id = c.id
+         WHERE c.user_id = ?
+           AND c.id = ?
+           AND c.enabled = 1
+           AND c.status != 'disabled'
+           AND c.active_grant_id IS ?
+           AND t.tool_name = ?
+           AND t.present_in_catalog = 1
+           AND t.permission = 'allow'
+           AND t.material_hash = ?
+       )
+       ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
+    )
+    .bind(
+      input.invocationId,
+      input.userId,
+      input.clientCaptureId,
+      input.stepKey,
+      input.connectionId,
+      input.connectionName,
+      input.grantId,
+      input.catalogRevision,
+      input.toolName,
+      input.materialHash,
+      input.argumentsJson,
+      input.isReadOnly ? 1 : 0,
+      now,
+      now,
+      input.userId,
+      input.connectionId,
+      input.grantId,
+      input.toolName,
+      input.materialHash,
+    )
+    .run();
+
+  if ((result.meta.changes ?? 0) === 1) {
+    const claimed = await getInvocationById(db, input.userId, input.invocationId);
+    if (claimed) return { claimed: true, invocation: claimed };
+  }
+
+  const existing = await getInvocationByStep(db, input.userId, input.clientCaptureId, input.stepKey);
+  return {
+    claimed: false,
+    existing,
+    reason: existing ? "already_exists" : "state_changed",
+  };
+}
+
+/**
+ * Atomically claims an approved `pending_approval` invocation across Worker
+ * isolates while verifying connection enabled state, matching grant, tool
+ * presence, non-deny permission, and unchanged material hash in the same SQL statement.
+ */
+export async function claimApprovedInvocation(
+  db: D1Database,
+  input: {
+    userId: string;
+    invocationId: string;
+    approvalId: string;
+    nowIso?: string;
+  },
+): Promise<ClaimInvocationResult> {
+  const now = resolveNowIso(input.nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'claimed',
+           local_approved = 1,
+           approval_id = NULL,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND approval_id = ?
+         AND status = 'pending_approval'
+         AND EXISTS (
+           SELECT 1
+           FROM mcp_connections c
+           INNER JOIN mcp_connection_tools t
+             ON t.user_id = c.user_id AND t.connection_id = c.id
+           WHERE c.user_id = mcp_execution_invocations.user_id
+             AND c.id = mcp_execution_invocations.connection_id
+             AND c.enabled = 1
+             AND c.status != 'disabled'
+             AND c.active_grant_id IS mcp_execution_invocations.grant_id
+             AND t.tool_name = mcp_execution_invocations.tool_name
+             AND t.present_in_catalog = 1
+             AND t.permission != 'deny'
+             AND t.material_hash = mcp_execution_invocations.material_hash
+         )`,
+    )
+    .bind(now, input.userId, input.invocationId, input.approvalId)
+    .run();
+
+  if ((result.meta.changes ?? 0) === 1) {
+    const claimed = await getInvocationById(db, input.userId, input.invocationId);
+    if (claimed) return { claimed: true, invocation: claimed };
+  }
+
+  const existing = await getInvocationById(db, input.userId, input.invocationId);
+  if (!existing) return { claimed: false, existing: null, reason: "not_found" };
+  if (existing.status !== "pending_approval") {
+    return { claimed: false, existing, reason: "conflict" };
+  }
+  if (existing.approval_id !== input.approvalId) {
+    return { claimed: false, existing, reason: "approval_mismatch" };
+  }
+  return { claimed: false, existing, reason: "state_changed" };
+}
+
+/** Marks a pending invocation as denied only if it still matches the presented approval ID. */
+export async function denyPendingInvocation(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+  approvalId: string,
+  nowIso?: string,
+): Promise<boolean> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'denied',
+           approval_id = NULL,
+           error_code = 'approval_denied',
+           error_message = 'Action declined by user',
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND approval_id = ?
+         AND status = 'pending_approval'`,
+    )
+    .bind(now, userId, invocationId, approvalId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/** Cancels a single pending invocation when its binding is no longer valid. */
+export async function cancelPendingInvocation(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+  errorCode: string,
+  errorMessage: string,
+  nowIso?: string,
+): Promise<boolean> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'cancelled',
+           approval_id = NULL,
+           error_code = ?,
+           error_message = ?,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'pending_approval'`,
+    )
+    .bind(errorCode, errorMessage.slice(0, 300), now, userId, invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/** Transitions a claimed invocation back to `pending_approval` with a fresh approval ID for server elicitation. */
+export async function saveElicitationChallenge(
+  db: D1Database,
+  input: {
+    userId: string;
+    invocationId: string;
+    approvalId: string;
+    elicitationJson: string;
+    nowIso?: string;
+  },
+): Promise<boolean> {
+  const now = resolveNowIso(input.nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'pending_approval',
+           approval_id = ?,
+           elicitation_json = ?,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'claimed'`,
+    )
+    .bind(input.approvalId, input.elicitationJson, now, input.userId, input.invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/** Records a completed bounded result for a claimed invocation. */
+export async function completeInvocation(
+  db: D1Database,
+  input: {
+    userId: string;
+    invocationId: string;
+    resultJson: string;
+    nowIso?: string;
+  },
+): Promise<boolean> {
+  const now = resolveNowIso(input.nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'completed',
+           approval_id = NULL,
+           result_json = ?,
+           error_code = NULL,
+           error_message = NULL,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'claimed'`,
+    )
+    .bind(input.resultJson, now, input.userId, input.invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/** Records an ambiguous mid-flight failure without allowing silent resend. */
+export async function markInvocationUnknownOutcome(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+  errorCode: string,
+  errorMessage: string,
+  nowIso?: string,
+): Promise<boolean> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'unknown_outcome',
+           approval_id = NULL,
+           error_code = ?,
+           error_message = ?,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'claimed'`,
+    )
+    .bind(errorCode, errorMessage.slice(0, 300), now, userId, invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/** Records a definite non-ambiguous execution failure on a claimed invocation. */
+export async function failInvocation(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+  errorCode: string,
+  errorMessage: string,
+  nowIso?: string,
+): Promise<boolean> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'failed',
+           approval_id = NULL,
+           error_code = ?,
+           error_message = ?,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'claimed'`,
+    )
+    .bind(errorCode, errorMessage.slice(0, 300), now, userId, invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}

@@ -5,7 +5,16 @@ import type {
 } from "@modelcontextprotocol/client";
 import type { OutboundPolicyError } from "../utils/outbound";
 import type { Env } from "./env";
-import type { McpDiscoveredTool, McpProtocolEra, McpTransportKind, OutboundPolicyOptions } from "./mcpClient";
+import type { GeminiFunctionDeclaration } from "./gemini";
+import type {
+  McpClientOptions,
+  McpClientSession,
+  McpDiscoveredTool,
+  McpGoogleApprovalChallenge,
+  McpProtocolEra,
+  McpTransportKind,
+  OutboundPolicyOptions,
+} from "./mcpClient";
 
 export type McpAuthMode = "auto" | "none" | "token" | "oauth";
 
@@ -782,3 +791,213 @@ export type SafeDiscoveredOAuthInfo = {
   overridesApplied: boolean;
   discoveredFromServer: boolean;
 };
+
+// --- WKR-025: Dynamic MCP tool catalog, schema diagnostics, execution journal & dispatcher ---
+
+export type ToolSchemaDiagnosticReason =
+  | "catalog_limit_exceeded"
+  | "unsupported_root_schema"
+  | "unsupported_combinator"
+  | "unsupported_type"
+  | "unsupported_type_union"
+  | "unsupported_enum"
+  | "unsupported_tuple_items"
+  | "unsupported_dynamic_object"
+  | "invalid_required_property"
+  | "external_ref_unsupported"
+  | "unresolved_ref"
+  | "circular_ref"
+  | "max_depth_exceeded"
+  | "invalid_schema_node";
+
+export type ToolSchemaDiagnostic = {
+  connectionId: string;
+  connectionName: string;
+  toolName: string;
+  reason: ToolSchemaDiagnosticReason;
+  message: string;
+  path: string;
+};
+
+export type DynamicMcpToolBinding = {
+  functionName: string;
+  connectionId: string;
+  connectionName: string;
+  endpointHost: string;
+  toolName: string;
+  title: string | null;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown> | null;
+  materialHash: string;
+  catalogRevision: number;
+  permission: Exclude<McpToolPermission, "deny">;
+  activeGrantId: string | null;
+  connectionStatus: McpConnectionStatus;
+  authMode: McpAuthMode;
+  isReadOnly: boolean;
+};
+
+export type DynamicMcpPromptSummary = {
+  functionName: string;
+  connectionName: string;
+  endpointHost: string;
+  toolName: string;
+  permission: Exclude<McpToolPermission, "deny">;
+  isReadOnly: boolean;
+};
+
+export type DynamicToolCatalog = {
+  declarations: GeminiFunctionDeclaration[];
+  byFunctionName: Map<string, DynamicMcpToolBinding>;
+  promptSummaries: DynamicMcpPromptSummary[];
+  diagnostics: ToolSchemaDiagnostic[];
+};
+
+export type McpValidationResult =
+  | { ok: true }
+  | { ok: false; errors: string[] };
+
+export type RedactedApprovalPreview = {
+  redactedArgs: Record<string, unknown>;
+  summaryText: string;
+  truncated: boolean;
+};
+
+export type McpExecutionInvocationStatus =
+  | "pending_approval"
+  | "claimed"
+  | "completed"
+  | "denied"
+  | "cancelled"
+  | "unknown_outcome"
+  | "failed";
+
+export type McpExecutionErrorCode =
+  | "approval_denied"
+  | "approval_unavailable"
+  | "approval_invalidated"
+  | "google_policy_block"
+  | "tool_denied"
+  | "tool_unavailable"
+  | "connection_disabled"
+  | "connection_authorization_required"
+  | "connection_unavailable"
+  | "authorization_changed"
+  | "invalid_arguments"
+  | "request_rejected"
+  | "write_outcome_unknown";
+
+export type McpExecutionInvocationRow = {
+  invocation_id: string;
+  user_id: string;
+  client_capture_id: string;
+  step_key: string;
+  connection_id: string;
+  connection_name: string;
+  grant_id: string | null;
+  catalog_revision: number;
+  tool_name: string;
+  material_hash: string;
+  arguments_json: string;
+  is_read_only: number;
+  local_approved: number;
+  approval_id: string | null;
+  elicitation_json: string | null;
+  status: McpExecutionInvocationStatus;
+  result_json: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DynamicMcpApprovalPrompt = {
+  id: string;
+  kind: "mcp_tool";
+  source: "local_permission" | "server_elicitation";
+  service: string;
+  connection_id: string;
+  connection_name: string;
+  tool: string;
+  action_label: string;
+  message: string;
+  question: string;
+  arguments_preview: string;
+  redacted_arguments: Record<string, unknown>;
+  allow_once: boolean;
+};
+
+export type StoredElicitationState = {
+  kind: "google_approval";
+  challenge: McpGoogleApprovalChallenge;
+  round: number;
+  prompt: DynamicMcpApprovalPrompt;
+};
+
+export type McpToolExecutionState = {
+  connectionId: string;
+  connectionName: string;
+  endpointUrl: string;
+  endpointHost: string;
+  authMode: McpAuthMode;
+  connectionStatus: McpConnectionStatus;
+  enabled: boolean;
+  activeGrantId: string | null;
+  toolName: string;
+  title: string | null;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown> | null;
+  materialHash: string;
+  catalogRevision: number;
+  permission: McpToolPermission;
+  presentInCatalog: boolean;
+};
+
+export type DynamicMcpExecutionSummary = {
+  invocationId: string;
+  connectionId: string;
+  connectionName: string;
+  toolName: string;
+  isReadOnly: boolean;
+  isError: boolean;
+  summary: string;
+  truncated: boolean;
+  undoAvailable: false;
+};
+
+export type DynamicMcpDispatchResult = {
+  summary: DynamicMcpExecutionSummary;
+  response: Record<string, unknown>;
+};
+
+export type DynamicMcpDispatchOptions = {
+  outbound?: OutboundPolicyOptions;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  maxCatalogTools?: number;
+  maxResultChars?: number;
+  nowIso?: string;
+  connectMcpClientFn?: (options: McpClientOptions) => Promise<McpClientSession>;
+  getAuthHeadersFn?: (
+    db: D1Database,
+    env: IntegrationCryptoEnv & { MCP_OAUTH_CLIENT_METADATA_URL?: string },
+    userId: string,
+    connectionId: string,
+    options?: McpRefreshTokenOptions,
+  ) => Promise<McpConnectionAuthHeadersResult>;
+};
+
+export type ClaimInvocationResult =
+  | { claimed: true; invocation: McpExecutionInvocationRow }
+  | {
+      claimed: false;
+      existing: McpExecutionInvocationRow | null;
+      reason?:
+        | "already_exists"
+        | "not_found"
+        | "approval_mismatch"
+        | "state_changed"
+        | "conflict";
+    };

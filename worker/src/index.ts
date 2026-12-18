@@ -29,6 +29,7 @@ import {
   handleClientMetadataDocument,
   handleIntegrationOAuthCallback,
 } from "./integrations/routes";
+import { McpApprovalRequired, McpExecutionError } from "./integrations/dispatcher";
 import { runCaptureAgent } from "./agent";
 import { executeUndo } from "./undo";
 import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
@@ -52,9 +53,28 @@ const displayErrors = {
   search_replay_unavailable: "Search result expired",
   search_mixed_unavailable: "Try search and action separately",
   search_attribution_unavailable: "Search unavailable",
+  tool_denied: "Tool is disabled",
+  approval_invalidated: "Approval expired",
+  connection_authorization_required: "Reconnect integration",
+  connection_unavailable: "Integration unavailable",
+  connection_disabled: "Integration is disabled",
+  authorization_changed: "Reconnect integration",
+  tool_unavailable: "Tool unavailable",
+  invalid_arguments: "Invalid tool arguments",
+  request_rejected: "Integration rejected action",
 };
 
 function errorResponse(error: unknown): ApiErrorResponse {
+  if (error instanceof McpExecutionError) {
+    return {
+      error: error.code,
+      display_summary: formatDisplaySummary(error.displaySummary ?? displayErrors[error.code]),
+      message: error.message,
+      ...(error.connectionId ? { connection_id: error.connectionId } : {}),
+      ...(error.connectionName ? { connection_name: error.connectionName } : {}),
+      ...(error.toolName ? { tool_name: error.toolName } : {}),
+    };
+  }
   const code = error instanceof GoogleActionError ? error.code
     : error instanceof UpstreamError && error.service === "google_oauth" ? "google_authorization_required"
     : error instanceof UpstreamError && (error.service === "search_replay_unavailable" || error.service === "search_attribution_unavailable" || error.service === "search_mixed_unavailable") ? error.service
@@ -63,9 +83,24 @@ function errorResponse(error: unknown): ApiErrorResponse {
   return { error: code, display_summary: displayErrors[code] };
 }
 
-function failureStatus(code: ApiErrorResponse["error"]): 403 | 409 | 502 {
-  if (code === "approval_denied" || code === "google_policy_block" || code === "google_authorization_required") return 403;
-  if (code === "search_mixed_unavailable" || code === "search_replay_unavailable" || code === "approval_unavailable" || code === "write_outcome_unknown") return 409;
+function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 502 {
+  if (code === "invalid_arguments") return 400;
+  if (
+    code === "approval_denied" ||
+    code === "google_policy_block" ||
+    code === "google_authorization_required" ||
+    code === "tool_denied" ||
+    code === "connection_authorization_required" ||
+    code === "connection_disabled" ||
+    code === "authorization_changed"
+  ) return 403;
+  if (
+    code === "search_mixed_unavailable" ||
+    code === "search_replay_unavailable" ||
+    code === "approval_unavailable" ||
+    code === "write_outcome_unknown" ||
+    code === "approval_invalidated"
+  ) return 409;
   return 502;
 }
 
@@ -77,11 +112,15 @@ function approvalDecision(c: Context<App>): ApprovalDecision | null | undefined 
   return null;
 }
 
-function approvalResponse(error: ApprovalRequired, fields: Record<string, unknown> = {}) {
-  return { error: "approval_required", display_summary: "Google approval needed", approval: error.prompt, ...fields };
+function approvalResponse(error: ApprovalRequired | McpApprovalRequired, fields: Record<string, unknown> = {}) {
+  const summary =
+    error instanceof McpApprovalRequired
+      ? formatDisplaySummary(`${error.prompt.connection_name} approval needed`)
+      : "Google approval needed";
+  return { error: "approval_required", display_summary: summary, approval: error.prompt, ...fields };
 }
 
-async function rememberApproval(journal: Journal, error: ApprovalRequired): Promise<void> {
+async function rememberApproval(journal: Journal, error: ApprovalRequired | McpApprovalRequired): Promise<void> {
   await journal.memo(`approval-${error.prompt.id}`, async () => true);
 }
 
@@ -254,12 +293,12 @@ app.post("/v1/capture", async (c) => {
         return true;
       });
     }
-    const agentInput = { ...input, context };
+    const agentInput = { ...input, context, clientCaptureId: client_capture_id };
     const run = async () => {
       try {
         return await runCaptureAgent(c.env, userId, agentInput, journal, saveUndo);
       } catch (error) {
-        if (error instanceof ApprovalRequired) {
+        if (error instanceof ApprovalRequired || error instanceof McpApprovalRequired) {
           await rememberApproval(journal, error);
           return error;
         }
@@ -267,7 +306,7 @@ app.post("/v1/capture", async (c) => {
       }
     };
     const result = await run();
-    if (result instanceof ApprovalRequired) return c.json(approvalResponse(result), 409);
+    if (result instanceof ApprovalRequired || result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
         { error: result.status, display_summary: "No speech detected" },
@@ -283,14 +322,21 @@ app.post("/v1/capture", async (c) => {
         { error: result.status, display_summary: "Multiple matches found" },
         409,
       );
-    if (result.failure instanceof ApprovalRequired) {
+    if (result.failure instanceof ApprovalRequired || result.failure instanceof McpApprovalRequired) {
       await journal.memo("partial", async () => {
         await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
         return true;
       });
       await saveUndo(result.undoEntries);
       await rememberApproval(journal, result.failure);
-      return c.json(approvalResponse(result.failure, { capture_id: saved.id, actions: result.actions }), 409);
+      return c.json(
+        approvalResponse(result.failure, {
+          capture_id: saved.id,
+          actions: result.actions,
+          ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+        }),
+        409,
+      );
     }
     const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
     const shouldSave = !failure && !!c.env.DB && (!!result.answer || !!durable);
@@ -332,8 +378,11 @@ app.post("/v1/capture", async (c) => {
       const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
       await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
     }
-    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
-    return c.json(response, failure ? failureStatus(failure.error) : 201);
+    const responsePayload = result.mcpActions?.length
+      ? { ...response, mcp_actions: result.mcpActions }
+      : response;
+    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(responsePayload), { expirationTtl: 86400 });
+    return c.json(responsePayload, failure ? failureStatus(failure.error) : 201);
   } finally {
     inFlight.delete(key);
   }

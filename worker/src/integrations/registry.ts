@@ -23,6 +23,7 @@ import type {
   McpOAuthTransactionSecretPayload,
   McpOAuthTransactionView,
   McpTokenSecretPayload,
+  McpToolExecutionState,
   McpToolPermission,
   McpToolView,
   OAuthProfileRow,
@@ -328,7 +329,33 @@ export async function updateOAuthProfile(
   const nextHasClientSecret = nextClientSecret ? 1 : 0;
 
   const statements: D1PreparedStatement[] = credentialsChanged
-    ? buildProfileRevocationStatements(db, userId, existing, now, issuerChanged)
+    ? [
+        db
+          .prepare(
+            `UPDATE mcp_execution_invocations
+             SET status = 'cancelled', approval_id = NULL, error_code = 'authorization_changed',
+                 error_message = 'OAuth profile credentials changed', updated_at = ?
+             WHERE user_id = ?
+               AND status = 'pending_approval'
+               AND connection_id IN (SELECT id FROM mcp_connections WHERE user_id = ? AND oauth_profile_id = ?)
+               AND EXISTS (
+                 SELECT 1 FROM oauth_profiles
+                 WHERE user_id = ? AND id = ? AND updated_at = ? AND issuer = ? AND credentials_ciphertext = ?
+               )`,
+          )
+          .bind(
+            now,
+            userId,
+            userId,
+            existing.id,
+            userId,
+            existing.id,
+            existing.updated_at,
+            existing.issuer,
+            existing.credentials_ciphertext,
+          ),
+        ...buildProfileRevocationStatements(db, userId, existing, now, issuerChanged),
+      ]
     : [];
   statements.push(
     db
@@ -387,6 +414,30 @@ export async function deleteOAuthProfile(
   const now = resolveNowIso(nowIso);
 
   const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE mcp_execution_invocations
+         SET status = 'cancelled', approval_id = NULL, error_code = 'authorization_changed',
+             error_message = 'OAuth profile was deleted', updated_at = ?
+         WHERE user_id = ?
+           AND status = 'pending_approval'
+           AND connection_id IN (SELECT id FROM mcp_connections WHERE user_id = ? AND oauth_profile_id = ?)
+           AND EXISTS (
+             SELECT 1 FROM oauth_profiles
+             WHERE user_id = ? AND id = ? AND updated_at = ? AND issuer = ? AND credentials_ciphertext = ?
+           )`,
+      )
+      .bind(
+        now,
+        userId,
+        userId,
+        existing.id,
+        userId,
+        existing.id,
+        existing.updated_at,
+        existing.issuer,
+        existing.credentials_ciphertext,
+      ),
     ...buildProfileRevocationStatements(db, userId, existing, now, true),
     db
       .prepare(
@@ -684,6 +735,21 @@ export async function updateConnection(
   const guardBindings = [...connectionCasBindings(userId, existing), ...profileCheckBindings];
 
   const statements: D1PreparedStatement[] = [];
+  if (patch.revokeGrant || patch.clearCatalog) {
+    const reasonCode = patch.clearCatalog ? "approval_invalidated" : "authorization_changed";
+    const reasonMessage = patch.clearCatalog
+      ? "Connection configuration changed"
+      : "Connection authorization changed";
+    statements.push(
+      db
+        .prepare(
+          `UPDATE mcp_execution_invocations
+           SET status = 'cancelled', approval_id = NULL, error_code = ?, error_message = ?, updated_at = ?
+           WHERE user_id = ? AND connection_id = ? AND status = 'pending_approval' AND ${guardSql}`,
+        )
+        .bind(reasonCode, reasonMessage, now, userId, connectionId, ...guardBindings),
+    );
+  }
   if (patch.revokeGrant) {
     statements.push(
       ...buildConnectionRevocationStatements(db, userId, connectionId, now, guardSql, guardBindings),
@@ -783,14 +849,26 @@ export async function setConnectionEnabled(
         )
         .bind(now, userId, connectionId)
         .run()
-    : await db
-        .prepare(
-          `UPDATE mcp_connections
-           SET enabled = 0, status = 'disabled', updated_at = ?
-           WHERE user_id = ? AND id = ?`,
-        )
-        .bind(now, userId, connectionId)
-        .run();
+    : (
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE mcp_connections
+               SET enabled = 0, status = 'disabled', updated_at = ?
+               WHERE user_id = ? AND id = ?`,
+            )
+            .bind(now, userId, connectionId),
+          db
+            .prepare(
+              `UPDATE mcp_execution_invocations
+               SET status = 'cancelled', approval_id = NULL, error_code = 'connection_disabled',
+                   error_message = 'Connection was disabled', updated_at = ?
+               WHERE user_id = ? AND connection_id = ? AND status = 'pending_approval'
+                 AND EXISTS (SELECT 1 FROM mcp_connections WHERE user_id = ? AND id = ? AND enabled = 0)`,
+            )
+            .bind(now, userId, connectionId, userId, connectionId),
+        ])
+      )[0]!;
 
   if ((result.meta.changes ?? 0) === 0) return null;
   return getConnection(db, userId, connectionId);
@@ -802,7 +880,16 @@ export async function deleteConnection(
   userId: string,
   connectionId: string,
 ): Promise<boolean> {
+  const now = resolveNowIso();
   const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE mcp_execution_invocations
+         SET status = 'cancelled', approval_id = NULL, error_code = 'connection_disabled',
+             error_message = 'Connection was deleted', updated_at = ?
+         WHERE user_id = ? AND connection_id = ? AND status = 'pending_approval'`,
+      )
+      .bind(now, userId, connectionId),
     db
       .prepare("DELETE FROM mcp_connection_tools WHERE user_id = ? AND connection_id = ?")
       .bind(userId, connectionId),
@@ -1148,6 +1235,15 @@ export async function revokeConnectionGrant(
 ): Promise<boolean> {
   const now = resolveNowIso(nowIso);
   const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE mcp_execution_invocations
+         SET status = 'cancelled', approval_id = NULL, error_code = 'authorization_changed',
+             error_message = 'Connection grant was revoked', updated_at = ?
+         WHERE user_id = ? AND connection_id = ? AND status = 'pending_approval'
+           AND EXISTS (SELECT 1 FROM mcp_connections WHERE user_id = ? AND id = ?)`,
+      )
+      .bind(now, userId, connectionId, userId, connectionId),
     ...buildConnectionRevocationStatements(db, userId, connectionId, now),
     db
       .prepare(
@@ -1412,6 +1508,33 @@ export async function saveConnectionCatalog(
         } else {
           nextPermission = prev.permission;
         }
+        if (materialChanged) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE mcp_execution_invocations
+                 SET status = 'cancelled', approval_id = NULL, error_code = 'approval_invalidated',
+                     error_message = 'Tool definition changed materially', updated_at = ?
+                 WHERE user_id = ? AND connection_id = ? AND tool_name = ?
+                   AND status = 'pending_approval'
+                   AND material_hash != ?
+                   AND EXISTS (
+                     SELECT 1 FROM mcp_connections
+                     WHERE user_id = ? AND id = ? AND catalog_revision = ?
+                   )`,
+              )
+              .bind(
+                fetchedAt,
+                userId,
+                connectionId,
+                item.tool.name,
+                item.materialHash,
+                userId,
+                connectionId,
+                expectedRevision,
+              ),
+          );
+        }
       }
 
       statements.push(
@@ -1457,6 +1580,29 @@ export async function saveConnectionCatalog(
     for (const prev of existingRows.results) {
       if (prev.present_in_catalog === 1 && !seenNames.has(prev.tool_name)) {
         removedCount++;
+        statements.push(
+          db
+            .prepare(
+              `UPDATE mcp_execution_invocations
+               SET status = 'cancelled', approval_id = NULL, error_code = 'tool_unavailable',
+                   error_message = 'Tool was removed from server catalog', updated_at = ?
+               WHERE user_id = ? AND connection_id = ? AND tool_name = ?
+                 AND status = 'pending_approval'
+                 AND EXISTS (
+                   SELECT 1 FROM mcp_connections
+                   WHERE user_id = ? AND id = ? AND catalog_revision = ?
+                 )`,
+            )
+            .bind(
+              fetchedAt,
+              userId,
+              connectionId,
+              prev.tool_name,
+              userId,
+              connectionId,
+              expectedRevision,
+            ),
+        );
         statements.push(
           db
             .prepare(
@@ -1533,7 +1679,7 @@ export async function setToolPermission(
   const validPermission = validatePermission(permission);
   const now = resolveNowIso(nowIso);
 
-  const results = await db.batch([
+  const statements: D1PreparedStatement[] = [
     db
       .prepare(
         `UPDATE mcp_connections
@@ -1556,7 +1702,25 @@ export async function setToolPermission(
          WHERE user_id = ? AND connection_id = ? AND tool_name = ? AND present_in_catalog = 1`,
       )
       .bind(validPermission, userId, connectionId, now, userId, connectionId, toolName),
-  ]);
+  ];
+  if (validPermission === "deny") {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE mcp_execution_invocations
+           SET status = 'cancelled', approval_id = NULL, error_code = 'tool_denied',
+               error_message = 'Tool permission changed to Deny', updated_at = ?
+           WHERE user_id = ? AND connection_id = ? AND tool_name = ?
+             AND status = 'pending_approval'
+             AND EXISTS (
+               SELECT 1 FROM mcp_connection_tools
+               WHERE user_id = ? AND connection_id = ? AND tool_name = ? AND present_in_catalog = 1
+             )`,
+        )
+        .bind(now, userId, connectionId, toolName, userId, connectionId, toolName),
+    );
+  }
+  const results = await db.batch(statements);
 
   if ((results[0]?.meta.changes ?? 0) === 0 || (results[1]?.meta.changes ?? 0) === 0) {
     return null;
@@ -1621,4 +1785,54 @@ export async function listEnabledCatalogToolsForUser(
     .bind(userId)
     .all<McpEnabledCatalogToolRow>();
   return result.results.map(toEnabledCatalogToolView);
+}
+
+/** Loads live execution state for a single user/connection/tool from primary D1 (including denied/disabled checks). */
+export async function getToolExecutionState(
+  db: D1Database,
+  userId: string,
+  connectionId: string,
+  toolName: string,
+): Promise<McpToolExecutionState | null> {
+  const row = await primaryD1(db)
+    .prepare(
+      `SELECT
+         t.*,
+         c.name AS connection_name,
+         c.endpoint_url,
+         c.endpoint_host,
+         c.active_grant_id,
+         c.status AS connection_status,
+         c.enabled,
+         c.auth_mode
+       FROM mcp_connection_tools t
+       INNER JOIN mcp_connections c
+         ON c.user_id = t.user_id AND c.id = t.connection_id
+       WHERE t.user_id = ?
+         AND t.connection_id = ?
+         AND t.tool_name = ?`,
+    )
+    .bind(userId, connectionId, toolName)
+    .first<McpEnabledCatalogToolRow & { endpoint_url: string; enabled: number }>();
+  if (!row) return null;
+  const view = toEnabledCatalogToolView(row);
+  return {
+    connectionId: view.connectionId,
+    connectionName: view.connectionName,
+    endpointUrl: row.endpoint_url,
+    endpointHost: view.endpointHost,
+    authMode: view.authMode,
+    connectionStatus: view.connectionStatus,
+    enabled: row.enabled === 1,
+    activeGrantId: view.activeGrantId,
+    toolName: view.toolName,
+    title: view.title,
+    description: view.description,
+    inputSchema: view.inputSchema,
+    annotations: view.annotations,
+    materialHash: view.materialHash,
+    catalogRevision: view.catalogRevision,
+    permission: view.permission,
+    presentInCatalog: row.present_in_catalog === 1,
+  };
 }

@@ -44,10 +44,22 @@ export type ErrorCode =
   | "search_attribution_unavailable"
   | "answer_unavailable"
   | "context_not_found"
+  | "tool_denied"
+  | "approval_invalidated"
+  | "connection_authorization_required"
+  | "connection_unavailable"
+  | "connection_disabled"
+  | "authorization_changed"
+  | "tool_unavailable"
+  | "invalid_arguments"
+  | "request_rejected"
   | "upstream_error"
   | "not_found";
 export type ApiErrorResponse = {
   error: ErrorCode;
   display_summary: string;
   message?: string;
+  connection_id?: string;
+  connection_name?: string;
+  tool_name?: string;
 };
