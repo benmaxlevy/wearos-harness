@@ -14,6 +14,8 @@ export type Env = {
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   KEEP_BRIDGE_TOKEN: string;
+  INTEGRATION_ENCRYPTION_KEY?: string;
+  INTEGRATION_ENCRYPTION_KEYS?: string;
 };
 export type AppVariables = {
   userId: string;

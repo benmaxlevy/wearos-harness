@@ -2,3 +2,8 @@ GEMINI_API_KEY=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 KEEP_BRIDGE_TOKEN=
+# 32-byte base64/base64url key used as version "v1" when INTEGRATION_ENCRYPTION_KEYS is unset
+INTEGRATION_ENCRYPTION_KEY=
+# Optional rotation keyring: comma-separated version:base64 entries (last entry is active and takes precedence over INTEGRATION_ENCRYPTION_KEY)
+# Rotation: 1) set v1:<old>,v2:<new>  2) re-encrypt old rows  3) remove v1
+INTEGRATION_ENCRYPTION_KEYS=
