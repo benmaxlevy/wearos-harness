@@ -4,6 +4,7 @@ import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.QueueSyncOutcome
+import com.wearosharness.data.UnreadAnswerEntity
 import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.PairingPollResult
@@ -61,6 +62,7 @@ class CaptureController(
     private data class RetryCapture(val id: String, val path: String, val mime: String, val recordedAt: String, val timezone: String)
     private var reconnectCapture: RetryCapture? = null
     private var historyGeneration = 0
+    private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
 
     suspend fun initialize(): CaptureState {
         val credential = credentialStore.getCredential()
@@ -76,10 +78,12 @@ class CaptureController(
         }
 
         val pendingCount = queueManager.pendingCountForActiveUser()
+        unreadAnswers = queueManager.unreadForUser(credential.userId)
         _state.value = CaptureState.Ready(
             deviceLabel = credential.label.ifBlank { deviceLabel },
             userId = credential.userId,
             pendingCount = pendingCount,
+            hasUnread = unreadAnswers.isNotEmpty(),
         )
         return _state.value
     }
@@ -166,6 +170,7 @@ class CaptureController(
                         linkedAtIso = nowIsoProvider(),
                     )
                     queueManager.onRelinked(credential)
+                    unreadAnswers = queueManager.unreadForUser(credential.userId)
                     val pendingCount = queueManager.pendingCountForActiveUser()
                     if (pendingCount > 0) {
                         enqueueBackgroundSync()
@@ -174,6 +179,7 @@ class CaptureController(
                         deviceLabel = credential.label,
                         userId = credential.userId,
                         pendingCount = pendingCount,
+                        hasUnread = unreadAnswers.isNotEmpty(),
                     )
                     return _state.value
                 }
@@ -270,6 +276,7 @@ class CaptureController(
                 deviceLabel = credential.label.ifBlank { deviceLabel },
                 userId = credential.userId,
                 pendingCount = 0,
+                hasUnread = unreadAnswers.isNotEmpty(),
             )
         }
     }
@@ -421,10 +428,12 @@ class CaptureController(
         }
         return when (val sync = queueManager.syncPendingCaptures()) {
             is QueueSyncOutcome.Completed -> {
+                unreadAnswers = queueManager.unreadForUser(credential.userId)
                 _state.value = CaptureState.Ready(
                     deviceLabel = credential.label.ifBlank { deviceLabel },
                     userId = credential.userId,
                     pendingCount = 0,
+                    hasUnread = unreadAnswers.isNotEmpty(),
                 )
                 _state.value
             }
@@ -459,10 +468,13 @@ class CaptureController(
         val generation = ++historyGeneration
         _state.value = existing?.copy(loadingMore = true, pageError = false) ?: CaptureState.HistoryLoading
         val result = apiClient.listConversations(credential.deviceToken, existing?.nextCursor)
+        val unread = queueManager.unreadForUser(credential.userId)
         if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
+        unreadAnswers = unread
         when (result) {
             is HistoryResult.Success -> _state.value = CaptureState.HistoryList(
-                (existing?.conversations.orEmpty() + result.value.conversations).distinctBy { it.id }, result.value.nextCursor)
+                (existing?.conversations.orEmpty() + result.value.conversations).distinctBy { it.id }, result.value.nextCursor,
+                unreadConversationIds = unread.map { it.conversationId }.toSet())
             HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
             else -> _state.value = existing?.copy(loadingMore = false, pageError = true) ?: CaptureState.HistoryUnavailable()
         }
@@ -479,13 +491,23 @@ class CaptureController(
             is HistoryResult.Success -> {
                 val turns = result.value.turns.asReversed()
                 val latest = turns.firstOrNull()
+                if (latest != null) {
+                    queueManager.markAnswersRead(credential.userId, result.value.id, turns.map { it.clientCaptureId })
+                    unreadAnswers = queueManager.unreadForUser(credential.userId)
+                    if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
+                }
                 _state.value = if (latest == null) CaptureState.ConversationUnavailable else CaptureState.Answer(
                     clientCaptureId = latest.clientCaptureId, captureId = "", text = latest.answer ?: "",
                     searchUsed = latest.searchUsed, actionSummary = latest.actions.takeIf { it.isNotEmpty() }?.joinToString { it.title },
                     canUndo = false, fromHistory = true, historyTurns = turns, searchSourceCount = latest.searchSourceCount, conversationId = result.value.id)
             }
             HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
-            HistoryResult.NotFound -> _state.value = CaptureState.ConversationUnavailable
+            HistoryResult.NotFound -> {
+                queueManager.markConversationRead(credential.userId, id)
+                unreadAnswers = queueManager.unreadForUser(credential.userId)
+                if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
+                _state.value = CaptureState.ConversationUnavailable
+            }
             HistoryResult.Unavailable -> _state.value = CaptureState.HistoryUnavailable(id)
         }
     }
@@ -501,7 +523,7 @@ class CaptureController(
         previousAnswer = null
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) transitionToLinkRequired()
-        else _state.value = CaptureState.Ready(credential.label, credential.userId)
+        else _state.value = CaptureState.Ready(credential.label, credential.userId, hasUnread = unreadAnswers.isNotEmpty())
     }
 
     fun dismissAnswer() {
@@ -645,6 +667,7 @@ class CaptureController(
     }
 
     private fun transitionToLinkRequired(errorMessage: String? = null) {
+        unreadAnswers = emptyList()
         historyGeneration++
         previousAnswer = null
         reconnectCapture = null

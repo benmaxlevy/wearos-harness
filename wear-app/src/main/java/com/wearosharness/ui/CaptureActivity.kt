@@ -139,7 +139,7 @@ class CaptureActivity : ComponentActivity() {
                     if (initial.pendingCount > 0 && isNetworkValidated()) {
                         UploadCaptureWorker.enqueue(applicationContext)
                     }
-                    startOrRequestMicPermission()
+                    if (!initial.hasUnread) startOrRequestMicPermission()
                 }
                 else -> Unit
             }
@@ -394,7 +394,8 @@ private fun ReadyScreen(
                 colors = ChipDefaults.primaryChipColors(),
             )
             Box(Modifier.size(44.dp).background(Color(0xFF303030), CircleShape).clickable(onClick = onHistory), Alignment.Center) {
-                Icon(Icons.Rounded.History, contentDescription = "History", tint = Color.White)
+                Icon(Icons.Rounded.History, contentDescription = if (state.hasUnread) "History, unread answers" else "History", tint = Color.White)
+                if (state.hasUnread) Box(Modifier.align(Alignment.TopEnd).size(8.dp).background(Color(0xFF8AB4F8), CircleShape))
             }
             if (state.pendingCount > 0) {
                 Text(
@@ -567,6 +568,7 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
                         Text(item.title, color = Color.White, fontSize = 14.sp, maxLines = 2)
                         Text(formatHistoryDate(item.updatedAt), color = Color.LightGray, fontSize = 11.sp)
                     }
+                    if (item.id in state.unreadConversationIds) Box(Modifier.size(8.dp).background(Color(0xFF8AB4F8), CircleShape).semantics { contentDescription = "Unread answer" })
                     Icon(Icons.Rounded.ChevronRight, contentDescription = "Open conversation", tint = Color.White)
                 }
             }
@@ -729,7 +731,7 @@ private fun QueuedOfflineScreen(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Will sync automatically",
+                text = "Will send when connected",
                 style = MaterialTheme.typography.caption2,
                 color = Color(0xFF9CA3AF),
                 textAlign = TextAlign.Center,

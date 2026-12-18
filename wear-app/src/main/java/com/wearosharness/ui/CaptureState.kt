@@ -18,10 +18,11 @@ sealed interface CaptureState {
         val deviceLabel: String,
         val userId: String,
         val pendingCount: Int = 0,
+        val hasUnread: Boolean = false,
     ) : CaptureState
 
     data object HistoryLoading : CaptureState
-    data class HistoryList(val conversations: List<ConversationSummary>, val nextCursor: String?, val loadingMore: Boolean = false, val pageError: Boolean = false) : CaptureState
+    data class HistoryList(val conversations: List<ConversationSummary>, val nextCursor: String?, val loadingMore: Boolean = false, val pageError: Boolean = false, val unreadConversationIds: Set<String> = emptySet()) : CaptureState
     data class HistoryUnavailable(val conversationId: String? = null) : CaptureState
     data object ConversationUnavailable : CaptureState
 

@@ -4,6 +4,7 @@ import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.data.PendingCaptureDao
 import com.wearosharness.data.PendingCaptureEntity
+import com.wearosharness.data.UnreadAnswerEntity
 
 class InMemoryDeviceCredentialStore(
     initialCredential: StoredDeviceCredential? = null,
@@ -41,6 +42,15 @@ class InMemoryDeviceCredentialStore(
 
 class InMemoryPendingCaptureDao : PendingCaptureDao {
     private val rows = LinkedHashMap<String, PendingCaptureEntity>()
+    private val unread = LinkedHashMap<Pair<String, String>, UnreadAnswerEntity>()
+    override suspend fun insertUnread(entity: UnreadAnswerEntity) { unread.putIfAbsent(entity.ownerUserId to entity.clientCaptureId, entity) }
+    override suspend fun getUnread(ownerUserId: String): List<UnreadAnswerEntity> = unread.values.filter { it.ownerUserId == ownerUserId && !it.isRead }
+    override suspend fun markAnswersRead(ownerUserId: String, conversationId: String, clientCaptureIds: List<String>) {
+        unread.replaceAll { _, value -> if (value.ownerUserId == ownerUserId && value.conversationId == conversationId && value.clientCaptureId in clientCaptureIds) value.copy(isRead = true) else value }
+    }
+    override suspend fun markConversationRead(ownerUserId: String, conversationId: String) {
+        unread.replaceAll { _, value -> if (value.ownerUserId == ownerUserId && value.conversationId == conversationId) value.copy(isRead = true) else value }
+    }
 
     override suspend fun upsert(entity: PendingCaptureEntity) {
         rows[entity.clientCaptureId] = entity
