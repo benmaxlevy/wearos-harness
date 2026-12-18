@@ -197,9 +197,10 @@ class RevocationRelinkAndAccountIsolationTest {
         assertTrue(relinkState is CaptureState.Ready)
         assertEquals(CaptureSyncStatus.QUEUED.name, dao.getById(cap1)?.status)
 
-        // Consume pairing requests
-        server.takeRequest()
-        server.takeRequest()
+        // Consume the failed upload and both pairing requests.
+        assertEquals("/v1/capture", server.takeRequest().path)
+        assertEquals("/pairing/start", server.takeRequest().path)
+        assertEquals("/pairing/poll", server.takeRequest().path)
 
         server.enqueue(
             MockResponse()

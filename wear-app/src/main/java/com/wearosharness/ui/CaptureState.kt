@@ -23,10 +23,21 @@ sealed interface CaptureState {
         val recordedAtIso: String,
         val timezone: String,
         val elapsedSeconds: Int = 0,
+        val isFollowUp: Boolean = false,
     ) : CaptureState
 
     data class Uploading(
         val clientCaptureId: String,
+    ) : CaptureState
+
+    data class Answer(
+        val clientCaptureId: String,
+        val captureId: String,
+        val text: String,
+        val searchUsed: Boolean,
+        val actionSummary: String?,
+        val canUndo: Boolean,
+        val fromHistory: Boolean = false,
     ) : CaptureState
 
     data class Confirmed(

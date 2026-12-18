@@ -31,6 +31,8 @@ data class CaptureResponseDto(
     val actions: List<CaptureActionDto>,
     val displaySummary: String,
     val displaySubtitle: String,
+    val answer: String? = null,
+    val searchUsed: Boolean = false,
 )
 
 data class ApprovalPromptDto(
@@ -198,6 +200,7 @@ class WorkerApiClient(
         timezone: String,
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader? = null,
+        previousClientCaptureId: String? = null,
     ): CaptureApiOutcome {
         val fileBody = audioFile.asRequestBody(mimeType.toMediaType())
         return executeCaptureUpload(
@@ -207,6 +210,7 @@ class WorkerApiClient(
             timezone = timezone,
             clientCaptureId = clientCaptureId,
             approvalDecision = approvalDecision,
+            previousClientCaptureId = previousClientCaptureId,
         )
     }
 
@@ -218,6 +222,7 @@ class WorkerApiClient(
         timezone: String,
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader? = null,
+        previousClientCaptureId: String? = null,
     ): CaptureApiOutcome {
         val byteBody = audioBytes.toRequestBody(mimeType.toMediaType())
         return executeCaptureUpload(
@@ -227,6 +232,7 @@ class WorkerApiClient(
             timezone = timezone,
             clientCaptureId = clientCaptureId,
             approvalDecision = approvalDecision,
+            previousClientCaptureId = previousClientCaptureId,
         )
     }
 
@@ -237,6 +243,7 @@ class WorkerApiClient(
         timezone: String,
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader?,
+        previousClientCaptureId: String?,
     ): CaptureApiOutcome = withContext(Dispatchers.IO) {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -244,6 +251,7 @@ class WorkerApiClient(
             .addFormDataPart("recorded_at", recordedAtIso)
             .addFormDataPart("timezone", timezone)
             .addFormDataPart("client_capture_id", clientCaptureId)
+            .apply { if (previousClientCaptureId != null) addFormDataPart("previous_client_capture_id", previousClientCaptureId) }
             .build()
 
         val builder = Request.Builder()
@@ -440,6 +448,8 @@ class WorkerApiClient(
                 actions = actions,
                 displaySummary = displaySummary,
                 displaySubtitle = displaySubtitle,
+                answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
+                searchUsed = json.optBoolean("search_used", false),
             ),
         )
     }

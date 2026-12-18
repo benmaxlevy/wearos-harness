@@ -12,6 +12,9 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -21,6 +24,17 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +46,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.foundation.layout.offset
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -157,6 +174,7 @@ class CaptureActivity : ComponentActivity() {
                     },
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
+                    onAnswerBack = { controller.dismissAnswer() },
                     onVibrate = ::vibratePattern,
                 )
             }
@@ -191,6 +209,15 @@ class CaptureActivity : ComponentActivity() {
             }
             activeRecordingPath = file.absolutePath
             vibratePattern(longArrayOf(0, 35))
+            lifecycleScope.launch {
+                var elapsed = 0
+                while ((controller.state.value as? CaptureState.Recording)?.clientCaptureId == recording.clientCaptureId) {
+                    delay(1_000)
+                    if ((controller.state.value as? CaptureState.Recording)?.clientCaptureId == recording.clientCaptureId) {
+                        controller.updateRecordingElapsed(++elapsed)
+                    }
+                }
+            }
         } catch (_: IOException) {
             activeRecordingPath = null
             controller.cancelRecording()
@@ -257,6 +284,7 @@ private fun CaptureScreenContent(
     onRetryGoogle: () -> Unit,
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
+    onAnswerBack: () -> Unit,
     onVibrate: (LongArray) -> Unit,
 ) {
     when (state) {
@@ -278,6 +306,8 @@ private fun CaptureScreenContent(
         )
 
         is CaptureState.Uploading -> ProgressScreen(label = "Working...")
+
+        is CaptureState.Answer -> AnswerScreen(state, onAnswerBack, onStartRecording, { onUndo(state.captureId) }, onVibrate)
 
         is CaptureState.Confirmed -> ConfirmedScreen(
             state = state,
@@ -388,6 +418,7 @@ private fun RecordingScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (state.isFollowUp) Text("Follow-up", color = Color.White)
             Box(
                 modifier = Modifier
                     .size(56.dp)
@@ -416,6 +447,44 @@ private fun RecordingScreen(
                 label = { Text("Cancel") },
                 colors = ChipDefaults.secondaryChipColors(),
             )
+        }
+    }
+}
+
+@Composable
+private fun AnswerScreen(
+    state: CaptureState.Answer, onBack: () -> Unit, onMic: () -> Unit,
+    onUndo: () -> Unit, onVibrate: (LongArray) -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scroll = androidx.compose.runtime.key(state.clientCaptureId) { rememberScrollState() }
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(state.clientCaptureId) { onVibrate(longArrayOf(0, 35)); focus.requestFocus() }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp).size(44.dp)
+            .background(Color(0xFF303030), CircleShape).clickable(onClick = onBack), Alignment.Center) {
+            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+        }
+        if (state.searchUsed) Icon(Icons.Rounded.Language, contentDescription = "Web search used",
+            modifier = Modifier.align(Alignment.TopCenter).padding(start = 100.dp, top = 18.dp).size(18.dp), tint = Color(0xFFA8C7FA))
+        Column(Modifier.fillMaxSize().padding(start = 28.dp, end = 28.dp, top = 52.dp, bottom = 62.dp)
+            .focusRequester(focus).onRotaryScrollEvent { event ->
+                scope.launch { scroll.scrollBy(event.verticalScrollPixels) }; true
+            }.focusable().verticalScroll(scroll),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Text(state.text, color = Color.White, fontSize = if (state.text.length < 100) 19.sp else 16.sp,
+                textAlign = if (state.text.length < 100) TextAlign.Center else TextAlign.Start,
+                modifier = Modifier.fillMaxWidth())
+            state.actionSummary?.let { Text("✓ $it", color = Color(0xFF4ADE80), textAlign = TextAlign.Center) }
+            if (state.canUndo) CompactChip(onClick = onUndo, label = { Text("Undo") })
+        }
+        if (scroll.maxValue > 0) Box(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)
+            .offset(y = ((scroll.value.toFloat() / scroll.maxValue - 0.5f) * 60).dp)
+            .size(width = 3.dp, height = 20.dp).background(Color.Gray, CircleShape))
+        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(54.dp)
+            .background(Color(0xFFA8C7FA), CircleShape).clickable(onClick = onMic), Alignment.Center) {
+            Icon(Icons.Rounded.Mic, contentDescription = "Follow-up", tint = Color(0xFF102641))
         }
     }
 }

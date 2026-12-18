@@ -126,7 +126,8 @@ class GoogleGrantFailureAndApprovalsTest {
         )
 
         val retried = controller.retryAfterGoogleReconnect()
-        assertTrue(retried is CaptureState.Ready)
+        assertTrue(retried is CaptureState.Confirmed)
+        assertEquals("cap_resumed", (retried as CaptureState.Confirmed).captureId)
         assertNull(dao.getById(captureId))
         assertFalse(audioFiles.exists(audioPath))
     }

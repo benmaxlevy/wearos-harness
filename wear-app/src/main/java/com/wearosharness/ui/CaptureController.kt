@@ -55,6 +55,9 @@ class CaptureController(
     val state: StateFlow<CaptureState> = _state.asStateFlow()
 
     private var pairingJob: Job? = null
+    private var previousAnswer: CaptureState.Answer? = null
+    private data class RetryCapture(val id: String, val path: String, val mime: String, val recordedAt: String, val timezone: String)
+    private var reconnectCapture: RetryCapture? = null
 
     suspend fun initialize(): CaptureState {
         val credential = credentialStore.getCredential()
@@ -231,11 +234,13 @@ class CaptureController(
             return null
         }
 
+        previousAnswer = _state.value as? CaptureState.Answer
         val recording = CaptureState.Recording(
             clientCaptureId = uuidProvider(),
             recordedAtIso = nowIsoProvider(),
             timezone = timezoneProvider(),
             elapsedSeconds = 0,
+            isFollowUp = previousAnswer != null,
         )
         _state.value = recording
         return recording
@@ -252,6 +257,7 @@ class CaptureController(
         if (audioFilePath != null) {
             deleteAudioFile(audioFilePath)
         }
+        previousAnswer?.let { _state.value = it; return }
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             transitionToLinkRequired()
@@ -288,6 +294,7 @@ class CaptureController(
             mimeType = mimeType,
             recordedAtIso = resolvedRecordedAt,
             timezone = resolvedTimezone,
+            previousClientCaptureId = previousAnswer?.clientCaptureId,
         )
 
         if (!isOnlineProvider()) {
@@ -311,6 +318,7 @@ class CaptureController(
             recordedAtIso = resolvedRecordedAt,
             timezone = resolvedTimezone,
             clientCaptureId = clientCaptureId,
+            previousClientCaptureId = previousAnswer?.clientCaptureId,
         )
 
         return handleCaptureOutcome(
@@ -331,6 +339,7 @@ class CaptureController(
             return _state.value
         }
 
+        previousAnswer = (_state.value as? CaptureState.Answer) ?: previousAnswer
         _state.value = CaptureState.Undoing(captureId)
         val outcome = apiClient.undoCapture(
             deviceToken = credential.deviceToken,
@@ -381,6 +390,7 @@ class CaptureController(
             timezone = timezone,
             clientCaptureId = clientCaptureId,
             approvalDecision = decision,
+            previousClientCaptureId = previousAnswer?.clientCaptureId,
         )
         return handleCaptureOutcome(
             outcome = outcome,
@@ -401,6 +411,10 @@ class CaptureController(
         }
 
         queueManager.onGoogleReconnected(credential.userId)
+        reconnectCapture?.let { request ->
+            reconnectCapture = null
+            return submitRecording(request.id, request.path, request.mime, request.recordedAt, request.timezone)
+        }
         return when (val sync = queueManager.syncPendingCaptures()) {
             is QueueSyncOutcome.Completed -> {
                 _state.value = CaptureState.Ready(
@@ -433,7 +447,15 @@ class CaptureController(
         }
     }
 
+    fun dismissAnswer() {
+        previousAnswer = null
+        val credential = credentialStore.getCredential()
+        if (credential != null) _state.value = CaptureState.Ready(credential.label, credential.userId)
+        else transitionToLinkRequired()
+    }
+
     fun requestRelink() {
+        previousAnswer = null
         startPairingInBackground()
     }
 
@@ -448,12 +470,15 @@ class CaptureController(
     ): CaptureState {
         when (outcome) {
             is CaptureApiOutcome.Success -> {
+                reconnectCapture = null
                 queueManager.markUploaded(clientCaptureId, audioFilePath)
-                _state.value = CaptureState.Confirmed(
-                    captureId = outcome.response.captureId,
-                    displaySummary = outcome.response.displaySummary,
-                    displaySubtitle = outcome.response.displaySubtitle,
-                )
+                val response = outcome.response
+                _state.value = if (!response.answer.isNullOrBlank()) {
+                    CaptureState.Answer(clientCaptureId, response.captureId, response.answer,
+                        response.searchUsed, response.displaySummary.takeIf { response.actions.isNotEmpty() },
+                        response.actions.any { it.op in listOf("create", "update", "delete") },
+                        previousAnswer?.fromHistory ?: false)
+                } else CaptureState.Confirmed(response.captureId, response.displaySummary, response.displaySubtitle)
             }
 
             is CaptureApiOutcome.UnauthorizedDevice -> {
@@ -467,6 +492,7 @@ class CaptureController(
             }
 
             is CaptureApiOutcome.GoogleAuthRequired -> {
+                reconnectCapture = RetryCapture(clientCaptureId, audioFilePath, mimeType, recordedAtIso, timezone)
                 queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
                 _state.value = CaptureState.ReconnectGoogle(
                     setupUrl = outcome.setupUrl,
@@ -509,7 +535,8 @@ class CaptureController(
         when (outcome) {
             is UndoApiOutcome.Success -> {
                 _state.value = if (outcome.undone) {
-                    CaptureState.Undone(outcome.captureId)
+                    previousAnswer?.takeIf { it.captureId == captureId }?.copy(canUndo = false, actionSummary = "Undone")
+                        ?: CaptureState.Undone(outcome.captureId)
                 } else {
                     CaptureState.Error("Undo incomplete")
                 }
@@ -558,6 +585,8 @@ class CaptureController(
     }
 
     private fun transitionToLinkRequired(errorMessage: String? = null) {
+        previousAnswer = null
+        reconnectCapture = null
         _state.value = CaptureState.LinkRequired(
             setupUrl = apiClient.setupPageUrl,
             pairingCode = null,

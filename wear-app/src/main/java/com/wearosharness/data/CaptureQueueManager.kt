@@ -44,6 +44,7 @@ class CaptureQueueManager(
         mimeType: String,
         recordedAtIso: String,
         timezone: String,
+        previousClientCaptureId: String? = null,
     ): PendingCaptureEntity? {
         val credential = credentialStore.getCredential() ?: return null
         if (credentialStore.isAuthPaused()) return null
@@ -54,6 +55,7 @@ class CaptureQueueManager(
             mimeType = mimeType,
             recordedAtIso = recordedAtIso,
             timezone = timezone,
+            previousClientCaptureId = previousClientCaptureId,
             ownerUserId = credential.userId,
             status = CaptureSyncStatus.QUEUED.name,
             lastError = null,
@@ -175,6 +177,7 @@ class CaptureQueueManager(
                     mimeType = item.mimeType,
                     recordedAtIso = item.recordedAtIso,
                     timezone = item.timezone,
+                    previousClientCaptureId = item.previousClientCaptureId,
                     clientCaptureId = item.clientCaptureId,
                 )
             ) {

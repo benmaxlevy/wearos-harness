@@ -28,5 +28,6 @@ data class PendingCaptureEntity(
     val ownerUserId: String,
     val status: String,
     val lastError: String? = null,
+    val previousClientCaptureId: String? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
 )

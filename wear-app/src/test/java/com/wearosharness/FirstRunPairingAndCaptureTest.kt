@@ -129,7 +129,8 @@ class FirstRunPairingAndCaptureTest {
         assertTrue(pollBody1.contains("sec_123"))
 
         val pollReq2 = server.takeRequest()
-        assertEquals("POST", pollReq2.path)
+        assertEquals("POST", pollReq2.method)
+        assertEquals("/pairing/poll", pollReq2.path)
 
         val recording = controller.beginRecording()
         assertNotNull(recording)
