@@ -342,7 +342,20 @@ export const SHARED_STYLES = `
   /* Forms */
   .stack-form { display: grid; gap: 12px; margin-top: 8px; }
   .field { display: grid; gap: 6px; font-size: 0.88rem; font-weight: 500; color: var(--text-secondary); }
-  .field input,
+  fieldset.field {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
+  fieldset.field > legend {
+    padding: 0;
+    margin-bottom: 6px;
+    font-size: 0.88rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .field input:not([type="radio"]):not([type="checkbox"]),
   .field select,
   .field textarea {
     width: 100%;
@@ -363,7 +376,7 @@ export const SHARED_STYLES = `
     letter-spacing: 0.08em;
     text-transform: uppercase;
   }
-  .field input:focus,
+  .field input:not([type="radio"]):not([type="checkbox"]):focus,
   .field select:focus,
   .field textarea:focus {
     outline: none;
@@ -386,6 +399,10 @@ export const SHARED_STYLES = `
   .checkbox-row input[type="checkbox"] {
     width: 16px;
     height: 16px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    flex-shrink: 0;
     accent-color: var(--accent);
   }
 
@@ -827,9 +844,19 @@ export const SHARED_STYLES = `
     background: rgba(37, 99, 235, 0.12);
   }
   .radio-card input[type="radio"] {
-    margin-top: 3px;
+    width: 16px;
+    height: 16px;
+    margin: 3px 0 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
     accent-color: var(--accent);
     flex-shrink: 0;
+  }
+  .radio-card > span {
+    min-width: 0;
+    flex: 1;
   }
   .radio-card-title {
     display: block;

@@ -1252,5 +1252,12 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     const setupHtml = await (await req("/setup", {}, user.jar)).text();
     expect(setupHtml).toMatch(/\d+ need attention/);
     expect(setupHtml).not.toMatch(/[2-9] needs attention/);
+
+    // 8. Radio-card and fieldset CSS excludes radio/checkbox from full-width .field input rules
+    const newConnHtml = await (await req("/setup/integrations/new", {}, user.jar)).text();
+    expect(newConnHtml).toContain('.field input:not([type="radio"]):not([type="checkbox"])');
+    expect(newConnHtml).toContain("fieldset.field");
+    expect(newConnHtml).toContain('.radio-card input[type="radio"]');
+    expect(newConnHtml).toContain("width: 16px;");
   });
 });
