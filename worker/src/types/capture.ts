@@ -7,4 +7,4 @@ export type CaptureOp = "create" | "update" | "delete";
 export type CaptureAction = { domain: SinkDomain; op: CaptureOp; title: string; external_id: string; backend?: GoogleBackend; detail: string };
 export type CaptureResponse = { capture_id: string; client_capture_id: string; conversation_id?: string; transcript: string; actions: CaptureAction[]; mcp_actions?: DynamicMcpExecutionSummary[]; answer?: string; search_used?: boolean; search_source_count?: number; search_suggestions_html?: string; error?: ErrorCode; message?: string; connection_id?: string; connection_name?: string; tool_name?: string; display_summary: string; display_subtitle: string };
 export type UndoResponse = { capture_id: string; undone: boolean; reverted_count: number };
-export type HealthResponse = { status: "ok"; oauth_configured: boolean; keep_configured: boolean };
+export type HealthResponse = { status: "ok" };

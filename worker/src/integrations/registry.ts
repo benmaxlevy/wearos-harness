@@ -1056,6 +1056,20 @@ export async function saveConnectionSecrets(
   const preservePending = input.kind === "oauth" && input.preservePendingApprovals === true;
 
   const secretStatements: D1PreparedStatement[] = [];
+  if (
+    input.kind === "oauth" &&
+    input.recordGrantRotation === true &&
+    typeof input.expectedGrantId === "string" &&
+    input.expectedGrantId !== grantId
+  ) {
+    secretStatements.push(
+      db.prepare(
+        `INSERT INTO mcp_grant_rotations (user_id, connection_id, old_grant_id, new_grant_id, created_at)
+         SELECT ?, ?, ?, ?, ?
+         WHERE ${guardSql}`,
+      ).bind(userId, connectionId, input.expectedGrantId, grantId, now, ...guardBindings),
+    );
+  }
   if (!preservePending) {
     secretStatements.push(
       db
@@ -1143,6 +1157,31 @@ export async function saveConnectionSecrets(
     );
   }
   return getConnection(db, userId, connectionId);
+}
+
+/** Returns true only when the exact grant change is backed by a successful refresh CAS chain. */
+export async function isGrantRotation(
+  db: D1Database,
+  userId: string,
+  connectionId: string,
+  oldGrantId: string | null,
+  newGrantId: string | null,
+): Promise<boolean> {
+  if (oldGrantId === newGrantId) return true;
+  if (!oldGrantId || !newGrantId) return false;
+  const row = await db.prepare(
+    `WITH RECURSIVE lineage(grant_id) AS (
+       SELECT new_grant_id FROM mcp_grant_rotations
+       WHERE user_id = ? AND connection_id = ? AND old_grant_id = ?
+       UNION
+       SELECT rotations.new_grant_id
+       FROM mcp_grant_rotations rotations
+       INNER JOIN lineage ON rotations.old_grant_id = lineage.grant_id
+       WHERE rotations.user_id = ? AND rotations.connection_id = ?
+     )
+     SELECT 1 AS found FROM lineage WHERE grant_id = ? LIMIT 1`,
+  ).bind(userId, connectionId, oldGrantId, userId, connectionId, newGrantId).first<{ found: number }>();
+  return row !== null;
 }
 
 /** Loads and decrypts the active, unrevoked grant for a user's connection (never stale or cross-user). */

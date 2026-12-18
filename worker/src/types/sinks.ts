@@ -36,21 +36,12 @@ export type EventSnapshot = {
   [key: string]: unknown;
 };
 export type CalendarEventItem = EventSnapshot;
-export type KeepChecklistItem = { text: string; checked: boolean; [key: string]: unknown };
-export type KeepNoteItem = {
-  id: string;
-  title: string;
-  body?: string;
-  list_items?: KeepChecklistItem[];
-  labels?: string[];
-  [key: string]: unknown;
-};
-export type NoteSnapshot = KeepNoteItem;
 type UndoFields = { op: CaptureOp; external_id: string; container_id: string; undone: boolean };
 export type UndoEntry = UndoFields & (
-  | { domain: "tasks"; backend?: GoogleBackend; changed?: string[]; before_snapshot: TaskSnapshot | null }
-  | { domain: "calendar"; backend?: GoogleBackend; changed?: string[]; before_snapshot: EventSnapshot | null }
-  | { domain: "keep"; before_snapshot: NoteSnapshot | null }
+  | { domain: "tasks"; backend?: GoogleBackend; connection_id?: string; grant_id?: string | null; changed?: string[]; before_snapshot: TaskSnapshot | null }
+  | { domain: "calendar"; backend?: GoogleBackend; connection_id?: string; grant_id?: string | null; changed?: string[]; before_snapshot: EventSnapshot | null }
+  // Retained read-only discriminant so legacy Keep Undo records fail explicitly.
+  | { domain: "keep"; before_snapshot: Record<string, unknown> | null }
 );
 export type SinkMutationResult = { action: CaptureAction; undoEntry: UndoEntry };
 export type GoogleTaskListsResponse = { items?: TaskListEntry[]; nextPageToken?: string };
@@ -75,20 +66,9 @@ export type UpdateEventInput = {
   popup_reminder_minutes?: number; use_default_reminders?: boolean;
 };
 export type DeleteEventInput = { event_id: string; calendar_id?: string };
-export type SearchNotesInput = { query: string; labels?: string[]; include_archived?: boolean };
-export type SearchNotesOutput = KeepNoteItem[];
-export type CreateNoteInput = { title: string; body?: string; list_items?: string[]; labels?: string[] };
-export type UpdateNoteInput = {
-  note_id: string; title?: string; replace_body?: string; append_text?: string;
-  add_list_items?: string[]; remove_list_items?: string[]; check_list_items?: string[];
-};
-export type DeleteNoteInput = { note_id: string };
 export type CreateTaskOutput = SinkMutationResult;
 export type UpdateTaskOutput = SinkMutationResult;
 export type DeleteTaskOutput = SinkMutationResult;
 export type CreateEventOutput = SinkMutationResult;
 export type UpdateEventOutput = SinkMutationResult;
 export type DeleteEventOutput = SinkMutationResult;
-export type CreateNoteOutput = SinkMutationResult;
-export type UpdateNoteOutput = SinkMutationResult;
-export type DeleteNoteOutput = SinkMutationResult;

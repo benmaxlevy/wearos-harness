@@ -134,10 +134,14 @@ export async function claimDirectInvocation(
     materialHash: string;
     argumentsJson: string;
     isReadOnly: boolean;
+    allowAskPermission?: boolean;
     nowIso?: string;
   },
 ): Promise<ClaimInvocationResult> {
   const now = resolveNowIso(input.nowIso);
+  const permissionClause = input.allowAskPermission
+    ? "AND t.permission != 'deny'"
+    : "AND t.permission = 'allow'";
   const result = await db
     .prepare(
       `INSERT INTO mcp_execution_invocations (
@@ -161,7 +165,7 @@ export async function claimDirectInvocation(
            AND c.active_grant_id IS ?
            AND t.tool_name = ?
            AND t.present_in_catalog = 1
-           AND t.permission = 'allow'
+           ${permissionClause}
            AND t.material_hash = ?
        )
        ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
@@ -361,6 +365,7 @@ export async function completeInvocation(
     userId: string;
     invocationId: string;
     resultJson: string;
+    grantId?: string | null;
     nowIso?: string;
   },
 ): Promise<boolean> {
@@ -369,6 +374,7 @@ export async function completeInvocation(
     .prepare(
       `UPDATE mcp_execution_invocations
        SET status = 'completed',
+           grant_id = COALESCE(?, grant_id),
            approval_id = NULL,
            result_json = ?,
            error_code = NULL,
@@ -378,7 +384,7 @@ export async function completeInvocation(
          AND invocation_id = ?
          AND status = 'claimed'`,
     )
-    .bind(input.resultJson, now, input.userId, input.invocationId)
+    .bind(input.grantId ?? null, input.resultJson, now, input.userId, input.invocationId)
     .run();
   return (result.meta.changes ?? 0) === 1;
 }

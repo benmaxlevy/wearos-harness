@@ -4,7 +4,6 @@ import {
   dispatchDynamicMcpTool,
   replayExistingMcpInvocation,
 } from "./integrations/dispatcher";
-import { listEnabledCatalogToolsForUser } from "./integrations/registry";
 import { buildDynamicToolCatalog } from "./integrations/schema";
 import type { Env } from "./types/env";
 import type {
@@ -17,7 +16,10 @@ import type {
   GeminiSchema,
 } from "./types/gemini";
 import type { CaptureAction } from "./types/capture";
-import type { DynamicMcpExecutionSummary } from "./types/integrations";
+import type {
+  DynamicMcpExecutionSummary,
+  GoogleAdapterContext,
+} from "./types/integrations";
 import type {
   UndoEntry,
   TaskListEntry,
@@ -29,14 +31,21 @@ import type {
   CreateEventInput,
   UpdateEventInput,
   DeleteEventInput,
-  SearchNotesInput,
-  CreateNoteInput,
-  UpdateNoteInput,
-  DeleteNoteInput,
+  SinkMutationResult,
+  TaskItem,
+  EventSnapshot,
 } from "./types/sinks";
+import {
+  ADAPTER_TOOL_SERVICE,
+  DEFAULT_CALENDAR_ID,
+  REMOVED_KEEP_TOOLS,
+  replayExistingAdapterInvocation,
+  resolveGoogleAdapterConnections,
+  resolveUndoAdapterContext,
+  runWithAdapterGate,
+} from "./sinks/googleAdapter";
 import * as tasks from "./sinks/googleTasks";
 import * as calendar from "./sinks/googleCalendar";
-import * as keep from "./sinks/googleKeep";
 import { TOOL_DECLARATIONS, buildSystemPrompt } from "./tools";
 import { arrayBufferToBase64 } from "./utils/base64";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
@@ -100,15 +109,27 @@ export async function runCaptureAgent(
   const transcript = input.kind === "text" ? input.transcript : "";
   const deadlineMs = Date.now() + AGENT_TIME_BUDGET_MS;
   const fallbackCaptureId = input.clientCaptureId ?? crypto.randomUUID();
-  const dynamicCatalog = env.DB
+  const adapterState = env.DB
+    ? await resolveGoogleAdapterConnections(env.DB, userId)
+    : undefined;
+  const dynamicCatalog = adapterState
     ? await buildDynamicToolCatalog(
-        await listEnabledCatalogToolsForUser(env.DB, userId),
+        adapterState.filteredRawTools,
         input.mcpDispatchOptions?.maxCatalogTools,
       )
     : undefined;
+  const adapterDeclarations = adapterState?.adapterDeclarations ?? [];
   const allDeclarations = dynamicCatalog?.declarations.length
-    ? [...TOOL_DECLARATIONS, ...dynamicCatalog.declarations]
-    : TOOL_DECLARATIONS;
+    ? [...adapterDeclarations, ...dynamicCatalog.declarations]
+    : adapterDeclarations;
+  const activeAdapters = {
+    tasks: ["list_tasks", "create_task", "update_task", "delete_task"].some((name) =>
+      adapterState?.activeAdapterToolNames.has(name),
+    ),
+    calendar: ["list_events", "create_event", "update_event", "delete_event"].some((name) =>
+      adapterState?.activeAdapterToolNames.has(name),
+    ),
+  };
   const diagnostics = dynamicCatalog?.diagnostics.length ? dynamicCatalog.diagnostics : undefined;
   const result = (
     status: AgentStatus,
@@ -128,15 +149,17 @@ export async function runCaptureAgent(
   if (input.kind === "text" && !transcript.trim())
     return result("empty_transcript", "Nothing heard");
   let names: string[] = [];
-  try {
-    names = (
-      (await env.PIPELINE_KV.get<TaskListEntry[]>(
-        `cache:gtasks:mcp:lists:${userId}`,
-        "json",
-      )) ?? []
-    ).map((x) => x.title);
-  } catch {
-    /* cache is optional */
+  if (adapterState?.tasks?.enabledToolsByName.get("list_task_lists")?.permission === "allow") {
+    try {
+      names = (
+        (await env.PIPELINE_KV.get<TaskListEntry[]>(
+          tasks.taskListCacheKey(userId, adapterState.tasks.connection.id, adapterState.tasks.connection.activeGrantId),
+          "json",
+        )) ?? []
+      ).map((x) => x.title);
+    } catch {
+      /* cache is optional */
+    }
   }
   const contents: GeminiContent[] = [
     ...(input.context ?? []),
@@ -171,6 +194,10 @@ export async function runCaptureAgent(
       throw new UpstreamError(409, "search_replay_unavailable");
     for (let turn = 0; turn < 3; turn++) {
       if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
+      const tools = [
+        ...(allDeclarations.length ? [{ functionDeclarations: allDeclarations }] : []),
+        ...(searchEnabled ? [{ googleSearch: {} }] : []),
+      ];
       const generate = () => fetchJson<GeminiGenerateResponse>(
         `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
         {
@@ -189,11 +216,12 @@ export async function runCaptureAgent(
                     input.timezone,
                     names,
                     dynamicCatalog?.promptSummaries,
+                    activeAdapters,
                   ),
                 },
               ],
             },
-            tools: [{ functionDeclarations: allDeclarations }, ...(searchEnabled ? [{ googleSearch: {} }] : [])],
+            ...(tools.length ? { tools } : {}),
             ...(searchEnabled ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
             generationConfig: { temperature: 0.1 },
           }),
@@ -280,6 +308,13 @@ export async function runCaptureAgent(
         return final();
       }
       for (const call of calls) {
+        if (REMOVED_KEEP_TOOLS.has(call.name)) {
+          throw new McpExecutionError(
+            "legacy_integration_removed",
+            "Google Keep integration has been removed",
+            { toolName: call.name },
+          );
+        }
         if (BUILTIN_TOOL_NAMES.has(call.name)) {
           validate(call);
         } else if (!dynamicCatalog?.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
@@ -288,27 +323,15 @@ export async function runCaptureAgent(
       }
       const targets = new Set<string>();
       for (const { name, args } of calls) {
-        if (!/^(update|delete)_/.test(name)) continue;
-        const domain = name.endsWith("task")
-          ? "tasks"
-          : name.endsWith("event")
-            ? "calendar"
-            : "keep";
-        const id = String(
-          args[
-            domain === "tasks"
-              ? "task_id"
-              : domain === "calendar"
-                ? "event_id"
-                : "note_id"
-          ],
-        );
+        if (!ADAPTER_TOOL_SERVICE.has(name) || !/^(update|delete)_/.test(name)) continue;
+        // Let denied/removed tools fall through to dispatch (which checks replay or returns 403 tool_denied).
+        if (!adapterState?.activeAdapterToolNames.has(name)) continue;
+        const domain = ADAPTER_TOOL_SERVICE.get(name)!;
+        const id = String(args[domain === "tasks" ? "task_id" : "event_id"]);
         const container =
           domain === "tasks"
             ? String(args.list_id)
-            : domain === "calendar"
-              ? String(args.calendar_id ?? env.DEFAULT_CALENDAR_ID)
-              : "";
+            : String(args.calendar_id ?? DEFAULT_CALENDAR_ID);
         const target = `${domain}:${container}:${id}`;
         if (targets.has(target))
           return result("ambiguous_target", "Multiple mutations");
@@ -324,49 +347,49 @@ export async function runCaptureAgent(
         if (matching.some((e) => e.ids.length !== 1))
           return result("ambiguous_target", "Multiple matches");
       }
-      const dispatch = async (call: Call, step?: Journal) => {
+      const dispatchAdapter = async (
+        call: Call,
+        ctx: GoogleAdapterContext,
+      ): Promise<TaskItem[] | EventSnapshot[] | SinkMutationResult> => {
         const args = call.args;
         switch (call.name) {
           case "list_tasks":
-            return tasks.listTasks(env, userId, args as ListTasksInput, step);
+            return tasks.listTasks(env, userId, args as ListTasksInput, ctx);
           case "create_task":
-            return tasks.createTask(env, userId, args as CreateTaskInput, input.recordedAt, input.timezone, step);
+            return tasks.createTask(env, userId, args as CreateTaskInput, input.recordedAt, input.timezone, ctx);
           case "update_task":
-            return tasks.updateTask(env, userId, args as UpdateTaskInput, input.recordedAt, input.timezone, step);
+            return tasks.updateTask(env, userId, args as UpdateTaskInput, input.recordedAt, input.timezone, ctx);
           case "delete_task":
-            return tasks.deleteTask(env, userId, args as DeleteTaskInput, step);
+            return tasks.deleteTask(env, userId, args as DeleteTaskInput, ctx);
           case "list_events":
             return calendar.listEvents(
               env,
               userId,
               input.recordedAt,
               args as ListEventsInput,
-              input.timezone, step,
+              input.timezone,
+              ctx,
             );
           case "create_event":
             return calendar.createEvent(
               env,
               userId,
               args as CreateEventInput,
-              input.recordedAt, input.timezone, step,
+              input.recordedAt,
+              input.timezone,
+              ctx,
             );
           case "update_event":
             return calendar.updateEvent(
               env,
               userId,
               args as UpdateEventInput,
-              input.recordedAt, input.timezone, step,
+              input.recordedAt,
+              input.timezone,
+              ctx,
             );
           case "delete_event":
-            return calendar.deleteEvent(env, userId, args as DeleteEventInput, step);
-          case "search_notes":
-            return keep.searchNotes(env, userId, args as SearchNotesInput);
-          case "create_note":
-            return keep.createNote(env, userId, args as CreateNoteInput);
-          case "update_note":
-            return keep.updateNote(env, userId, args as UpdateNoteInput);
-          case "delete_note":
-            return keep.deleteNote(env, userId, args as DeleteNoteInput);
+            return calendar.deleteEvent(env, userId, args as DeleteEventInput, ctx);
           default:
             throw new UpstreamError(502, "gemini");
         }
@@ -416,11 +439,54 @@ export async function runCaptureAgent(
           values.push(dispatched.response);
           continue;
         }
-        const step = journal?.at(stepKey);
-        const work = () => dispatch(command, step);
-        let value;
+        const adapterService = ADAPTER_TOOL_SERVICE.get(command.name);
+        const resolved = adapterService ? adapterState?.[adapterService] : null;
+        if (!adapterService || !resolved || !adapterState?.activeAdapterToolNames.has(command.name)) {
+          if (env.DB) {
+            const replayed = await replayExistingAdapterInvocation<
+              TaskItem[] | EventSnapshot[] | SinkMutationResult
+            >(env.DB, userId, fallbackCaptureId, stepKey, command.name, command.args);
+            if (replayed.found) {
+              values.push(replayed.value);
+              if (!Array.isArray(replayed.value)) {
+                actions.push(replayed.value.action);
+                undoEntries.push(replayed.value.undoEntry);
+              }
+              continue;
+            }
+          }
+          throw new McpExecutionError(
+            "tool_denied",
+            "This integration tool is disabled or no longer available",
+            { toolName: command.name },
+          );
+        }
+        const remainingMs = Math.max(1_000, deadlineMs - Date.now());
+        const configuredTimeout = input.mcpDispatchOptions?.timeoutMs ?? 15_000;
+        const adapterCtx: GoogleAdapterContext = {
+          connectionId: resolved.connection.id,
+          connectionName: resolved.connection.name,
+          endpointUrl: resolved.connection.endpointUrl,
+          endpointHost: resolved.connection.endpointHost,
+          grantId: resolved.connection.activeGrantId,
+          clientCaptureId: fallbackCaptureId,
+          stepPrefix: stepKey,
+          decision: journal?.decision,
+          dispatchOptions: {
+            ...input.mcpDispatchOptions,
+            timeoutMs: Math.min(configuredTimeout, remainingMs),
+          },
+        };
+        let value: TaskItem[] | EventSnapshot[] | SinkMutationResult;
         try {
-          value = step ? await step.memo("outcome", work) : await work();
+          value = await runWithAdapterGate({
+            env,
+            userId,
+            context: adapterCtx,
+            primaryToolName: command.name,
+            adapterArgs: command.args,
+            execute: (ctx) => dispatchAdapter(command, ctx),
+          });
         } catch (error) {
           if (!(error instanceof tasks.TaskUpdateInterrupted)) throw error;
           actions.push(error.mutation.action);
@@ -452,12 +518,7 @@ export async function runCaptureAgent(
           continue;
         }
         if (Array.isArray(value)) {
-          const domain =
-            call.name === "list_tasks"
-              ? "tasks"
-              : call.name === "list_events"
-                ? "calendar"
-                : "keep";
+          const domain = call.name === "list_tasks" ? "tasks" : "calendar";
           if (domain === "tasks")
             evidence.push({
               domain,
@@ -469,10 +530,7 @@ export async function runCaptureAgent(
           else
             evidence.push({
               domain,
-              container:
-                domain === "calendar"
-                  ? String(call.args.calendar_id ?? env.DEFAULT_CALENDAR_ID)
-                  : "",
+              container: String(call.args.calendar_id ?? DEFAULT_CALENDAR_ID),
               ids: value.map((x) => x.id),
             });
         }
@@ -489,7 +547,7 @@ export async function runCaptureAgent(
         text &&
         !calls.some(
           (call) =>
-            /^(list_|search_)/.test(call.name) ||
+            /^list_/.test(call.name) ||
             dynamicCatalog?.byFunctionName.has(call.name) ||
             (!BUILTIN_TOOL_NAMES.has(call.name) && call.name.startsWith("mcp_")),
         )
@@ -504,7 +562,7 @@ export async function runCaptureAgent(
         turn === 2 &&
         calls.some(
           (c) =>
-            /^(list_|search_)/.test(c.name) ||
+            /^list_/.test(c.name) ||
             dynamicCatalog?.byFunctionName.get(c.name)?.isReadOnly === true,
         ) &&
         !actions.length &&
@@ -519,15 +577,24 @@ export async function runCaptureAgent(
     return synthesize();
   };
   const compensate = async () => {
+    const refreshedGrants = new Map<string, string>();
     for (let index = undoEntries.length - 1; index >= 0; index--) {
       const entry = undoEntries[index];
       if (!entry) continue;
       try {
+        const ctx = await resolveUndoAdapterContext({
+          env,
+          userId,
+          entry,
+          captureId: `compensate-${fallbackCaptureId}`,
+          index,
+          refreshedGrants,
+          dispatchOptions: input.mcpDispatchOptions,
+        });
         if (entry.domain === "tasks")
-          await tasks.revertTaskEntry(env, userId, entry);
+          await tasks.revertTaskEntry(env, userId, entry, ctx);
         else if (entry.domain === "calendar")
-          await calendar.revertEventEntry(env, userId, entry);
-        else await keep.revertNoteEntry(env, userId, entry);
+          await calendar.revertEventEntry(env, userId, entry, ctx);
         undoEntries.splice(index, 1);
         actions.splice(index, 1);
       } catch {

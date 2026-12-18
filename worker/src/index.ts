@@ -16,8 +16,6 @@ import {
   handleHistoryDeleteConfirm,
   handleHistoryDelete,
   handleNotFound,
-  handleSetupGoogleCallback,
-  handleSetupGoogleConnect,
   handleSetupLinkDevice,
   handleSetupLogout,
   handleSetupPage,
@@ -90,6 +88,9 @@ const displayErrors = {
   tool_unavailable: "Tool unavailable",
   invalid_arguments: "Invalid tool arguments",
   request_rejected: "Integration rejected action",
+  undo_unavailable: "Undo unavailable",
+  legacy_integration_removed: "Integration removed",
+  stale_capture: "Capture expired; please record again",
 };
 
 function errorResponse(error: unknown): ApiErrorResponse {
@@ -111,8 +112,9 @@ function errorResponse(error: unknown): ApiErrorResponse {
   return { error: code, display_summary: displayErrors[code] };
 }
 
-function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 502 {
+function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 410 | 502 {
   if (code === "invalid_arguments") return 400;
+  if (code === "legacy_integration_removed") return 410;
   if (
     code === "approval_denied" ||
     code === "google_policy_block" ||
@@ -127,7 +129,9 @@ function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 502 {
     code === "search_replay_unavailable" ||
     code === "approval_unavailable" ||
     code === "write_outcome_unknown" ||
-    code === "approval_invalidated"
+    code === "approval_invalidated" ||
+    code === "stale_capture" ||
+    code === "undo_unavailable"
   ) return 409;
   return 502;
 }
@@ -172,8 +176,6 @@ app.get("/setup/history/:conversation_id/delete", handleHistoryDeleteConfirm);
 app.post("/setup/history/:conversation_id/delete", handleHistoryDelete);
 app.get("/setup/signin", handleSetupSignIn);
 app.get("/setup/callback", handleSetupSignInCallback);
-app.post("/setup/google/connect", handleSetupGoogleConnect);
-app.get("/setup/google/callback", handleSetupGoogleCallback);
 app.get("/oauth/client-metadata.json", handleClientMetadataDocument);
 app.get("/setup/integrations/oauth/callback", handleIntegrationOAuthCallback);
 app.get("/setup/integrations", handleIntegrationsList);
@@ -320,9 +322,14 @@ app.post("/v1/capture", async (c) => {
     if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
     if (await journal.get("cancelled"))
       return c.json({ error: "capture_cancelled", display_summary: "Capture cancelled by Undo" }, 409);
-    const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}` }));
+    const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}`, contractVersion: 1 }));
     if (saved.fingerprint !== fingerprint) return invalid();
     if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
+    // Older deployments journaled built-in Google tool calls in KV without durable
+    // connection/grant identity. Never resume that incomplete work after migration.
+    if (saved.contractVersion !== 1) {
+      return c.json({ error: "stale_capture", display_summary: displayErrors.stale_capture }, 409);
+    }
     const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"]; mcp_actions?: CaptureResponse["mcp_actions"] } | boolean>("search-nonreplayable");
     if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
     const durable = previous_client_capture_id && c.env.DB
@@ -473,7 +480,7 @@ app.delete("/v1/capture/:capture_id", async (c) => {
       ? c.json(result, 200)
       : c.json({ error: "not_found", display_summary: "Item not found" }, 404);
   } catch (error) {
-    if (!(error instanceof ApprovalRequired)) throw error;
+    if (!(error instanceof ApprovalRequired || error instanceof McpApprovalRequired)) throw error;
     await rememberApproval(journal, error);
     return c.json(approvalResponse(error, { capture_id: captureId, undone: false }), 409);
   } finally {

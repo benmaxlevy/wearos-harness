@@ -89,13 +89,9 @@ function makeMockEnv(db: D1Database, overrides?: Partial<Env>): Env {
     PIPELINE_KV: mockKv(),
     DB: db,
     GEMINI_MODEL: "gemini-2.5-flash",
-    DEFAULT_TASKS_LIST: "My Tasks",
-    DEFAULT_CALENDAR_ID: "primary",
-    KEEP_BRIDGE_URL: "",
     GEMINI_API_KEY: "test-gemini-key",
     GOOGLE_CLIENT_ID: "test-google-client-id",
     GOOGLE_CLIENT_SECRET: "test-google-client-secret",
-    KEEP_BRIDGE_TOKEN: "",
     INTEGRATION_ENCRYPTION_KEY: KEY_V1,
     ...overrides,
   };

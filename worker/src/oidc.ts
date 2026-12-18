@@ -1,4 +1,5 @@
 import { sha256Hex, timingSafeEqual } from "./auth";
+import type { GoogleTokenResponse } from "./types/auth";
 import type { Env } from "./types/env";
 import type {
   GoogleIdTokenClaims,
@@ -96,6 +97,40 @@ function matchesAudience(aud: string | string[] | undefined, clientId: string): 
     return aud.some((entry) => typeof entry === "string" && timingSafeEqual(entry, clientId));
   }
   return false;
+}
+
+/** Exchanges an OIDC sign-in authorization code at Google's token endpoint (no integration scopes or token storage). */
+export async function exchangeGoogleSignInCode(
+  env: Env,
+  code: string,
+  redirectUri: string,
+): Promise<GoogleTokenResponse> {
+  const token = await fetchJson<GoogleTokenResponse>(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+        client_id: env.GOOGLE_CLIENT_ID,
+        client_secret: env.GOOGLE_CLIENT_SECRET,
+      }),
+    },
+    "google_oidc",
+  );
+  if (
+    !token ||
+    typeof token.access_token !== "string" ||
+    !token.access_token ||
+    typeof token.expires_in !== "number" ||
+    !Number.isFinite(token.expires_in) ||
+    token.expires_in <= 0
+  ) {
+    throw new UpstreamError(502, "google_oidc");
+  }
+  return token;
 }
 
 /** Verifies a Google OIDC ID token's RS256 signature, issuer, audience, expiry, subject, and nonce hash. */

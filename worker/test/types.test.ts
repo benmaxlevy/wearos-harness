@@ -9,18 +9,16 @@ test("auth and capture contracts", () => {
   const request: C.CaptureJsonRequest = { transcript: "t", recorded_at: "r", timezone: "UTC", client_capture_id: "c" };
   const result: C.CaptureResponse = { capture_id: "c", client_capture_id: "c", transcript: "t", actions: [{ domain: "tasks", op: "create", title: "t", external_id: "i", detail: "d" }], display_summary: "s", display_subtitle: "s" };
   const undo: C.UndoResponse = { capture_id: "c", undone: true, reverted_count: 1 };
-  const health: C.HealthResponse = { status: "ok", oauth_configured: true, keep_configured: false };
+  const health: C.HealthResponse = { status: "ok" };
   expect([token.expires_in, request.transcript, result.actions.length, undo.reverted_count, health.status]).toEqual([3600, "t", 1, 1, "ok"]);
 });
 
 test("tool inputs, outputs and snapshots", () => {
   const task: S.TaskSnapshot = { id: "t", title: "task", status: "needsAction", due: "d", notes: "n", extra: true };
   const event: S.EventSnapshot = { id: "e", summary: "s", start: { dateTime: "a", timeZone: "UTC" }, end: { date: "b" }, location: "l", description: "d", attendees: [{ email: "a" }], extra: true };
-  const note: S.NoteSnapshot = { id: "n", title: "n", body: "b", list_items: [{ text: "i", checked: false }], labels: ["l"] };
   const entries: S.UndoEntry[] = [
-    { domain: "tasks", op: "update", external_id: "t", container_id: "l", before_snapshot: task, undone: false },
-    { domain: "calendar", op: "delete", external_id: "e", container_id: "c", before_snapshot: event, undone: false },
-    { domain: "keep", op: "update", external_id: "n", container_id: "", before_snapshot: note, undone: false },
+    { domain: "tasks", op: "update", external_id: "t", container_id: "l", connection_id: "con_1", grant_id: "gr_1", before_snapshot: task, undone: false },
+    { domain: "calendar", op: "delete", external_id: "e", container_id: "c", connection_id: "con_2", grant_id: "gr_2", before_snapshot: event, undone: false },
     { domain: "keep", op: "create", external_id: "n", container_id: "", before_snapshot: null, undone: false },
   ];
   const mutation: S.SinkMutationResult = { action: { domain: "tasks", op: "update", title: "t", external_id: "t", detail: "d" }, undoEntry: entries[0]! };
@@ -33,21 +31,16 @@ test("tool inputs, outputs and snapshots", () => {
     { summary: "s", start_iso: "a", end_iso: "b", all_day: true, location: "l", description: "d", calendar_id: "c" } satisfies S.CreateEventInput,
     { event_id: "e", calendar_id: "c", summary: "s", start_iso: "a", end_iso: "b", all_day: true, location: "l", description: "d" } satisfies S.UpdateEventInput,
     { event_id: "e", calendar_id: "c" } satisfies S.DeleteEventInput,
-    { query: "q", labels: ["l"], include_archived: true } satisfies S.SearchNotesInput,
-    { title: "n", body: "b", list_items: ["i"], labels: ["l"] } satisfies S.CreateNoteInput,
-    { note_id: "n", title: "t", replace_body: "b", append_text: "a", add_list_items: ["a"], remove_list_items: ["r"], check_list_items: ["c"] } satisfies S.UpdateNoteInput,
-    { note_id: "n" } satisfies S.DeleteNoteInput,
   ];
   const tasks: S.ListTasksOutput = [{ ...task, list_id: "l" }];
   const events: S.ListEventsOutput = [event];
-  const notes: S.SearchNotesOutput = [note];
   const raw: S.GoogleTasksResponse = { items: [task] };
-  const outputs: [S.CreateTaskOutput, S.UpdateTaskOutput, S.DeleteTaskOutput, S.CreateEventOutput, S.UpdateEventOutput, S.DeleteEventOutput, S.CreateNoteOutput, S.UpdateNoteOutput, S.DeleteNoteOutput] = [mutation, mutation, mutation, mutation, mutation, mutation, mutation, mutation, mutation];
+  const outputs: [S.CreateTaskOutput, S.UpdateTaskOutput, S.DeleteTaskOutput, S.CreateEventOutput, S.UpdateEventOutput, S.DeleteEventOutput] = [mutation, mutation, mutation, mutation, mutation, mutation];
   expectTypeOf<S.TaskItem["list_id"]>().toEqualTypeOf<string>();
   expectTypeOf<Extract<S.UndoEntry, { domain: "tasks" }>["before_snapshot"]>().toEqualTypeOf<S.TaskSnapshot | null>();
   expectTypeOf<Extract<S.UndoEntry, { domain: "calendar" }>["before_snapshot"]>().toEqualTypeOf<S.EventSnapshot | null>();
-  expectTypeOf<Extract<S.UndoEntry, { domain: "keep" }>["before_snapshot"]>().toEqualTypeOf<S.NoteSnapshot | null>();
-  expect([inputs.length, tasks.length, events.length, notes.length, outputs.length, raw.items?.length]).toEqual([12, 1, 1, 1, 9, 1]);
+  expectTypeOf<Extract<S.UndoEntry, { domain: "keep" }>["before_snapshot"]>().toEqualTypeOf<Record<string, unknown> | null>();
+  expect([inputs.length, tasks.length, events.length, outputs.length, raw.items?.length]).toEqual([8, 1, 1, 6, 1]);
 });
 
 test("Gemini and agent variants", () => {

@@ -148,16 +148,11 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       PIPELINE_KV: kv,
       DB: db,
       GEMINI_MODEL: "gemini-3.5-flash-lite",
-      DEFAULT_TASKS_LIST: "My Tasks",
-      DEFAULT_CALENDAR_ID: "primary",
-      KEEP_BRIDGE_URL: "",
       GOOGLE_SIGNIN_REDIRECT_URI: `${ORIGIN}/setup/callback`,
-      GOOGLE_CONNECT_REDIRECT_URI: `${ORIGIN}/setup/google/callback`,
       ENROLLMENT_MODE: "open",
       GEMINI_API_KEY: "gemini-key",
       GOOGLE_CLIENT_ID: "harness-google-client-id",
       GOOGLE_CLIENT_SECRET: "harness-google-client-secret",
-      KEEP_BRIDGE_TOKEN: "",
       INTEGRATION_ENCRYPTION_KEY: TEST_KEY_V1,
     };
     cryptoEnv = { INTEGRATION_ENCRYPTION_KEY: TEST_KEY_V1 };

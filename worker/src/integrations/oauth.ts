@@ -60,6 +60,7 @@ import {
   getConnection,
   getConnectionSecrets,
   getOAuthProfileCredentials,
+  isGrantRotation,
   markConnectionStatus,
   saveConnectionCatalog,
   saveConnectionSecrets,
@@ -1429,7 +1430,8 @@ async function resolveLatestActiveOAuthHeaders(
 ): Promise<McpConnectionAuthHeadersResult | null> {
   const latest = await getConnectionSecrets(db, env, userId, connectionId);
   if (!latest || latest.payload.kind !== "oauth") return null;
-  if (previousGrantId && latest.grantId === previousGrantId) return null;
+  if (previousGrantId && (latest.grantId === previousGrantId ||
+      !await isGrantRotation(db, userId, connectionId, previousGrantId, latest.grantId))) return null;
   if (!isTokenFresh(latest.payload.expiresAt, nowMs, leewayMs)) return null;
   return {
     kind: "headers",
@@ -1742,6 +1744,7 @@ async function executeRefreshToken(
       resource: payload.resource,
       expectedGrantId: initialGrantId,
       preservePendingApprovals: true,
+      recordGrantRotation: true,
       nowIso,
     });
     if (!updatedConnection?.activeGrantId) {

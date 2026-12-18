@@ -3,17 +3,12 @@ export type Env = {
   DB?: D1Database;
   GEMINI_MODEL: string;
   GEMINI_SEARCH_ENABLED?: string;
-  DEFAULT_TASKS_LIST: string;
-  DEFAULT_CALENDAR_ID: string;
-  KEEP_BRIDGE_URL: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;
-  GOOGLE_CONNECT_REDIRECT_URI?: string;
   ENROLLMENT_MODE?: string;
   ALLOWED_GOOGLE_SUBS?: string;
   GEMINI_API_KEY: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
-  KEEP_BRIDGE_TOKEN: string;
   INTEGRATION_ENCRYPTION_KEY?: string;
   INTEGRATION_ENCRYPTION_KEYS?: string;
   MCP_OAUTH_REDIRECT_URI?: string;
@@ -53,6 +48,9 @@ export type ErrorCode =
   | "tool_unavailable"
   | "invalid_arguments"
   | "request_rejected"
+  | "undo_unavailable"
+  | "legacy_integration_removed"
+  | "stale_capture"
   | "upstream_error"
   | "not_found";
 export type ApiErrorResponse = {

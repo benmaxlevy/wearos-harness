@@ -13,16 +13,16 @@ import type {
 } from "../src/types/pairing";
 import type { SetupUserRow } from "../src/types/setup";
 import { createMockD1 } from "./helpers/mockD1";
+import { seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoogleConnections";
 import { mockFetch } from "./helpers/mockFetch";
 import { mockKv } from "./helpers/mockKv";
+import { mockMcp } from "./helpers/mockMcp";
 import { createMockOidcSigner } from "./helpers/mockOidc";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
-const KEEP_NOTES_URL = "https://keep.example.test/notes";
-const KEEP_TRASH_URL = "https://keep.example.test/notes/note_123/trash";
 
 const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(
   crypto.subtle,
@@ -99,17 +99,13 @@ describe("WKR-015 watch pairing and device management", () => {
       PIPELINE_KV: kv,
       DB: db,
       GEMINI_MODEL: "gemini-3.5-flash-lite",
-      DEFAULT_TASKS_LIST: "My Tasks",
-      DEFAULT_CALENDAR_ID: "primary",
-      KEEP_BRIDGE_URL: "https://keep.example.test",
       GOOGLE_SIGNIN_REDIRECT_URI: "https://example.test/setup/callback",
-      GOOGLE_CONNECT_REDIRECT_URI: "https://example.test/setup/google/callback",
       ENROLLMENT_MODE: "open",
       ALLOWED_GOOGLE_SUBS: "",
       GEMINI_API_KEY: "gemini-key",
       GOOGLE_CLIENT_ID: "google-client-id",
       GOOGLE_CLIENT_SECRET: "google-client-secret",
-      KEEP_BRIDGE_TOKEN: "keep-token",
+      INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
     };
   });
 
@@ -284,7 +280,14 @@ describe("WKR-015 watch pairing and device management", () => {
     };
   }
 
-  function mockKeepNoteCaptureAndUndo(expectedUserId: string) {
+  async function mockTaskCaptureAndUndo(expectedUserId: string) {
+    await seedGoogleMcpConnection({
+      db,
+      env,
+      userId: expectedUserId,
+      service: "tasks",
+      accessToken: `tasks-tok-${expectedUserId}`,
+    });
     let geminiCalls = 0;
     return mockFetch([
       {
@@ -301,8 +304,8 @@ describe("WKR-015 watch pairing and device management", () => {
                     parts: [
                       {
                         functionCall: {
-                          name: "create_note",
-                          args: { title: "Packing List", body: "Charger" },
+                          name: "create_task",
+                          args: { title: "Packing List", notes: "Charger" },
                         },
                       },
                     ],
@@ -320,9 +323,9 @@ describe("WKR-015 watch pairing and device management", () => {
                     {
                       text: JSON.stringify({
                         status: "ok",
-                        transcript: "Save packing list note",
+                        transcript: "Add packing list task",
                         display_summary: "Saved: Packing List",
-                        display_subtitle: "Keep",
+                        display_subtitle: "Tasks",
                       }),
                     },
                   ],
@@ -332,26 +335,19 @@ describe("WKR-015 watch pairing and device management", () => {
           });
         },
       },
-      {
-        method: "POST",
-        url: KEEP_NOTES_URL,
-        response: (request) => {
-          expect(request.headers.get("X-User-Id")).toBe(expectedUserId);
-          return Response.json({
-            id: "note_123",
-            title: "Packing List",
-            body: "Charger",
-          });
-        },
-      },
-      {
-        method: "POST",
-        url: KEEP_TRASH_URL,
-        response: (request) => {
-          expect(request.headers.get("X-User-Id")).toBe(expectedUserId);
-          return Response.json({ ok: true });
-        },
-      },
+      mockMcp("tasks", (rpc, request) => {
+        expect(request.headers.get("Authorization")).toBe(`Bearer tasks-tok-${expectedUserId}`);
+        if (rpc.params.name === "list_task_lists") {
+          return { taskLists: [{ id: "~default", title: "My Tasks" }] };
+        }
+        if (rpc.params.name === "create_task") {
+          return { id: "task_123", title: "Packing List", taskListId: "~default" };
+        }
+        if (rpc.params.name === "delete_task") {
+          return { id: "task_123", deleted: true };
+        }
+        throw new Error(`Unexpected tasks tool: ${rpc.params.name}`);
+      }),
     ]);
   }
 
@@ -435,7 +431,7 @@ describe("WKR-015 watch pairing and device management", () => {
     ]);
 
     // Watch uses device_token for /v1/capture and DELETE /v1/capture/:id
-    const fetchMock = mockKeepNoteCaptureAndUndo(alice.userId);
+    await mockTaskCaptureAndUndo(alice.userId);
     const captureIdClient = "550e8400-e29b-41d4-a716-446655440010";
     const captureRes = await req("/v1/capture", {
       method: "POST",
@@ -445,7 +441,7 @@ describe("WKR-015 watch pairing and device management", () => {
         "Idempotency-Key": captureIdClient,
       },
       body: JSON.stringify({
-        transcript: "Save packing list note",
+        transcript: "Add packing list task",
         recorded_at: "2026-12-16T10:00:00-05:00",
         timezone: "America/New_York",
         client_capture_id: captureIdClient,
@@ -465,7 +461,6 @@ describe("WKR-015 watch pairing and device management", () => {
       undone: true,
       reverted_count: 1,
     });
-    fetchMock.assertCalls(4);
   });
 
   it("rejects expired codes and invalid polling secrets without issuing a credential", async () => {
@@ -730,7 +725,7 @@ describe("WKR-015 watch pairing and device management", () => {
     expect((await checkAuth(watch1.deviceToken, "550e8400-e29b-41d4-a716-446655440024")).status).toBe(401);
 
     // Watch 2 keeps working for capture + Undo
-    const fetchMock = mockKeepNoteCaptureAndUndo(alice.userId);
+    await mockTaskCaptureAndUndo(alice.userId);
     const capUuid = "550e8400-e29b-41d4-a716-446655440025";
     const capRes = await req("/v1/capture", {
       method: "POST",
@@ -740,7 +735,7 @@ describe("WKR-015 watch pairing and device management", () => {
         "Idempotency-Key": capUuid,
       },
       body: JSON.stringify({
-        transcript: "Save packing list note",
+        transcript: "Add packing list task",
         recorded_at: "2026-12-16T10:00:00-05:00",
         timezone: "America/New_York",
         client_capture_id: capUuid,
@@ -753,7 +748,6 @@ describe("WKR-015 watch pairing and device management", () => {
       headers: { Authorization: `Bearer ${watch2.deviceToken}` },
     });
     expect(undoRes.status).toBe(200);
-    fetchMock.assertCalls(4);
   });
 
   it("isolates devices and capture Undo across accounts and enforces auth/CSRF/HTML escaping", async () => {
@@ -822,7 +816,7 @@ describe("WKR-015 watch pairing and device management", () => {
     expect(crossRemove.status).toBe(404);
 
     // Alice creates a capture; Bob cannot Undo Alice's capture_id with Bob's device key
-    const fetchMock = mockKeepNoteCaptureAndUndo(alice.userId);
+    await mockTaskCaptureAndUndo(alice.userId);
     const capUuid = "550e8400-e29b-41d4-a716-446655440030";
     const captureRes = await req("/v1/capture", {
       method: "POST",
@@ -832,7 +826,7 @@ describe("WKR-015 watch pairing and device management", () => {
         "Idempotency-Key": capUuid,
       },
       body: JSON.stringify({
-        transcript: "Save packing list note",
+        transcript: "Add packing list task",
         recorded_at: "2026-12-16T10:00:00-05:00",
         timezone: "America/New_York",
         client_capture_id: capUuid,
@@ -858,7 +852,6 @@ describe("WKR-015 watch pairing and device management", () => {
       undone: true,
       reverted_count: 1,
     });
-    fetchMock.assertCalls(4);
   });
 
   it("supports custom label overrides, X-Forwarded-For fallback, invalid payload 400s, and 503 without DB", async () => {

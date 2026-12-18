@@ -12,8 +12,6 @@ describe("scaffold", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       status: "ok",
-      oauth_configured: false,
-      keep_configured: false,
     });
   });
   it("expires keys and lists prefixes", async () => {

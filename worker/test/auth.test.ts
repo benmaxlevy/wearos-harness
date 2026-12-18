@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { timingSafeEqual, sha256Hex, requireWatchAuth, getGoogleAccessToken, getHealthStatus } from "../src/auth";
+import { timingSafeEqual, sha256Hex, requireWatchAuth, getHealthStatus } from "../src/auth";
+import { exchangeGoogleSignInCode } from "../src/oidc";
 import type { Env, AppVariables } from "../src/types/env";
 import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
 import { UpstreamError } from "../src/utils/http";
@@ -21,7 +22,7 @@ const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(crypto.subtle, "
 beforeEach(() => {
   kv = mockKv();
   devices = mockDeviceAuth();
-  env = { PIPELINE_KV: kv, DB: devices.db, GOOGLE_CLIENT_ID: "client", GOOGLE_CLIENT_SECRET: "client-secret", KEEP_BRIDGE_URL: "https://keep" } as Env;
+  env = { PIPELINE_KV: kv, DB: devices.db, GOOGLE_CLIENT_ID: "client", GOOGLE_CLIENT_SECRET: "client-secret" } as Env;
   Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]) });
 });
 afterEach(() => {
@@ -50,30 +51,27 @@ describe("authentication", () => {
     env.DB = undefined;
     expect((await request("/v1/test", { headers: { Authorization: "Bearer watch" } })).status).toBe(401);
   });
-  it("isolates cached and refreshed tokens, with safe upstream errors", async () => {
+  it("exchanges OIDC sign-in authorization codes without storing integration tokens", async () => {
     const put = vi.spyOn(kv, "put");
-    await kv.put("oauth:google:access_token:alice", "alice-token");
-    await kv.put("oauth:google:refresh_token:bob", "bob-refresh");
     const fetch = mockFetch([{ method: "POST", url: tokenUrl, response: async req => {
       const form = new URLSearchParams(await req.text());
-      expect(form.get("refresh_token")).toBe("bob-refresh");
-      expect(form.get("grant_type")).toBe("refresh_token");
-      return Response.json({ access_token: "bob-token", expires_in: 100 });
+      expect(form.get("code")).toBe("signin-code");
+      expect(form.get("grant_type")).toBe("authorization_code");
+      expect(form.get("redirect_uri")).toBe("https://example.test/setup/callback");
+      return Response.json({ access_token: "oidc-token", expires_in: 3600, id_token: "id.jwt.sig" });
     } }]);
-    expect(await getGoogleAccessToken(env, "alice")).toBe("alice-token");
-    fetch.assertCalls(0);
-    expect(await getGoogleAccessToken(env, "bob")).toBe("bob-token");
-    expect(put).toHaveBeenCalledWith("oauth:google:access_token:bob", "bob-token", { expirationTtl: 60 });
-    await expect(getGoogleAccessToken(env, "missing")).rejects.toBeInstanceOf(UpstreamError);
-    await kv.delete("oauth:google:access_token:bob");
+    const result = await exchangeGoogleSignInCode(env, "signin-code", "https://example.test/setup/callback");
+    expect(result.id_token).toBe("id.jwt.sig");
+    expect(put).not.toHaveBeenCalled();
+    fetch.assertCalls(1);
+
     mockFetch([{ method: "POST", url: tokenUrl, response: Response.json({ access_token: "secret", expires_in: 0 }) }]);
-    await expect(getGoogleAccessToken(env, "bob")).rejects.toBeInstanceOf(UpstreamError);
+    await expect(exchangeGoogleSignInCode(env, "bad", "https://example.test/setup/callback")).rejects.toBeInstanceOf(UpstreamError);
   });
-  it("reports configuration without exposing tokens", async () => {
+  it("reports minimal health without legacy Google OAuth or Keep fields", async () => {
     const list = vi.spyOn(kv, "list");
-    expect(await getHealthStatus(env)).toEqual({ status: "ok", oauth_configured: false, keep_configured: true });
-    await kv.put("oauth:google:refresh_token:alice", "secret-token");
-    expect(await getHealthStatus(env)).toEqual({ status: "ok", oauth_configured: true, keep_configured: true });
-    expect(list).toHaveBeenCalledWith({ prefix: "oauth:google:refresh_token:", limit: 1 });
+    await kv.put("oauth:google:refresh_token:alice", "legacy-secret-token");
+    expect(await getHealthStatus(env)).toEqual({ status: "ok" });
+    expect(list).not.toHaveBeenCalled();
   });
 });

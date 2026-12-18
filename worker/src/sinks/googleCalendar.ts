@@ -1,33 +1,52 @@
-import { googleMcp, type Journal } from "../mcp";
 import type { Env } from "../types/env";
+import type { GoogleAdapterContext } from "../types/integrations";
 import type {
   CreateEventInput, DeleteEventInput, EventDateTime, EventSnapshot,
   ListEventsInput, SinkMutationResult, UndoEntry, UpdateEventInput,
 } from "../types/sinks";
 import { UpstreamError } from "../utils/http";
 import { addDays, calendarTime, eventInstant, eventTime } from "../utils/time";
-import { revertEventEntry as revertLegacyEvent } from "./legacyCalendar";
+import { DEFAULT_CALENDAR_ID, createAdapterCaller } from "./googleAdapter";
 
 function result(
-  op: "create" | "update" | "delete", calendar: string, event: EventSnapshot,
-  before: EventSnapshot | null, changed?: string[],
+  op: "create" | "update" | "delete",
+  calendar: string,
+  event: EventSnapshot,
+  before: EventSnapshot | null,
+  context: GoogleAdapterContext,
+  changed?: string[],
 ): SinkMutationResult {
   if (!event.id) throw new UpstreamError(502, "google_calendar");
   return {
     action: { domain: "calendar", op, title: event.summary ?? "", external_id: event.id, backend: "mcp",
       detail: event.start?.dateTime ?? event.start?.date ?? "" },
-    undoEntry: { domain: "calendar", op, external_id: event.id, container_id: calendar, backend: "mcp",
-      before_snapshot: before, changed, undone: false },
+    undoEntry: {
+      domain: "calendar",
+      op,
+      external_id: event.id,
+      container_id: calendar,
+      backend: "mcp",
+      connection_id: context.connectionId,
+      grant_id: context.grantId,
+      before_snapshot: before,
+      changed,
+      undone: false,
+    },
   };
 }
 
 export async function listEvents(
-  env: Env, userId: string, recordedAt: string, input: ListEventsInput, zone: string, journal?: Journal,
+  env: Env,
+  userId: string,
+  recordedAt: string,
+  input: ListEventsInput,
+  zone: string,
+  context: GoogleAdapterContext,
 ): Promise<EventSnapshot[]> {
-  const mcp = googleMcp(env, userId, "calendar", journal);
+  const mcp = createAdapterCaller(env, userId, context);
   const anchor = Date.parse(recordedAt);
   const args = {
-    calendarId: input.calendar_id ?? env.DEFAULT_CALENDAR_ID,
+    calendarId: input.calendar_id ?? DEFAULT_CALENDAR_ID,
     orderBy: "startTime", timeZone: zone, fullText: input.query, pageSize: 15,
     startTime: input.time_min_iso ? eventTime(input.time_min_iso, recordedAt, zone, false) : calendarTime(anchor - 86400000, zone),
     endTime: input.time_max_iso ? eventTime(input.time_max_iso, recordedAt, zone, false) : calendarTime(anchor + 14 * 86400000, zone),
@@ -60,18 +79,23 @@ function defaultEnd(start: string, allDay: boolean, zone: string): string {
 }
 
 export async function createEvent(
-  env: Env, userId: string, input: CreateEventInput, recordedAt: string, zone: string, journal?: Journal,
+  env: Env,
+  userId: string,
+  input: CreateEventInput,
+  recordedAt: string,
+  zone: string,
+  context: GoogleAdapterContext,
 ): Promise<SinkMutationResult> {
-  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+  const calendarId = input.calendar_id ?? DEFAULT_CALENDAR_ID;
   const allDay = input.all_day ?? /^\d{4}-\d{2}-\d{2}$|^(today|tomorrow|yesterday)$/.test(input.start_iso);
   const startTime = eventTime(input.start_iso, recordedAt, zone, allDay);
   const endTime = input.end_iso ? eventTime(input.end_iso, recordedAt, zone, allDay) : defaultEnd(startTime, allDay, zone);
-  const mcp = googleMcp(env, userId, "calendar", journal);
+  const mcp = createAdapterCaller(env, userId, context);
   const event = await mcp<EventSnapshot>("create_event", {
     calendarId, summary: input.summary, startTime, endTime, allDay, timeZone: zone,
     location: input.location, description: input.description, ...reminder(input),
   }, true);
-  return result("create", calendarId, event, null);
+  return result("create", calendarId, event, null, context);
 }
 
 function snapshotTime(value: EventDateTime | undefined, zone: string): string {
@@ -82,11 +106,16 @@ function snapshotTime(value: EventDateTime | undefined, zone: string): string {
 }
 
 export async function updateEvent(
-  env: Env, userId: string, input: UpdateEventInput, recordedAt: string, zone: string, journal?: Journal,
+  env: Env,
+  userId: string,
+  input: UpdateEventInput,
+  recordedAt: string,
+  zone: string,
+  context: GoogleAdapterContext,
 ): Promise<SinkMutationResult> {
-  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+  const calendarId = input.calendar_id ?? DEFAULT_CALENDAR_ID;
   const eventId = input.event_id;
-  const mcp = googleMcp(env, userId, "calendar", journal);
+  const mcp = createAdapterCaller(env, userId, context);
   const before = await mcp<EventSnapshot>("get_event", { calendarId, eventId });
   if (before.id !== eventId || before.status === "cancelled") throw new UpstreamError(502, "google_calendar_snapshot");
   const patch: Record<string, unknown> = reminder(input);
@@ -118,24 +147,34 @@ export async function updateEvent(
     }
   }
   const event = await mcp<EventSnapshot>("update_event", { calendarId, eventId, ...patch }, true);
-  return result("update", calendarId, event, before, Object.keys(patch));
+  return result("update", calendarId, event, before, context, Object.keys(patch));
 }
 
-export async function deleteEvent(env: Env, userId: string, input: DeleteEventInput, journal?: Journal): Promise<SinkMutationResult> {
-  const calendarId = input.calendar_id ?? env.DEFAULT_CALENDAR_ID;
+export async function deleteEvent(
+  env: Env,
+  userId: string,
+  input: DeleteEventInput,
+  context: GoogleAdapterContext,
+): Promise<SinkMutationResult> {
+  const calendarId = input.calendar_id ?? DEFAULT_CALENDAR_ID;
   const eventId = input.event_id;
-  const mcp = googleMcp(env, userId, "calendar", journal);
+  const mcp = createAdapterCaller(env, userId, context);
   const before = await mcp<EventSnapshot>("get_event", { calendarId, eventId });
   if (before.id !== eventId || before.status === "cancelled") throw new UpstreamError(502, "google_calendar_snapshot");
   const deleted = await mcp<EventSnapshot>("delete_event", { calendarId, eventId }, true);
   if (deleted.id !== eventId || deleted.status !== "cancelled") throw new UpstreamError(502, "google_calendar");
-  return result("delete", calendarId, before, before);
+  return result("delete", calendarId, before, before, context);
 }
 
-export async function revertEventEntry(env: Env, userId: string, entry: UndoEntry, journal?: Journal): Promise<void> {
+export async function revertEventEntry(
+  env: Env,
+  userId: string,
+  entry: UndoEntry,
+  context: GoogleAdapterContext,
+): Promise<void> {
   if (entry.domain !== "calendar") throw new Error("Expected calendar undo entry");
-  if (entry.backend !== "mcp") return revertLegacyEvent(env, userId, entry);
-  const mcp = googleMcp(env, userId, "calendar", journal);
+  if (entry.backend !== "mcp") throw new Error("Legacy REST calendar Undo is unavailable");
+  const mcp = createAdapterCaller(env, userId, context);
   const { container_id: calendarId, external_id: eventId, before_snapshot: before } = entry;
   if (entry.op === "create") {
     const deleted = await mcp<EventSnapshot>("delete_event", { calendarId, eventId }, true);

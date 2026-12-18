@@ -17,6 +17,7 @@ import {
   deleteOAuthProfile,
   getConnection,
   getConnectionSecrets,
+  isGrantRotation,
   getOAuthProfile,
   getOAuthProfileCredentials,
   listConnectionTools,
@@ -57,6 +58,31 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
   let userA: string;
   let userB: string;
   let cryptoEnv: IntegrationCryptoEnv;
+
+  it("records only CAS-proven OAuth refresh rotations as grant lineage", async () => {
+    const conn = await createConnection(db, userA, {
+      name: "Lineage MCP",
+      endpointUrl: "https://lineage.example.com/mcp",
+      authMode: "oauth",
+      issuer: GOOGLE_ISSUER,
+    });
+    const original = await saveConnectionSecrets(db, cryptoEnv, userA, conn.id, {
+      kind: "oauth", issuer: GOOGLE_ISSUER, accessToken: "v1",
+    });
+    const refreshed = await saveConnectionSecrets(db, cryptoEnv, userA, conn.id, {
+      kind: "oauth", issuer: GOOGLE_ISSUER, accessToken: "v2",
+      expectedGrantId: original!.activeGrantId,
+      preservePendingApprovals: true,
+      recordGrantRotation: true,
+    });
+    expect(await isGrantRotation(db, userA, conn.id, original!.activeGrantId!, refreshed!.activeGrantId!)).toBe(true);
+
+    const reauthorized = await saveConnectionSecrets(db, cryptoEnv, userA, conn.id, {
+      kind: "oauth", issuer: GOOGLE_ISSUER, accessToken: "v3",
+    });
+    expect(await isGrantRotation(db, userA, conn.id, refreshed!.activeGrantId!, reauthorized!.activeGrantId!)).toBe(false);
+    expect(await isGrantRotation(db, userB, conn.id, original!.activeGrantId!, refreshed!.activeGrantId!)).toBe(false);
+  });
 
   beforeEach(async () => {
     const mock = await createMockD1();

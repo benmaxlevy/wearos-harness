@@ -1,35 +1,36 @@
-import { googleMcp, type Journal } from "../mcp";
 import type { Env } from "../types/env";
+import type { GoogleAdapterContext } from "../types/integrations";
 import type {
   CreateTaskInput, DeleteTaskInput, ListTasksInput, McpTask, McpTaskInput, McpTaskList,
   SinkMutationResult, TaskItem, UndoEntry, UpdateTaskInput,
 } from "../types/sinks";
 import { UpstreamError } from "../utils/http";
 import { captureTime } from "../utils/time";
-import { revertTaskEntry as revertLegacyTask } from "./legacyTasks";
+import { DEFAULT_TASKS_LIST, TaskUpdateInterrupted, createAdapterCaller } from "./googleAdapter";
 
-const taskListKey = (userId: string) => `cache:gtasks:mcp:lists:${userId}`;
-type Client = ReturnType<typeof googleMcp>;
+export { TaskUpdateInterrupted };
 
-export class TaskUpdateInterrupted extends Error {
-  constructor(public readonly mutation: SinkMutationResult, cause: unknown) {
-    super("The task fields changed before the status update completed", { cause });
-  }
-}
+export const taskListCacheKey = (userId: string, connectionId: string, grantId: string | null) =>
+  `cache:gtasks:mcp:lists:${userId}:${connectionId}:${grantId ?? "none"}`;
+type Client = ReturnType<typeof createAdapterCaller>;
 
-async function resolveList(env: Env, userId: string, mcp: Client, name?: string): Promise<string> {
-  const key = taskListKey(userId);
-  let cached = await env.PIPELINE_KV.get<McpTaskList[]>(key, "json");
-  if (!cached) {
-    const { taskLists } = await mcp<{ taskLists?: { id: string; title: string }[] }>("list_task_lists", { pageSize: 100 });
-    cached = (taskLists ?? []).map(list => ({ ...list, backend: "mcp" }));
-    await env.PIPELINE_KV.put(key, JSON.stringify(cached), { expirationTtl: 900 });
-  }
-  const matches = cached.filter(list => list.backend === "mcp" &&
-    list.title.toLowerCase() === (name || env.DEFAULT_TASKS_LIST).toLowerCase());
+async function resolveList(
+  env: Env,
+  userId: string,
+  context: GoogleAdapterContext,
+  mcp: Client,
+  name?: string,
+): Promise<string> {
+  // Resolve through the invocation journal on each capture so an Ask or Deny
+  // setting applies to this lookup and its exact result is reused on replay.
+  const { taskLists } = await mcp<{ taskLists?: { id: string; title: string }[] }>("list_task_lists", { pageSize: 100 });
+  const cached: McpTaskList[] = (taskLists ?? []).map(list => ({ ...list, backend: "mcp" }));
+  const key = taskListCacheKey(userId, context.connectionId, context.grantId);
+  await env.PIPELINE_KV.put(key, JSON.stringify(cached), { expirationTtl: 900 });
+  const target = (name || DEFAULT_TASKS_LIST).toLowerCase();
+  const matches = cached.filter(list => list.backend === "mcp" && list.title.toLowerCase() === target);
   if (matches.length === 1) return matches[0]!.id;
-  if (!matches.length && (name || env.DEFAULT_TASKS_LIST).toLowerCase() === "my tasks")
-    return "~default";
+  if (!matches.length && target === "my tasks") return "~default";
   throw new UpstreamError(502, "google_tasks_list");
 }
 
@@ -50,9 +51,16 @@ function schedule(input: McpTaskInput, recordedAt: string, zone: string, updatin
   };
 }
 
-export async function listTasks(env: Env, userId: string, input: ListTasksInput, journal?: Journal): Promise<TaskItem[]> {
-  const mcp = googleMcp(env, userId, "tasks", journal);
-  const taskListId = input.list_name ? await resolveList(env, userId, mcp, input.list_name) : undefined;
+export async function listTasks(
+  env: Env,
+  userId: string,
+  input: ListTasksInput,
+  context: GoogleAdapterContext,
+): Promise<TaskItem[]> {
+  const mcp = createAdapterCaller(env, userId, context);
+  const taskListId = input.list_name
+    ? await resolveList(env, userId, context, mcp, input.list_name)
+    : undefined;
   const result: TaskItem[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < 12; page++) {
@@ -73,34 +81,55 @@ export async function listTasks(env: Env, userId: string, input: ListTasksInput,
 }
 
 function result(
-  op: "create" | "update" | "delete", listId: string, task: McpTask,
-  before: McpTask | null, changed?: string[],
+  op: "create" | "update" | "delete",
+  listId: string,
+  task: McpTask,
+  before: McpTask | null,
+  context: GoogleAdapterContext,
+  changed?: string[],
 ): SinkMutationResult {
   if (!task.id) throw new UpstreamError(502, "google_tasks");
   const detail = [task.scheduledDate, task.scheduledTime?.slice(0, 5), task.timeZone].filter(Boolean).join(" ");
   return {
     action: { domain: "tasks", op, title: task.title ?? "", external_id: task.id, backend: "mcp", detail },
     undoEntry: {
-      domain: "tasks", op, external_id: task.id, backend: "mcp", container_id: task.taskListId ?? listId,
-      before_snapshot: before && { ...before, title: before.title ?? "" }, changed, undone: false,
+      domain: "tasks",
+      op,
+      external_id: task.id,
+      backend: "mcp",
+      connection_id: context.connectionId,
+      grant_id: context.grantId,
+      container_id: task.taskListId ?? listId,
+      before_snapshot: before && { ...before, title: before.title ?? "" },
+      changed,
+      undone: false,
     },
   };
 }
 
 export async function createTask(
-  env: Env, userId: string, input: CreateTaskInput, recordedAt: string, zone: string, journal?: Journal,
+  env: Env,
+  userId: string,
+  input: CreateTaskInput,
+  recordedAt: string,
+  zone: string,
+  context: GoogleAdapterContext,
 ): Promise<SinkMutationResult> {
-  const mcp = googleMcp(env, userId, "tasks", journal);
-  const resolve = () => resolveList(env, userId, mcp, input.list_name);
-  const taskListId = journal ? await journal.memo("list-id", resolve) : await resolve();
+  const mcp = createAdapterCaller(env, userId, context);
+  const taskListId = await resolveList(env, userId, context, mcp, input.list_name);
   const task = await mcp<McpTask>("create_task", { ...schedule(input, recordedAt, zone), taskListId }, true);
-  return result("create", taskListId, task, null);
+  return result("create", taskListId, task, null, context);
 }
 
 export async function updateTask(
-  env: Env, userId: string, input: UpdateTaskInput, recordedAt: string, zone: string, journal?: Journal,
+  env: Env,
+  userId: string,
+  input: UpdateTaskInput,
+  recordedAt: string,
+  zone: string,
+  context: GoogleAdapterContext,
 ): Promise<SinkMutationResult> {
-  const mcp = googleMcp(env, userId, "tasks", journal);
+  const mcp = createAdapterCaller(env, userId, context);
   const taskId = input.task_id;
   const before = await mcp<McpTask>("get_task", { taskId });
   if (before.id !== taskId || before.deleted) throw new UpstreamError(502, "google_tasks_snapshot");
@@ -113,26 +142,36 @@ export async function updateTask(
       changed.push("completed");
     } catch (error) {
       if (!changed.length) throw error;
-      throw new TaskUpdateInterrupted(result("update", input.list_id, task, before, changed), error);
+      throw new TaskUpdateInterrupted(result("update", input.list_id, task, before, context, changed), error);
     }
   }
-  return result("update", input.list_id, task, before, changed);
+  return result("update", input.list_id, task, before, context, changed);
 }
 
-export async function deleteTask(env: Env, userId: string, input: DeleteTaskInput, journal?: Journal): Promise<SinkMutationResult> {
-  const mcp = googleMcp(env, userId, "tasks", journal);
+export async function deleteTask(
+  env: Env,
+  userId: string,
+  input: DeleteTaskInput,
+  context: GoogleAdapterContext,
+): Promise<SinkMutationResult> {
+  const mcp = createAdapterCaller(env, userId, context);
   const taskId = input.task_id;
   const before = await mcp<McpTask>("get_task", { taskId });
   if (before.id !== taskId || before.deleted) throw new UpstreamError(502, "google_tasks_snapshot");
   const deleted = await mcp<McpTask>("delete_task", { taskId }, true);
   if (deleted.id !== taskId || deleted.deleted !== true) throw new UpstreamError(502, "google_tasks");
-  return result("delete", input.list_id, before, before);
+  return result("delete", input.list_id, before, before, context);
 }
 
-export async function revertTaskEntry(env: Env, userId: string, entry: UndoEntry, journal?: Journal): Promise<void> {
+export async function revertTaskEntry(
+  env: Env,
+  userId: string,
+  entry: UndoEntry,
+  context: GoogleAdapterContext,
+): Promise<void> {
   if (entry.domain !== "tasks") throw new Error("Expected task undo entry");
-  if (entry.backend !== "mcp") return revertLegacyTask(env, userId, entry);
-  const mcp = googleMcp(env, userId, "tasks", journal);
+  if (entry.backend !== "mcp") throw new Error("Legacy REST task Undo is unavailable");
+  const mcp = createAdapterCaller(env, userId, context);
   const taskId = entry.external_id;
   if (entry.op === "create" || entry.op === "delete") {
     const task = await mcp<McpTask>(entry.op === "create" ? "delete_task" : "undelete_task", { taskId }, true);

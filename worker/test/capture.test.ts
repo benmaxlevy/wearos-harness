@@ -59,7 +59,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 it("rejects removed administrative routes and unknown credentials", async () => {
-  for (const [method, path] of [["POST", "/admin/keys"], ["POST", "/admin/migrate-owner"], ["GET", "/auth/login"], ["GET", "/auth/callback"]] as const) {
+  for (const [method, path] of [["POST", "/admin/keys"], ["POST", "/admin/migrate-owner"], ["GET", "/auth/login"], ["GET", "/auth/callback"], ["POST", "/setup/google/connect"], ["GET", "/setup/google/callback"]] as const) {
     expect((await app.request(path, { method }, env)).status).toBe(404);
   }
   expect((await post(body, { Authorization: "Bearer unknown" })).status).toBe(401);

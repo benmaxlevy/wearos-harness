@@ -26,8 +26,6 @@ export type SetupSessionRow = {
 export type SetupSessionWithUser = SetupSessionRow & {
   google_sub: string;
   email: string | null;
-  google_connected_at: string | null;
-  google_scopes: string | null;
 };
 
 export type OAuthTransactionRow = {
@@ -76,15 +74,6 @@ export type GoogleIdTokenClaims = {
   nonce?: string;
   exp?: number;
   iat?: number;
-};
-
-export type GoogleConnectionStatus = {
-  tasksConnected: boolean;
-  calendarConnected: boolean;
-  hasRefreshToken: boolean;
-  connectedAt: string | null;
-  needsReconnect: boolean;
-  scopes: string[];
 };
 
 export type SetupDeviceView = {

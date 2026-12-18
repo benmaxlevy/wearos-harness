@@ -1,12 +1,5 @@
 import type { Context } from "hono";
-import {
-  exchangeGoogleCode,
-  GOOGLE_OAUTH_SCOPES,
-  hasRequiredGoogleScopes,
-  saveGoogleTokens,
-  sha256Hex,
-  timingSafeEqual,
-} from "./auth";
+import { sha256Hex, timingSafeEqual } from "./auth";
 import {
   approvePairingAttemptAndCreateDevice,
   consumeOAuthTransaction,
@@ -16,13 +9,12 @@ import {
   deleteSession,
   getActiveSession,
   listDevicesByUserId,
-  recordUserGoogleConnection,
   revokeDeviceForUser,
   upsertUserByGoogleSub,
 } from "./db";
 import { deleteConversation, getConversation, listConversations } from "./history";
 import { listConnections } from "./integrations/registry";
-import { OidcVerificationError, verifyGoogleIdToken } from "./oidc";
+import { OidcVerificationError, exchangeGoogleSignInCode, verifyGoogleIdToken } from "./oidc";
 import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
 import type { IntegrationSummaryCounts, McpConnectionView } from "./types/integrations";
@@ -57,7 +49,6 @@ const OAUTH_TX_TTL_SECONDS = 600;
 const PAIRING_LINK_RATE_LIMIT = 10;
 
 const STATUS_NOTICES: Record<string, SetupNotice> = {
-  connected: { kind: "success", message: "Google Tasks and Calendar connected." },
   signed_out: { kind: "success", message: "Signed out." },
   linked: { kind: "success", message: "Watch linked." },
   removed: { kind: "success", message: "Watch removed." },
@@ -137,13 +128,6 @@ function getSignInRedirectUri(c: Context<App>): string {
   return (
     c.env.GOOGLE_SIGNIN_REDIRECT_URI?.trim() ||
     `${new URL(c.req.url).origin}/setup/callback`
-  );
-}
-
-function getConnectRedirectUri(c: Context<App>): string {
-  return (
-    c.env.GOOGLE_CONNECT_REDIRECT_URI?.trim() ||
-    `${new URL(c.req.url).origin}/setup/google/callback`
   );
 }
 
@@ -437,7 +421,7 @@ export async function handleSetupSignInCallback(c: Context<App>): Promise<Respon
 
   let token;
   try {
-    token = await exchangeGoogleCode(c.env, code, getSignInRedirectUri(c));
+    token = await exchangeGoogleSignInCode(c.env, code, getSignInRedirectUri(c));
   } catch (error) {
     if (error instanceof UpstreamError) {
       return renderErrorHtml(c, 502, "Failed to verify sign-in with Google.");
@@ -490,143 +474,6 @@ export async function handleSetupSignInCallback(c: Context<App>): Promise<Respon
 
   setCookie(c, SESSION_COOKIE, sessionToken, SESSION_TTL_SECONDS);
   return c.redirect("/setup", 302);
-}
-
-/** Initiates session-bound Google Tasks & Calendar consent via `POST /setup/google/connect`. */
-export async function handleSetupGoogleConnect(c: Context<App>): Promise<Response> {
-  applySecurityHeaders(c);
-  if (!c.env.DB) {
-    return renderErrorHtml(c, 503, "Setup database is not configured.");
-  }
-
-  const { session, hadSessionCookie } = await resolveSession(c);
-  if (!session) {
-    if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
-    return renderErrorHtml(c, 401, "Sign in before connecting Google.");
-  }
-
-  const submittedCsrf = await readCsrfToken(c);
-  if (!submittedCsrf || !timingSafeEqual(submittedCsrf, session.csrf_token)) {
-    return renderErrorHtml(c, 403, "Invalid CSRF token.");
-  }
-
-  return beginOAuthTransaction(c, {
-    kind: "connect",
-    sessionId: session.id,
-    userId: session.user_id,
-    redirectUri: getConnectRedirectUri(c),
-    scope: `openid email ${GOOGLE_OAUTH_SCOPES.join(" ")}`,
-    extraParams: { access_type: "offline", prompt: "consent" },
-  });
-}
-
-/** Handles session-bound Google Tasks & Calendar consent callback at `GET /setup/google/callback`. */
-export async function handleSetupGoogleCallback(c: Context<App>): Promise<Response> {
-  applySecurityHeaders(c);
-  if (!c.env.DB) {
-    return renderErrorHtml(c, 503, "Setup database is not configured.");
-  }
-
-  const cookies = parseCookies(c.req.header("Cookie"));
-  const txSecret = cookies[OAUTH_TX_COOKIE];
-  clearCookie(c, OAUTH_TX_COOKIE);
-
-  const { session, hadSessionCookie } = await resolveSession(c);
-  if (!session) {
-    if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
-    return renderErrorHtml(c, 401, "Active browser session required.");
-  }
-
-  if (c.req.query("error")) {
-    return renderErrorHtml(c, 400, "Google consent was cancelled or denied.");
-  }
-
-  const code = c.req.query("code");
-  const state = c.req.query("state");
-  if (!code || !state) {
-    return renderErrorHtml(c, 400, "Invalid or missing Google consent code or state.");
-  }
-  if (!txSecret) {
-    return renderErrorHtml(
-      c,
-      400,
-      `Missing browser consent cookie (${OAUTH_TX_COOKIE}). Ensure cookies are enabled and start from ${new URL(getConnectRedirectUri(c)).origin}/setup.`,
-    );
-  }
-
-  const nowIso = new Date().toISOString();
-  const tx = await consumeOAuthTransaction(c.env.DB, {
-    id: await sha256Hex(txSecret),
-    stateHash: await sha256Hex(state),
-    kind: "connect",
-    sessionId: session.id,
-    userId: session.user_id,
-    nowIso,
-  });
-  if (!tx) {
-    return renderErrorHtml(c, 400, "Consent request expired, used, or session mismatched.");
-  }
-
-  let token;
-  try {
-    token = await exchangeGoogleCode(c.env, code, getConnectRedirectUri(c));
-  } catch (error) {
-    if (error instanceof UpstreamError) {
-      return renderErrorHtml(c, 502, "Failed to exchange Google consent code.");
-    }
-    throw error;
-  }
-
-  if (typeof token.id_token !== "string" || !token.id_token) {
-    return renderErrorHtml(c, 400, "Google did not return an ID token.");
-  }
-
-  let identity;
-  try {
-    identity = await verifyGoogleIdToken(c.env, token.id_token, tx.nonce_hash);
-  } catch (error) {
-    if (error instanceof OidcVerificationError) {
-      return renderErrorHtml(c, error.status, error.message);
-    }
-    if (error instanceof UpstreamError) {
-      return renderErrorHtml(c, 502, "Failed to fetch Google signing keys.");
-    }
-    throw error;
-  }
-
-  if (!timingSafeEqual(identity.sub, session.google_sub)) {
-    return renderErrorHtml(
-      c,
-      403,
-      "Google consent account does not match the signed-in account.",
-    );
-  }
-
-  if (!hasRequiredGoogleScopes(token.scope)) {
-    return renderErrorHtml(
-      c,
-      400,
-      "Authorize both Google Tasks and Google Calendar permissions.",
-    );
-  }
-
-  if (typeof token.refresh_token !== "string" || !token.refresh_token) {
-    return renderErrorHtml(
-      c,
-      400,
-      "Google did not return an offline refresh token. Try connecting again.",
-    );
-  }
-
-  await saveGoogleTokens(c.env, session.user_id, token);
-  await recordUserGoogleConnection(c.env.DB, {
-    userId: session.user_id,
-    connectedAt: nowIso,
-    scopes: token.scope!,
-    updatedAt: nowIso,
-  });
-
-  return c.redirect("/setup?status=connected", 302);
 }
 
 /** Approves a pending watch pairing code via `POST /setup/devices/link`. */

@@ -416,6 +416,7 @@ export type SaveConnectionSecretsInput =
       expectedGrantId?: string | null;
       promoteAutoToOAuth?: boolean;
       preservePendingApprovals?: boolean;
+      recordGrantRotation?: boolean;
       nowIso?: string;
     };
 
@@ -952,7 +953,9 @@ export type McpExecutionErrorCode =
   | "authorization_changed"
   | "invalid_arguments"
   | "request_rejected"
-  | "write_outcome_unknown";
+  | "write_outcome_unknown"
+  | "undo_unavailable"
+  | "legacy_integration_removed";
 
 export type McpExecutionInvocationRow = {
   invocation_id: string;
@@ -1053,6 +1056,32 @@ export type DynamicMcpDispatchOptions = {
     connectionId: string,
     options?: McpRefreshTokenOptions,
   ) => Promise<McpConnectionAuthHeadersResult>;
+};
+
+export type GoogleAdapterContext = {
+  connectionId: string;
+  connectionName: string;
+  endpointUrl: string;
+  endpointHost: string;
+  grantId: string | null;
+  clientCaptureId: string;
+  stepPrefix: string;
+  decision?: { id: string; choice: "allow_once" | "deny" };
+  dispatchOptions?: DynamicMcpDispatchOptions;
+  onGrantRefreshed?: (oldGrantId: string, newGrantId: string) => void;
+};
+
+export type ResolvedGoogleAdapterConnection = {
+  connection: McpConnectionView;
+  enabledToolsByName: Map<string, McpEnabledCatalogToolView>;
+};
+
+export type ResolvedGoogleAdapterConnections = {
+  tasks: ResolvedGoogleAdapterConnection | null;
+  calendar: ResolvedGoogleAdapterConnection | null;
+  activeAdapterToolNames: Set<string>;
+  adapterDeclarations: GeminiFunctionDeclaration[];
+  filteredRawTools: McpEnabledCatalogToolView[];
 };
 
 export type ClaimInvocationResult =

@@ -155,12 +155,8 @@ beforeEach(async () => {
     DB: db,
     GEMINI_MODEL: "gemini-test",
     GEMINI_API_KEY: "gem-test-key",
-    DEFAULT_TASKS_LIST: "My Tasks",
-    DEFAULT_CALENDAR_ID: "primary",
-    KEEP_BRIDGE_URL: "",
     GOOGLE_CLIENT_ID: "g-id",
     GOOGLE_CLIENT_SECRET: "g-secret",
-    KEEP_BRIDGE_TOKEN: "",
     INTEGRATION_ENCRYPTION_KEY: ENCRYPTION_KEY,
   };
 });

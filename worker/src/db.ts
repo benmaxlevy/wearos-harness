@@ -77,9 +77,7 @@ export async function getActiveSession(
          s.expires_at,
          s.created_at,
          u.google_sub,
-         u.email,
-         u.google_connected_at,
-         u.google_scopes
+         u.email
        FROM sessions s
        INNER JOIN users u ON u.user_id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ?`,
@@ -167,21 +165,6 @@ export async function consumeOAuthTransaction(
     )
     .bind(input.nowIso, input.id, input.stateHash, input.nowIso)
     .first<OAuthTransactionRow>();
-}
-
-/** Updates a user's Google Tasks/Calendar connection metadata after verified consent. */
-export async function recordUserGoogleConnection(
-  db: D1Database,
-  input: { userId: string; connectedAt: string; scopes: string; updatedAt: string },
-): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE users
-       SET google_connected_at = ?, google_scopes = ?, updated_at = ?
-       WHERE user_id = ?`,
-    )
-    .bind(input.connectedAt, input.scopes, input.updatedAt, input.userId)
-    .run();
 }
 
 /** Atomically increments a fixed-window rate-limit counter in D1 and checks whether the request is allowed. */

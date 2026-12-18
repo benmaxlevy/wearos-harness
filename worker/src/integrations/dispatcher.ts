@@ -36,7 +36,7 @@ import {
   getValidConnectionAuthHeaders,
   sanitizeSecretMessage,
 } from "./oauth";
-import { getToolExecutionState, markConnectionStatus } from "./registry";
+import { getToolExecutionState, isGrantRotation, markConnectionStatus } from "./registry";
 import {
   MAX_TOOL_RESULT_CHARS,
   buildRedactedApprovalPreview,
@@ -46,6 +46,8 @@ import {
 } from "./schema";
 
 const MAX_ELICITATION_ROUNDS = 4;
+
+const sameOrRotatedGrant = isGrantRotation;
 
 export class McpApprovalRequired extends Error {
   constructor(public readonly prompt: DynamicMcpApprovalPrompt) {
@@ -127,7 +129,7 @@ function buildLocalApprovalPrompt(row: McpExecutionInvocationRow): DynamicMcpApp
   };
 }
 
-function buildPromptForPendingRow(row: McpExecutionInvocationRow): DynamicMcpApprovalPrompt {
+export function buildPromptForPendingRow(row: McpExecutionInvocationRow): DynamicMcpApprovalPrompt {
   const elicitation = parseElicitationState(row.elicitation_json);
   if (elicitation) {
     return {
@@ -153,13 +155,15 @@ function mapKnownErrorCode(raw: string | null): McpExecutionErrorCode {
     case "invalid_arguments":
     case "request_rejected":
     case "write_outcome_unknown":
+    case "undo_unavailable":
+    case "legacy_integration_removed":
       return raw;
     default:
       return "connection_unavailable";
   }
 }
 
-function metaFromRow(row: Pick<McpExecutionInvocationRow, "connection_id" | "connection_name" | "tool_name">) {
+export function metaFromRow(row: Pick<McpExecutionInvocationRow, "connection_id" | "connection_name" | "tool_name">) {
   return {
     connectionId: row.connection_id,
     connectionName: row.connection_name,
@@ -167,7 +171,7 @@ function metaFromRow(row: Pick<McpExecutionInvocationRow, "connection_id" | "con
   };
 }
 
-function throwForTerminalRow(row: McpExecutionInvocationRow): never | DynamicMcpDispatchResult {
+export function throwForTerminalRow(row: McpExecutionInvocationRow): never | DynamicMcpDispatchResult {
   const meta = metaFromRow(row);
   if (row.status === "completed" && row.result_json) {
     return JSON.parse(row.result_json) as DynamicMcpDispatchResult;
@@ -194,7 +198,7 @@ function throwForTerminalRow(row: McpExecutionInvocationRow): never | DynamicMcp
   );
 }
 
-function diagnoseBindingFailure(
+export function diagnoseBindingFailure(
   liveState: McpToolExecutionState | null,
   invocation: Pick<McpExecutionInvocationRow, "connection_id" | "connection_name" | "tool_name" | "grant_id" | "material_hash">,
 ): { code: McpExecutionErrorCode; message: string } | null {
@@ -283,6 +287,7 @@ async function executeClaimedInvocation(input: {
   grantId: string | null;
   continuation?: McpToolCallContinuation;
   nextRound: number;
+  outputMode?: "bounded_envelope" | "raw_json";
   options: DynamicMcpDispatchOptions;
 }): Promise<DynamicMcpDispatchResult> {
   const { db, env, userId, invocation, options } = input;
@@ -407,35 +412,94 @@ async function executeClaimedInvocation(input: {
       }
     }
 
-    const formatted = formatBoundedToolResult(
-      {
-        connectionId: invocation.connection_id,
-        connectionName: invocation.connection_name,
-        toolName: invocation.tool_name,
-      },
-      outcome,
-      maxResultChars,
-    );
+    let dispatchResult: DynamicMcpDispatchResult;
+    if (input.outputMode === "raw_json") {
+      if (outcome.isError) {
+        const msg = `${invocation.connection_name} rejected ${invocation.tool_name}`;
+        await failInvocation(db, userId, invocation.invocation_id, "request_rejected", msg, options.nowIso);
+        throw new McpExecutionError("request_rejected", msg, {
+          ...meta,
+          displaySummary: `${invocation.connection_name} rejected the action`,
+        });
+      }
+      let rawValue: unknown = outcome.structuredContent;
+      if (rawValue === undefined && outcome.text) {
+        try {
+          rawValue = JSON.parse(outcome.text);
+        } catch {
+          rawValue = undefined;
+        }
+      }
+      if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+        const msg = `${invocation.connection_name} returned an invalid response for ${invocation.tool_name}`;
+        if (invocation.is_read_only === 1) {
+          await failInvocation(db, userId, invocation.invocation_id, "connection_unavailable", msg, options.nowIso);
+          throw new McpExecutionError("connection_unavailable", msg, meta);
+        }
+        await markInvocationUnknownOutcome(db, userId, invocation.invocation_id, "write_outcome_unknown", msg, options.nowIso);
+        throw new McpExecutionError("write_outcome_unknown", msg, meta);
+      }
+      if (invocation.is_read_only !== 1 && typeof (rawValue as Record<string, unknown>).id !== "string") {
+        const msg = `${invocation.connection_name} returned no write identifier for ${invocation.tool_name}`;
+        await markInvocationUnknownOutcome(db, userId, invocation.invocation_id, "write_outcome_unknown", msg, options.nowIso);
+        throw new McpExecutionError("write_outcome_unknown", msg, meta);
+      }
+      dispatchResult = {
+        summary: {
+          invocationId: invocation.invocation_id,
+          connectionId: invocation.connection_id,
+          connectionName: invocation.connection_name,
+          toolName: invocation.tool_name,
+          isReadOnly: invocation.is_read_only === 1,
+          isError: false,
+          summary: `${invocation.connection_name}: ${invocation.tool_name}`,
+          truncated: false,
+          undoAvailable: false,
+        },
+        response: rawValue as Record<string, unknown>,
+      };
+    } else {
+      const formatted = formatBoundedToolResult(
+        {
+          connectionId: invocation.connection_id,
+          connectionName: invocation.connection_name,
+          toolName: invocation.tool_name,
+        },
+        outcome,
+        maxResultChars,
+      );
 
-    const dispatchResult: DynamicMcpDispatchResult = {
-      summary: {
-        invocationId: invocation.invocation_id,
-        connectionId: invocation.connection_id,
-        connectionName: invocation.connection_name,
-        toolName: invocation.tool_name,
-        isReadOnly: invocation.is_read_only === 1,
-        isError: formatted.isError,
-        summary: formatted.summary,
-        truncated: formatted.truncated,
-        undoAvailable: false,
-      },
-      response: formatted.response,
-    };
+      dispatchResult = {
+        summary: {
+          invocationId: invocation.invocation_id,
+          connectionId: invocation.connection_id,
+          connectionName: invocation.connection_name,
+          toolName: invocation.tool_name,
+          isReadOnly: invocation.is_read_only === 1,
+          isError: formatted.isError,
+          summary: formatted.summary,
+          truncated: formatted.truncated,
+          undoAvailable: false,
+        },
+        response: formatted.response,
+      };
+    }
 
+    const resultJson = JSON.stringify(dispatchResult);
+    if (input.outputMode === "raw_json" && resultJson.length > 1_000_000) {
+      const msg = `${invocation.connection_name} returned an oversized response for ${invocation.tool_name}`;
+      if (invocation.is_read_only === 1) {
+        await failInvocation(db, userId, invocation.invocation_id, "connection_unavailable", msg, options.nowIso);
+        throw new McpExecutionError("connection_unavailable", msg, meta);
+      }
+      await markInvocationUnknownOutcome(db, userId, invocation.invocation_id, "write_outcome_unknown", msg, options.nowIso);
+      throw new McpExecutionError("write_outcome_unknown", msg, meta);
+    }
     await completeInvocation(db, {
       userId,
       invocationId: invocation.invocation_id,
-      resultJson: JSON.stringify(dispatchResult),
+      resultJson,
+      grantId: input.grantId,
       nowIso: options.nowIso,
     });
 
@@ -878,4 +942,303 @@ export async function dispatchDynamicMcpTool(input: {
     nextRound: 1,
     options,
   });
+}
+
+function stripUndefinedArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== undefined) clean[key] = value;
+  }
+  return clean;
+}
+
+/**
+ * Executes a single remote MCP tool call on behalf of a service-specific adapter
+ * (after the adapter's primary permission gate passed, or during explicit user Undo).
+ * Always enforces connection enabled state, tool presence, explicit Deny, material hash,
+ * grant binding, original schema validation, atomic D1 claim, and server elicitation.
+ */
+export async function executeAdapterMcpTool<T>(input: {
+  env: Env;
+  userId: string;
+  connectionId: string;
+  clientCaptureId: string;
+  stepKey: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  isReadOnly: boolean;
+  decision?: ApprovalDecision;
+  expectedGrantId?: string | null;
+  onGrantRefreshed?: (oldGrantId: string, newGrantId: string) => void;
+  options?: DynamicMcpDispatchOptions;
+}): Promise<{ value: T; grantId: string | null }> {
+  const { env, userId, connectionId, clientCaptureId, stepKey, toolName, isReadOnly, decision } = input;
+  const options = input.options ?? {};
+  const db = env.DB;
+  if (!db) {
+    throw new McpExecutionError("connection_unavailable", "Integration database is not configured", {
+      connectionId,
+      toolName,
+    });
+  }
+
+  const existing = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
+  if (existing) {
+    const requestedArgs = JSON.stringify(stripUndefinedArgs(input.args));
+    if (existing.connection_id !== connectionId || existing.tool_name !== toolName || existing.arguments_json !== requestedArgs) {
+      throw new McpExecutionError("approval_invalidated", "Saved integration call does not match this request", metaFromRow(existing));
+    }
+    if (existing.status !== "pending_approval") {
+      const terminal = throwForTerminalRow(existing);
+      const currentGrant = input.expectedGrantId === undefined ? existing.grant_id : input.expectedGrantId;
+      if (!(await sameOrRotatedGrant(db, userId, connectionId, existing.grant_id, currentGrant)) &&
+        !(await sameOrRotatedGrant(db, userId, connectionId, currentGrant, existing.grant_id))) {
+        throw new McpExecutionError("authorization_changed", "Saved adapter result belongs to a different authorization grant", metaFromRow(existing));
+      }
+      const returnGrant = await sameOrRotatedGrant(db, userId, connectionId, existing.grant_id, currentGrant) ? currentGrant : existing.grant_id;
+      if (returnGrant !== currentGrant && returnGrant !== null && currentGrant !== null) input.onGrantRefreshed?.(currentGrant, returnGrant);
+      return { value: terminal.response as T, grantId: returnGrant };
+    }
+    const liveState = await getToolExecutionState(db, userId, existing.connection_id, existing.tool_name);
+    const invalidReason = diagnoseBindingFailure(liveState, existing);
+    if (invalidReason) {
+      await cancelPendingInvocation(db, userId, existing.invocation_id, invalidReason.code, invalidReason.message, options.nowIso);
+      throw new McpExecutionError(invalidReason.code, invalidReason.message, metaFromRow(existing));
+    }
+    if (input.expectedGrantId !== undefined && liveState?.activeGrantId !== input.expectedGrantId &&
+      !(await sameOrRotatedGrant(db, userId, connectionId, input.expectedGrantId, liveState?.activeGrantId ?? null))) {
+      throw new McpExecutionError("authorization_changed", `${existing.connection_name} authorization changed`, metaFromRow(existing));
+    }
+    if (!decision || decision.id !== existing.approval_id) {
+      throw new McpApprovalRequired(buildPromptForPendingRow(existing));
+    }
+    if (decision.choice === "deny") {
+      const denied = await denyPendingInvocation(db, userId, existing.invocation_id, existing.approval_id, options.nowIso);
+      if (denied) {
+        throw new McpExecutionError("approval_denied", `${existing.connection_name} action declined`, {
+          ...metaFromRow(existing),
+          displaySummary: `${existing.connection_name} action declined`,
+        });
+      }
+      const latest = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
+      if (latest) {
+        const terminal = throwForTerminalRow(latest);
+        return { value: terminal.response as T, grantId: latest.grant_id };
+      }
+      throw new McpExecutionError("approval_invalidated", "Pending approval is no longer available", metaFromRow(existing));
+    }
+    const elicitation = parseElicitationState(existing.elicitation_json);
+    if (elicitation && !elicitation.challenge.allowOnce) {
+      await cancelPendingInvocation(db, userId, existing.invocation_id, "approval_unavailable", "Server approval does not permit allow_once", options.nowIso);
+      throw new McpExecutionError("approval_unavailable", `${existing.connection_name} approval does not permit allow_once`, metaFromRow(existing));
+    }
+    const claim = await claimApprovedInvocation(db, {
+      userId,
+      invocationId: existing.invocation_id,
+      approvalId: decision.id,
+      nowIso: options.nowIso,
+    });
+    if (!claim.claimed) {
+      if (claim.reason === "state_changed" && claim.existing) {
+        const refreshedLive = await getToolExecutionState(db, userId, claim.existing.connection_id, claim.existing.tool_name);
+        const failure = diagnoseBindingFailure(refreshedLive, claim.existing) ?? {
+          code: "approval_invalidated" as const,
+          message: "Pending approval is no longer valid",
+        };
+        await cancelPendingInvocation(db, userId, claim.existing.invocation_id, failure.code, failure.message, options.nowIso);
+        throw new McpExecutionError(failure.code, failure.message, metaFromRow(claim.existing));
+      }
+      if (claim.existing) {
+        if (claim.existing.status === "pending_approval") {
+          throw new McpApprovalRequired(buildPromptForPendingRow(claim.existing));
+        }
+        const terminal = throwForTerminalRow(claim.existing);
+        return { value: terminal.response as T, grantId: claim.existing.grant_id };
+      }
+      throw new McpExecutionError("approval_invalidated", "Pending approval was removed", metaFromRow(existing));
+    }
+    const auth = await resolveAuthHeaders(
+      db,
+      env,
+      userId,
+      claim.invocation.connection_id,
+      claim.invocation.connection_name,
+      claim.invocation.tool_name,
+      options,
+    ).catch(async (error) => {
+      const code = error instanceof McpExecutionError ? error.code : "connection_unavailable";
+      const msg = error instanceof Error ? error.message : "Failed to load credentials";
+      await failInvocation(db, userId, claim.invocation.invocation_id, code, msg, options.nowIso);
+      throw error;
+    });
+    if (auth.kind === "authorization_required") {
+      const msg = `Reconnect ${claim.invocation.connection_name}: ${auth.message}`;
+      await failInvocation(db, userId, claim.invocation.invocation_id, "connection_authorization_required", msg, options.nowIso);
+      throw new McpExecutionError("connection_authorization_required", msg, {
+        ...metaFromRow(claim.invocation),
+        displaySummary: `Reconnect ${claim.invocation.connection_name}`,
+      });
+    }
+    if (
+      (auth.kind === "headers" && auth.grantId !== claim.invocation.grant_id &&
+        !(await sameOrRotatedGrant(db, userId, connectionId, claim.invocation.grant_id, auth.grantId))) ||
+      (auth.kind === "none" && claim.invocation.grant_id !== null)
+    ) {
+      const msg = `${claim.invocation.connection_name} authorization changed before execution`;
+      await failInvocation(db, userId, claim.invocation.invocation_id, "authorization_changed", msg, options.nowIso);
+      throw new McpExecutionError("authorization_changed", msg, metaFromRow(claim.invocation));
+    }
+    const nextGrantId = auth.kind === "headers" ? auth.grantId : null;
+    if (auth.kind === "headers" && auth.refreshed && claim.invocation.grant_id && auth.grantId !== claim.invocation.grant_id) {
+      input.onGrantRefreshed?.(claim.invocation.grant_id, auth.grantId);
+    }
+    const continuation = elicitation
+      ? createGoogleApprovalContinuation(elicitation.challenge, "allow_once")
+      : undefined;
+    const executed = await executeClaimedInvocation({
+      db,
+      env,
+      userId,
+      invocation: claim.invocation,
+      endpointUrl: liveState!.endpointUrl,
+      endpointHost: liveState!.endpointHost,
+      authHeaders: auth.headers,
+      grantId: nextGrantId,
+      continuation,
+      nextRound: (elicitation?.round ?? 0) + 1,
+      outputMode: "raw_json",
+      options,
+    });
+    return { value: executed.response as T, grantId: nextGrantId };
+  }
+
+  const liveState = await getToolExecutionState(db, userId, connectionId, toolName);
+  const meta = { connectionId, connectionName: liveState?.connectionName, toolName };
+  if (!liveState || !liveState.enabled || liveState.connectionStatus === "disabled") {
+    throw new McpExecutionError("connection_disabled", `${liveState?.connectionName ?? "Integration"} is disabled`, meta);
+  }
+  if (!liveState.presentInCatalog) {
+    throw new McpExecutionError("tool_unavailable", `${toolName} is not available on ${liveState.connectionName}`, meta);
+  }
+  if (liveState.permission === "deny") {
+    throw new McpExecutionError("tool_denied", `${liveState.connectionName}: ${toolName} is denied`, meta);
+  }
+  if (input.expectedGrantId !== undefined && liveState.activeGrantId !== input.expectedGrantId &&
+    !(await sameOrRotatedGrant(db, userId, connectionId, input.expectedGrantId, liveState.activeGrantId))) {
+    throw new McpExecutionError("authorization_changed", `${liveState.connectionName} authorization changed`, meta);
+  }
+
+  const cleanArgs = stripUndefinedArgs(input.args);
+  const validation = validateMcpArguments(liveState.inputSchema, cleanArgs);
+  if (!validation.ok) {
+    throw new McpExecutionError(
+      "invalid_arguments",
+      `Invalid arguments for ${liveState.connectionName}: ${toolName} (${validation.errors.join("; ")})`,
+      { ...meta, displaySummary: `Invalid ${liveState.connectionName} arguments` },
+    );
+  }
+
+  if (liveState.permission === "ask") {
+    const pending = await createPendingApprovalInvocation(db, {
+      invocationId: crypto.randomUUID(), userId, clientCaptureId, stepKey,
+      connectionId: liveState.connectionId, connectionName: liveState.connectionName,
+      grantId: liveState.activeGrantId, catalogRevision: liveState.catalogRevision,
+      toolName: liveState.toolName, materialHash: liveState.materialHash,
+      argumentsJson: JSON.stringify(cleanArgs), isReadOnly, nowIso: options.nowIso,
+    });
+    if (pending.status === "pending_approval") {
+      throw new McpApprovalRequired(buildPromptForPendingRow(pending));
+    }
+    if (pending.status === "completed" && pending.result_json) {
+      return { value: JSON.parse(pending.result_json) as T, grantId: pending.grant_id };
+    }
+    throwForTerminalRow(pending);
+  }
+
+  const auth = await resolveAuthHeaders(
+    db,
+    env,
+    userId,
+    liveState.connectionId,
+    liveState.connectionName,
+    liveState.toolName,
+    options,
+  );
+  if (auth.kind === "authorization_required") {
+    throw new McpExecutionError(
+      "connection_authorization_required",
+      `Reconnect ${liveState.connectionName}: ${auth.message}`,
+      { ...meta, displaySummary: `Reconnect ${liveState.connectionName}` },
+    );
+  }
+
+  const priorGrantId = liveState.activeGrantId;
+  const grantId = auth.kind === "headers" ? auth.grantId : null;
+  if (!(await sameOrRotatedGrant(db, userId, connectionId, priorGrantId, grantId))) {
+    throw new McpExecutionError("authorization_changed", `${liveState.connectionName} authorization changed`, meta);
+  }
+  if (auth.kind === "headers" && auth.refreshed && priorGrantId && grantId && grantId !== priorGrantId) {
+    input.onGrantRefreshed?.(priorGrantId, grantId);
+  }
+  const claim = await claimDirectInvocation(db, {
+    invocationId: crypto.randomUUID(),
+    userId,
+    clientCaptureId,
+    stepKey,
+    connectionId: liveState.connectionId,
+    connectionName: liveState.connectionName,
+    grantId,
+    catalogRevision: liveState.catalogRevision,
+    toolName: liveState.toolName,
+    materialHash: liveState.materialHash,
+    argumentsJson: JSON.stringify(cleanArgs),
+    isReadOnly,
+    allowAskPermission: false,
+    nowIso: options.nowIso,
+  });
+
+  if (!claim.claimed) {
+    if (claim.existing) {
+      if (claim.existing.status === "pending_approval") {
+        throw new McpApprovalRequired(buildPromptForPendingRow(claim.existing));
+      }
+      if (claim.existing.status === "completed" && claim.existing.result_json) {
+        const saved = JSON.parse(claim.existing.result_json) as DynamicMcpDispatchResult;
+        if (claim.existing.connection_id !== connectionId || claim.existing.tool_name !== toolName || claim.existing.arguments_json !== JSON.stringify(cleanArgs)) {
+          throw new McpExecutionError("approval_invalidated", "Concurrent adapter call used a different binding", metaFromRow(claim.existing));
+        }
+        return { value: saved.response as T, grantId: claim.existing.grant_id };
+      }
+      const terminal = throwForTerminalRow(claim.existing);
+      return { value: terminal.response as T, grantId: claim.existing.grant_id };
+    }
+    const refreshedLive = await getToolExecutionState(db, userId, connectionId, toolName);
+    const failure = diagnoseBindingFailure(refreshedLive, {
+      connection_id: connectionId,
+      connection_name: liveState.connectionName,
+      tool_name: toolName,
+      grant_id: grantId,
+      material_hash: liveState.materialHash,
+    });
+    throw new McpExecutionError(
+      failure?.code ?? "connection_unavailable",
+      failure?.message ?? `${liveState.connectionName}: ${toolName} is no longer permitted`,
+      meta,
+    );
+  }
+
+  const executed = await executeClaimedInvocation({
+    db,
+    env,
+    userId,
+    invocation: claim.invocation,
+    endpointUrl: liveState.endpointUrl,
+    endpointHost: liveState.endpointHost,
+    authHeaders: auth.headers,
+    grantId,
+    nextRound: 1,
+    outputMode: "raw_json",
+    options,
+  });
+  return { value: executed.response as T, grantId };
 }
