@@ -619,7 +619,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-022` — Per-user Connection Registry and OAuth Profiles
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-021`
 - Add D1 migrations, shared types and account-scoped registry APIs for servers, reusable OAuth profiles, per-connection grants, tool catalogs and Deny/Ask/Allow settings. Add encrypted credential storage with a deployment key and versioning. Support create/edit/list/disable/delete and catalog revisioning; never return raw secrets in views. Define stale connection and profile behavior, including deletion of dependent grants.
 - **Scope:** Migrations, registry/db/types, secret configuration, mocked and local D1 tests.
