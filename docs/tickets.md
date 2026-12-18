@@ -642,7 +642,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-024` — Browser Integration Dashboard
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Design references:** [Dashboard](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-43), [Desktop integration list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-44), [Mobile list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-79), [Add server](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-114), [Authentication](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-210), [Token](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-270), [Manual OAuth profile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-374), [Automatic OAuth](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=17-165), [Connection details](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=17-89), [Tool permissions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-614) and [mobile permissions](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=14-657).
 - **Depends on:** `WKR-022`, `WKR-023`, `DES-001`
 - Replace Google Workspace connection card with signed-in integration management. Implement the Figma setup flow, discovery feedback, credential/profile forms, connection-specific scopes, callback feedback, tool permissions and catalog refresh. Keep Google identity sign-in, pairing and history navigation.
