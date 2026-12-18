@@ -141,6 +141,16 @@ class CaptureQueueManager(
         )
     }
 
+    suspend fun unreadForUser(userId: String): List<UnreadAnswerEntity> = dao.getUnread(userId)
+
+    suspend fun markAnswersRead(userId: String, conversationId: String, captureIds: List<String>) {
+        if (captureIds.isNotEmpty()) dao.markAnswersRead(userId, conversationId, captureIds)
+    }
+
+    suspend fun markConversationRead(userId: String, conversationId: String) {
+        dao.markConversationRead(userId, conversationId)
+    }
+
     /**
      * Uploads queued captures owned by the currently linked account only.
      */
@@ -182,7 +192,14 @@ class CaptureQueueManager(
                 )
             ) {
                 is CaptureApiOutcome.Success -> {
-                    markUploaded(item.clientCaptureId, item.audioFilePath)
+                    val answer = outcome.response.answer
+                    val conversationId = outcome.response.conversationId
+                    if (!answer.isNullOrBlank() && conversationId.isNullOrBlank()) {
+                        return QueueSyncOutcome.RetryLater("Answer has no conversation reference", uploadedCount)
+                    }
+                    dao.completeBackgroundCapture(item.ownerUserId, item.clientCaptureId,
+                        conversationId.takeIf { !answer.isNullOrBlank() })
+                    deleteAudioFile(item.audioFilePath)
                     uploadedCount++
                 }
 
