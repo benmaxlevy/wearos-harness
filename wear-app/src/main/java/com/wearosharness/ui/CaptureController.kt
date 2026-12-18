@@ -598,7 +598,8 @@ class CaptureController(
 
             is CaptureApiOutcome.PermanentError -> {
                 queueManager.markPermanentFailure(clientCaptureId, audioFilePath, outcome.displaySummary)
-                _state.value = CaptureState.Error(outcome.displaySummary)
+                val message = if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary
+                _state.value = CaptureState.Error(message)
             }
 
             is CaptureApiOutcome.RetryableError -> {
@@ -656,7 +657,8 @@ class CaptureController(
             }
 
             is UndoApiOutcome.Error -> {
-                _state.value = CaptureState.Error(outcome.displaySummary)
+                val message = if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary
+                _state.value = CaptureState.Error(message)
             }
 
             is UndoApiOutcome.RetryableError -> {

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -21,8 +20,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
-import androidx.wear.compose.material.Chip
-import androidx.wear.compose.material.ChipDefaults
 import androidx.wear.compose.material.CircularProgressIndicator
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.PositionIndicator
@@ -39,6 +36,7 @@ fun LinkWatchScreen(
     onRequestNewCode: () -> Unit,
 ) {
     val listState = rememberScalingLazyListState()
+    val scale = rememberWatchScale()
 
     Scaffold(
         positionIndicator = { PositionIndicator(scalingLazyListState = listState) },
@@ -46,21 +44,21 @@ fun LinkWatchScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .background(WearPalette.Background),
         ) {
             ScalingLazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = (18 * scale).dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy((6 * scale).dp),
             ) {
                 item {
                     Text(
                         text = "Link watch",
                         style = MaterialTheme.typography.title3,
-                        color = Color.White,
+                        color = WearPalette.TextPrimary,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -69,7 +67,7 @@ fun LinkWatchScreen(
                     Text(
                         text = state.setupUrl,
                         style = MaterialTheme.typography.caption2,
-                        color = Color(0xFF93C5FD),
+                        color = WearPalette.Primary,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -79,7 +77,9 @@ fun LinkWatchScreen(
                         CircularProgressIndicator(
                             modifier = Modifier
                                 .padding(vertical = 8.dp)
-                                .size(28.dp),
+                                .size((30 * scale).dp),
+                            indicatorColor = WearPalette.Primary,
+                            trackColor = WearPalette.Surface,
                             strokeWidth = 3.dp,
                         )
                     } else if (!state.pairingCode.isNullOrBlank()) {
@@ -93,9 +93,9 @@ fun LinkWatchScreen(
                                 text = state.pairingCode,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 20.sp,
+                                fontSize = (20 * scale).sp,
                                 letterSpacing = 1.5.sp,
-                                color = if (state.isExpired) Color(0xFF9CA3AF) else Color(0xFF4ADE80),
+                                color = if (state.isExpired) WearPalette.TextSecondary else WearPalette.Success,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -104,9 +104,9 @@ fun LinkWatchScreen(
 
                 item {
                     val statusColor = when {
-                        state.errorMessage != null -> Color(0xFFFCA5A5)
-                        state.isExpired -> Color(0xFFFBBF24)
-                        else -> Color(0xFFD1D5DB)
+                        state.errorMessage != null -> WearPalette.ErrorText
+                        state.isExpired -> WearPalette.Warning
+                        else -> WearPalette.TextMuted
                     }
                     Text(
                         text = state.errorMessage ?: state.statusMessage,
@@ -118,18 +118,10 @@ fun LinkWatchScreen(
 
                 item {
                     Spacer(modifier = Modifier.height(2.dp))
-                    Chip(
+                    WearPillButton(
+                        text = if (state.isExpired || state.pairingCode == null) "New code" else "Refresh code",
                         onClick = onRequestNewCode,
-                        label = {
-                            Text(
-                                text = if (state.isExpired || state.pairingCode == null) {
-                                    "New code"
-                                } else {
-                                    "Refresh code"
-                                },
-                            )
-                        },
-                        colors = ChipDefaults.secondaryChipColors(),
+                        isPrimary = state.isExpired || state.pairingCode == null,
                     )
                 }
             }

@@ -230,6 +230,51 @@ class GoogleGrantFailureAndApprovalsTest {
     }
 
     @Test
+    fun approvalDenied403_showsActionDeclined() = runTest {
+        val controller = CaptureController(
+            apiClient = apiClient,
+            credentialStore = credentialStore,
+            queueManager = queueManager,
+            scope = this,
+            readAudioBytes = audioFiles.reader,
+            deleteAudioFile = audioFiles.deleter,
+        )
+        val capId = "77777777-7777-4777-8777-777777777778"
+        val path = "/tmp/$capId.m4a"
+        audioFiles.put(path, byteArrayOf(11, 22, 33))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(409)
+                .setBody(
+                    """
+                    {
+                      "error": "approval_required",
+                      "display_summary": "Google approval needed",
+                      "approval": {
+                        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab",
+                        "service": "calendar",
+                        "tool": "delete_event",
+                        "message": "Delete Dentist?",
+                        "question": "Approve?",
+                        "allow_once": true
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        assertTrue(controller.submitRecording(capId, path) is CaptureState.ApprovalRequired)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setBody("""{"error":"approval_denied","display_summary":"Action cancelled"}"""),
+        )
+        val denied = controller.submitApprovalDecision("deny")
+        assertTrue(denied is CaptureState.Error)
+        assertEquals("Action declined", (denied as CaptureState.Error).message)
+    }
+
+    @Test
     fun permanentAndRetryableCaptureErrors_mapAccurately() = runTest {
         val controller = CaptureController(
             apiClient = apiClient,
