@@ -2,7 +2,7 @@
 
 The tickets cover the Worker capture API, mocked test suites, and the planned browser setup and watch pairing rollout. The stack is Cloudflare Workers, TypeScript, Hono, Vitest, KV (`PIPELINE_KV`), D1 for planned auth state, and Kotlin with Jetpack Compose for Wear OS.
 
-Waves 1–8 document the original implementation. The manual key and OAuth flow and owner migration endpoint have since been retired. Wave 9 adds Google sign-in, the setup page, and runtime pairing. See the [current setup guide](design-doc.md#6-google-setup-and-postman-verification). The first deployment admits one owner through a configurable enrollment restriction. Account and device records support self-service signup later without an application-level user-count cap.
+Waves 1–8 document the original implementation. The manual key and OAuth flow and owner migration endpoint have since been retired. Wave 9 adds Google sign-in, the setup page, and runtime pairing. See the [current setup guide](design-doc.md#6-per-user-google-mcp-oauth-profile-setup). The first deployment admits one owner through a configurable enrollment restriction. Account and device records support self-service signup later without an application-level user-count cap.
 
 Put shared Worker types in `worker/src/types/` using `type` over `interface`. Follow KISS and DRY. Keep live API calls out of `npm test`.
 
@@ -402,7 +402,7 @@ Write a full end-to-end test suite exercising `app.request()` against in-memory 
 - Task schedules use the service's actual date/time/zone fields. Explicit deadlines use a separate field. Calendar supports timed events and requested popup overrides. Tests use the capture's original local date and cross a daylight-saving transition.
 - Updates and deletes require a unique lookup. Form approval pauses the write and resumes only with the saved Google arguments and an explicit decision. A delayed or repeated request reuses confirmed progress.
 - Undo uses the recorded backend and ID, restores schedules and reminders from snapshots, and surfaces Google approvals. The legacy REST routes remain available to old records.
-- [Local OAuth setup and Postman requests](design-doc.md#6-local-google-oauth-and-postman-verification) cover manual verification and preserve local credentials and KV state.
+- [Per-user Google MCP OAuth profile setup](design-doc.md#6-per-user-google-mcp-oauth-profile-setup) cover manual verification and preserve local credentials and KV state.
 
 ### `WKR-013` — Live Google and Galaxy Watch Verification
 
@@ -412,7 +412,7 @@ Write a full end-to-end test suite exercising `app.request()` against in-memory 
 
 ## Wave 9 — Web Setup and Watch Pairing
 
-The first release is for the owner. Build and test the account and device boundaries with multiple fixture accounts so opening enrollment later uses the same sign-in and pairing flows. [Authentication design](design-doc.md#32-authentication--security) · [Rollout and migration](design-doc.md#7-planned-rollout-and-migration)
+The first release is for the owner. Build and test the account and device boundaries with multiple fixture accounts so opening enrollment later uses the same sign-in and pairing flows. [Authentication design](design-doc.md#32-authentication-encryption--security) · [Rollout and migration](design-doc.md#7-rollout-and-migration)
 
 ### `WKR-014` — Google Sign-in and Setup Page
 
@@ -683,7 +683,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-028` — End-to-End Migration Verification and Rollout Docs
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-024`, `WKR-026`, `WKR-027`, `WEAR-007`
 - Update README and architecture/runbooks to the new actual behavior, remove obsolete deployment Keep/Google integration setup instructions, document per-user Google OAuth registration, key configuration and optional fresh-start migration. Record the new routes, schema, approval and capture contracts. Run full mocked Worker/Wear tests and local D1 migration/concurrency checks. Separately exercise live Google Tasks/Calendar, a non-Google HTTP server, and physical watch flows when credentials/server are available; record results and any blockers.
 - **Acceptance:** A fresh deployment can sign in, link a watch, configure servers, use generic OAuth or static auth, edit permissions and execute approved calls; ordinary questions work without integrations; reconnect, history, offline retry, partial results and Undo match the plan; full local tests pass. Reset procedure is documented without silently deleting data.
