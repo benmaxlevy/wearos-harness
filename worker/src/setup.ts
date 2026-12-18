@@ -21,12 +21,13 @@ import {
   upsertUserByGoogleSub,
 } from "./db";
 import { deleteConversation, getConversation, listConversations } from "./history";
+import { listConnections } from "./integrations/registry";
 import { OidcVerificationError, verifyGoogleIdToken } from "./oidc";
 import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
+import type { IntegrationSummaryCounts, McpConnectionView } from "./types/integrations";
 import type { DeviceRow } from "./types/pairing";
 import type {
-  GoogleConnectionStatus,
   SetupDeviceView,
   SetupNotice,
   SetupPageViewModel,
@@ -54,8 +55,6 @@ const OAUTH_TX_COOKIE = "setup_oauth_tx";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 const OAUTH_TX_TTL_SECONDS = 600;
 const PAIRING_LINK_RATE_LIMIT = 10;
-const TASKS_SCOPE = GOOGLE_OAUTH_SCOPES[0];
-const CALENDAR_SCOPE = GOOGLE_OAUTH_SCOPES[1];
 
 const STATUS_NOTICES: Record<string, SetupNotice> = {
   connected: { kind: "success", message: "Google Tasks and Calendar connected." },
@@ -209,7 +208,7 @@ export async function resolveSession(c: Context<App>): Promise<{
   return { session, hadSessionCookie: true };
 }
 
-async function readFormFields(c: Context<App>): Promise<Record<string, string>> {
+export async function readFormFields(c: Context<App>): Promise<Record<string, string>> {
   const contentType = (c.req.header("Content-Type") ?? "")
     .split(";", 1)[0]
     ?.trim()
@@ -234,7 +233,7 @@ async function readFormFields(c: Context<App>): Promise<Record<string, string>> 
   }
 }
 
-async function readCsrfToken(c: Context<App>, fields?: Record<string, string>): Promise<string | null> {
+export async function readCsrfToken(c: Context<App>, fields?: Record<string, string>): Promise<string | null> {
   const headerToken = c.req.header("X-CSRF-Token");
   if (headerToken) return headerToken;
   const parsed = fields ?? (await readFormFields(c));
@@ -242,34 +241,30 @@ async function readCsrfToken(c: Context<App>, fields?: Record<string, string>): 
   return typeof value === "string" ? value : null;
 }
 
-async function getConnectionStatus(
-  env: Env,
-  session: SetupSessionWithUser,
-): Promise<GoogleConnectionStatus> {
-  const refreshToken = await env.PIPELINE_KV.get(
-    `oauth:google:refresh_token:${session.user_id}`,
-  );
-  const hasRefreshToken = typeof refreshToken === "string" && refreshToken.length > 0;
-  const scopes = (session.google_scopes ?? "")
-    .split(/\s+/)
-    .map((scope) => scope.trim())
-    .filter(Boolean);
+/** Summarizes per-user MCP integration connections for the `/setup` overview card. */
+export function summarizeConnections(connections: McpConnectionView[]): IntegrationSummaryCounts {
+  let connected = 0;
+  let attention = 0;
+  let disabled = 0;
+  let enabledTools = 0;
 
-  const isVerifiedConnection = session.google_connected_at !== null;
-  const tasksConnected =
-    hasRefreshToken && isVerifiedConnection && scopes.includes(TASKS_SCOPE);
-  const calendarConnected =
-    hasRefreshToken && isVerifiedConnection && scopes.includes(CALENDAR_SCOPE);
-  const needsReconnect =
-    hasRefreshToken || session.google_connected_at !== null;
+  for (const conn of connections) {
+    if (!conn.enabled || conn.status === "disabled") {
+      disabled++;
+    } else if (conn.status === "connected") {
+      connected++;
+      enabledTools += conn.enabledToolCount;
+    } else {
+      attention++;
+    }
+  }
 
   return {
-    tasksConnected,
-    calendarConnected,
-    hasRefreshToken,
-    connectedAt: session.google_connected_at,
-    needsReconnect,
-    scopes,
+    total: connections.length,
+    connected,
+    attention,
+    disabled,
+    enabledTools,
   };
 }
 
@@ -285,13 +280,13 @@ function toDeviceView(row: DeviceRow): SetupDeviceView {
 }
 
 async function buildSignedInViewModel(
-  env: Env,
+  _env: Env,
   db: D1Database,
   session: SetupSessionWithUser,
   notice?: SetupNotice,
 ): Promise<Extract<SetupPageViewModel, { signedIn: true }>> {
-  const [status, deviceRows] = await Promise.all([
-    getConnectionStatus(env, session),
+  const [connections, deviceRows] = await Promise.all([
+    listConnections(db, session.user_id),
     listDevicesByUserId(db, session.user_id),
   ]);
   return {
@@ -301,7 +296,7 @@ async function buildSignedInViewModel(
       email: session.email,
       maskedSub: maskGoogleSub(session.google_sub),
     },
-    status,
+    integrationSummary: summarizeConnections(connections),
     devices: deviceRows.map(toDeviceView),
     csrfToken: session.csrf_token,
     notice,

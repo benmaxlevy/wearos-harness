@@ -196,7 +196,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     const setupRes = await req("/setup", {}, input.jar);
     expect(setupRes.status).toBe(200);
     const html = await setupRes.text();
-    const csrf = extractCsrfToken(html, "/setup/google/connect");
+    const csrf = extractCsrfToken(html, "/setup/logout");
 
     const connectStart = await req(
       "/setup/google/connect",
@@ -309,8 +309,10 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
 
     const setupHtml = await (await req("/setup", {}, first.jar)).text();
     expect(setupHtml).toContain("owner@example.com");
-    expect(setupHtml).toContain("Not connected");
-    expect(setupHtml).toContain("Connect Google");
+    expect(setupHtml).toContain("Integrations");
+    expect(setupHtml).toContain("None configured");
+    expect(setupHtml).toContain('href="/setup/integrations"');
+    expect(setupHtml).toContain('href="/setup/integrations/new"');
 
     // Sign out
     const logoutCsrf = extractCsrfToken(setupHtml, "/setup/logout");
@@ -386,19 +388,17 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     expect(connectRes.status).toBe(302);
     expect(connectRes.headers.get("Location")).toBe("/setup?status=connected");
 
-    // Alice sees Connected + Reconnect Google
+    // Alice sees her own account and the Integrations summary card
     const aliceHtml = await (await req("/setup", {}, alice.jar)).text();
     expect(aliceHtml).toContain("alice@example.com");
     expect(aliceHtml).not.toContain("bob@example.com");
-    expect(aliceHtml).toContain("Connected");
-    expect(aliceHtml).toContain("Reconnect Google");
+    expect(aliceHtml).toContain("Manage integrations");
 
-    // Bob still sees Not connected + Connect Google and only his own account
+    // Bob sees only his own account and Integrations summary card
     const bobHtml = await (await req("/setup", {}, bob.jar)).text();
     expect(bobHtml).toContain("bob@example.com");
     expect(bobHtml).not.toContain("alice@example.com");
-    expect(bobHtml).toContain("Not connected");
-    expect(bobHtml).toContain("Connect Google");
+    expect(bobHtml).toContain("Manage integrations");
 
     // Verify per-user KV keys & health
     expect(await kv.get(`oauth:google:refresh_token:${aliceUser!.user_id}`)).toBe("alice-refresh-1");
@@ -606,7 +606,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
 
     // Cross-session consent callback hijack attempt (Alice initiates, Bob submits callback)
     const aliceHtml = await (await req("/setup", {}, alice.jar)).text();
-    const aliceCsrf = extractCsrfToken(aliceHtml, "/setup/google/connect");
+    const aliceCsrf = extractCsrfToken(aliceHtml, "/setup/logout");
     const aliceConnectStart = await req(
       "/setup/google/connect",
       {
@@ -644,7 +644,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     // Expired consent callback leaves existing grant intact without exchanging code
     vi.useFakeTimers({ toFake: ["Date"] });
     const aliceHtml2 = await (await req("/setup", {}, alice.jar)).text();
-    const aliceCsrf2 = extractCsrfToken(aliceHtml2, "/setup/google/connect");
+    const aliceCsrf2 = extractCsrfToken(aliceHtml2, "/setup/logout");
     const aliceConnectExp = await req(
       "/setup/google/connect",
       {
@@ -763,11 +763,11 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
       ).status,
     ).toBe(302);
 
-    // Simulate lost/revoked KV grant while previously connected -> page offers Reconnect Google
+    // Simulate lost/revoked KV grant while previously connected; legacy /setup/google/connect remains usable until WKR-026
     await kv.delete(`oauth:google:refresh_token:${user.user_id}`);
     const revokedHtml = await (await req("/setup", {}, owner.jar)).text();
-    expect(revokedHtml).toContain("Reconnect needed");
-    expect(revokedHtml).toContain("Reconnect Google");
+    expect(revokedHtml).toContain("Integrations");
+    expect(revokedHtml).not.toContain("/setup/google/connect");
 
     // Reconnect Google
     expect(
@@ -1036,6 +1036,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     expect(setupHtml).toContain('rel="icon" type="image/svg+xml"');
     expect(setupHtml).toContain('href="/setup" class="nav-link is-active" aria-current="page">Setup</a>');
     expect(setupHtml).toContain('href="/setup/history" class="nav-link">History</a>');
+    expect(setupHtml).toContain('href="/setup/integrations" class="nav-link">Integrations</a>');
     expect(setupHtml).toContain('owner@example.com');
     expect(setupHtml).not.toContain("sub-...wner");
     expect(setupHtml).toContain("1 active");
@@ -1048,6 +1049,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     expect(historyHtml).toContain('<header class="topbar">');
     expect(historyHtml).toContain('href="/setup" class="nav-link">Setup</a>');
     expect(historyHtml).toContain('href="/setup/history" class="nav-link is-active" aria-current="page">History</a>');
+    expect(historyHtml).toContain('href="/setup/integrations" class="nav-link">Integrations</a>');
 
     const errorRes = await req("/setup/history/missing-id", {}, owner.jar);
     expect(errorRes.status).toBe(404);

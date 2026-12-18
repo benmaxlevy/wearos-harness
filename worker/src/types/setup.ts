@@ -1,3 +1,5 @@
+import type { IntegrationSummaryCounts } from "./integrations";
+
 export type EnrollmentMode = "restricted" | "open";
 
 export type OAuthTransactionKind = "signin" | "connect";
@@ -111,7 +113,7 @@ export type SetupPageViewModel =
         email: string | null;
         maskedSub: string;
       };
-      status: GoogleConnectionStatus;
+      integrationSummary: IntegrationSummaryCounts;
       devices: SetupDeviceView[];
       csrfToken: string;
       notice?: SetupNotice;
