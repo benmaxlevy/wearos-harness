@@ -651,7 +651,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-025` — Dynamic MCP Tool Catalog and Permission-aware Execution
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-021`, `WKR-022`, `WKR-023`
 - Build validated dynamic Gemini declarations with stable namespaced aliases and schema compatibility diagnostics. Implement bounded discovery/results and dispatch for structured or text outputs. Deny hides and rejects; Ask creates a pending exact invocation; Allow executes subject to upstream authorization. Default Ask for new tools, with explicit Allow available for any tool. Integrate durable atomic invocation claims, journal outcomes, SDK elicitation where supported, connection-specific errors and partial actions without loosening the capture turn/search rules.
 - **Scope:** Agent, schema/catalog/dispatcher modules, execution journal and shared capture types, mocked agent and concurrent runtime tests.
