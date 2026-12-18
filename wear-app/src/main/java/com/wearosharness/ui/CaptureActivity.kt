@@ -46,7 +46,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -179,6 +182,10 @@ class CaptureActivity : ComponentActivity() {
                     onRetryGoogle = {
                         lifecycleScope.launch { controller.retryAfterGoogleReconnect() }
                     },
+                    onDismissReconnect = { controller.dismissReconnect() },
+                    onOpenPausedReconnect = {
+                        lifecycleScope.launch { controller.openNextPausedReconnect() }
+                    },
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
                     onAnswerBack = { controller.dismissAnswer() },
@@ -293,6 +300,8 @@ private fun CaptureScreenContent(
     onUndo: (String) -> Unit,
     onApprove: (String) -> Unit,
     onRetryGoogle: () -> Unit,
+    onDismissReconnect: () -> Unit,
+    onOpenPausedReconnect: () -> Unit,
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
     onAnswerBack: () -> Unit,
@@ -311,6 +320,7 @@ private fun CaptureScreenContent(
         is CaptureState.Ready -> ReadyScreen(
             state = state,
             onStartRecording = onStartRecording,
+            onOpenPausedReconnect = onOpenPausedReconnect,
             onRelinkWatch = onRelinkWatch,
             onHistory = onHistory,
         )
@@ -350,6 +360,7 @@ private fun CaptureScreenContent(
         is CaptureState.Confirmed -> ConfirmedScreen(
             state = state,
             onUndo = { onUndo(state.captureId) },
+            onClose = onClose,
             onAutoFinish = onClose,
             onVibrate = onVibrate,
         )
@@ -363,6 +374,14 @@ private fun CaptureScreenContent(
             onApprove = onApprove,
         )
 
+        is CaptureState.UnknownOutcome -> UnknownOutcomeScreen(state, onUndo, onClose)
+
+        is CaptureState.PartialUndo -> PartialUndoScreen(state, onClose)
+
+        is CaptureState.Declined -> DeclinedScreen(state, onUndo, onClose)
+
+        is CaptureState.NoIntegrations -> NoIntegrationsScreen(state, onClose)
+
         is CaptureState.QueuedOffline -> QueuedOfflineScreen(
             onAutoFinish = onClose,
             onVibrate = onVibrate,
@@ -372,6 +391,12 @@ private fun CaptureScreenContent(
             state = state,
             onRetry = onRetryGoogle,
             onRelink = onRelinkWatch,
+        )
+
+        is CaptureState.ReconnectIntegration -> ReconnectIntegrationScreen(
+            state = state,
+            onRetry = onRetryGoogle,
+            onLater = onDismissReconnect,
         )
 
         is CaptureState.Error -> ErrorScreen(
@@ -387,6 +412,7 @@ private fun CaptureScreenContent(
 private fun ReadyScreen(
     state: CaptureState.Ready,
     onStartRecording: () -> Unit,
+    onOpenPausedReconnect: () -> Unit,
     onRelinkWatch: () -> Unit,
     onHistory: () -> Unit,
 ) {
@@ -397,7 +423,7 @@ private fun ReadyScreen(
         spacing = (4 * scale).dp,
     ) {
         WearCircleButton(
-            icon = Icons.Rounded.Mic,
+            icon = Icons.Filled.Mic,
             contentDescription = "Tap to speak",
             onClick = onStartRecording,
             size = (64 * scale).dp,
@@ -418,6 +444,14 @@ private fun ReadyScreen(
                 style = MaterialTheme.typography.caption2,
                 color = WearPalette.Warning,
                 textAlign = TextAlign.Center,
+            )
+        }
+        if (state.pausedAuthCount > 0) {
+            WearPillButton(
+                text = "Reconnect (${state.pausedAuthCount})",
+                onClick = onOpenPausedReconnect,
+                icon = Icons.Rounded.Link,
+                modifier = Modifier.widthIn(min = (124 * scale).dp),
             )
         }
         Spacer(modifier = Modifier.height((2 * scale).dp))
@@ -514,7 +548,7 @@ private fun RecordingScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Mic,
+                    imageVector = Icons.Filled.Mic,
                     contentDescription = "Recording",
                     tint = WearPalette.TextPrimary,
                     modifier = Modifier.size((29 * scale).dp),
@@ -601,11 +635,52 @@ private fun AnswerScreen(
                         )
                     } else if (turn.actions.isNotEmpty()) {
                         Spacer(Modifier.height((2 * scale).dp))
+                        val showPerActionIrreversible = turn.undoAvailable != "unavailable"
                         Text(
-                            text = "✓ " + turn.actions.joinToString { it.title },
+                            text = "✓ " + turn.actions.joinToString {
+                                val suffix = if (showPerActionIrreversible && it.reversible == false) " · Can’t be undone" else ""
+                                formatActionLine(it) + suffix
+                            },
                             color = WearPalette.Success,
                             fontSize = (13 * scale).sp,
                             fontWeight = FontWeight.Medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    val writeMcp = turn.mcpActions.filter { !it.isReadOnly && !it.isError }
+                    if (writeMcp.isNotEmpty()) {
+                        Spacer(Modifier.height((2 * scale).dp))
+                        Text(
+                            text = "✓ " + writeMcp.joinToString { formatActionLine(it) },
+                            color = WearPalette.Success,
+                            fontSize = (13 * scale).sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (turn.errorCode == "write_outcome_unknown" || turn.outcome == "unknown") {
+                        Spacer(Modifier.height((2 * scale).dp))
+                        Text(
+                            text = "Outcome unknown",
+                            color = WearPalette.Warning,
+                            fontSize = (12 * scale).sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (turn.undoAvailable == "unavailable" && (turn.actions.isNotEmpty() || writeMcp.isNotEmpty())) {
+                        Spacer(Modifier.height((2 * scale).dp))
+                        Text(
+                            text = "Can’t be undone",
+                            color = WearPalette.TextSecondary,
+                            fontSize = (12 * scale).sp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (turn.undoAvailable == "partial") {
+                        Spacer(Modifier.height((2 * scale).dp))
+                        Text(
+                            text = "Only some actions can be undone.",
+                            color = WearPalette.TextSecondary,
+                            fontSize = (12 * scale).sp,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -640,6 +715,23 @@ private fun AnswerScreen(
                     textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (state.outcome == "unknown") {
+                    Text(
+                        text = "Outcome unknown",
+                        color = WearPalette.Warning,
+                        fontSize = (13 * scale).sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = (4 * scale).dp),
+                    )
+                    Text(
+                        text = "Check the service before trying again.",
+                        color = WearPalette.TextSecondary,
+                        fontSize = (12 * scale).sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = (2 * scale).dp),
+                    )
+                }
                 state.actionSummary?.let {
                     Text(
                         text = if (it == "Undone") it else "✓  $it",
@@ -650,6 +742,22 @@ private fun AnswerScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.padding(top = (4 * scale).dp),
                     )
+                    if (it != "Undone" && state.outcome != "unknown") {
+                        val hint = when {
+                            state.undoAvailability == "unavailable" -> "Can’t be undone"
+                            state.undoAvailability == "partial" && state.canUndo -> "Only some actions can be undone."
+                            else -> null
+                        }
+                        if (hint != null) {
+                            Text(
+                                text = hint,
+                                color = WearPalette.TextSecondary,
+                                fontSize = (12 * scale).sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(top = (2 * scale).dp),
+                            )
+                        }
+                    }
                 }
             }
             if (state.canUndo) {
@@ -688,7 +796,7 @@ private fun AnswerScreen(
         ) {
             Spacer(Modifier.weight(1f))
             WearCircleButton(
-                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                icon = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "Back",
                 onClick = onBack,
                 size = (44 * scale).dp,
@@ -725,7 +833,7 @@ private fun AnswerScreen(
             }
         }
         WearCircleButton(
-            icon = Icons.Rounded.Mic,
+            icon = Icons.Filled.Mic,
             contentDescription = "Follow-up",
             onClick = onMic,
             size = (54 * scale).dp,
@@ -749,7 +857,7 @@ private fun HistoryHeader(title: String, onBack: () -> Unit) {
         horizontalArrangement = Arrangement.Center,
     ) {
         WearCircleButton(
-            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
             contentDescription = "Back",
             onClick = onBack,
             size = (40 * scale).dp,
@@ -800,7 +908,7 @@ private fun HistoryMessage(
                     contentAlignment = Alignment.Center,
                 ) {
                     WearCircleButton(
-                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back",
                         onClick = onBack,
                         size = (40 * scale).dp,
@@ -868,7 +976,7 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
             onBack = onBack,
             headerTitle = "History",
             subtitle = "Ask your first question",
-            actionIcon = Icons.Rounded.Mic,
+            actionIcon = Icons.Filled.Mic,
         )
         return
     }
@@ -986,50 +1094,95 @@ private fun ProgressScreen(label: String) {
 private fun ConfirmedScreen(
     state: CaptureState.Confirmed,
     onUndo: () -> Unit,
+    onClose: () -> Unit,
     onAutoFinish: () -> Unit,
     onVibrate: (LongArray) -> Unit,
 ) {
+    val breakdown = analyzeConfirmedActions(state.actions, state.mcpActions)
+    val isMixed = breakdown.isMixed
+    val canUndo = isUndoExplicitlyAvailable(state.undoAvailability, state.actions, state.mcpActions)
+    val autoDismiss = shouldAutoDismissConfirmed(state, isMixed, canUndo)
     LaunchedEffect(state.captureId) {
         onVibrate(longArrayOf(0, 35, 60, 35))
-        delay(4_000L)
-        onAutoFinish()
+        if (autoDismiss) {
+            delay(4_000L)
+            onAutoFinish()
+        }
     }
     val scale = rememberWatchScale()
-    WearScrollableColumn(horizontalPadding = (24 * scale).dp, verticalPadding = (20 * scale).dp, spacing = (6 * scale).dp) {
-        Box(
-            modifier = Modifier
-                .size((44 * scale).dp)
-                .background(WearPalette.SuccessSurface, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Check,
-                contentDescription = "Confirmed",
-                tint = WearPalette.Success,
-                modifier = Modifier.size((24 * scale).dp),
-            )
-        }
-        Text(
-            text = state.displaySummary,
-            fontSize = (19 * scale).sp,
-            fontWeight = FontWeight.Medium,
-            color = WearPalette.TextPrimary,
-            textAlign = TextAlign.Center,
-        )
-        if (state.displaySubtitle.isNotBlank()) {
+    if (isMixed) {
+        WearScrollableColumn(horizontalPadding = (24 * scale).dp, verticalPadding = (14 * scale).dp, spacing = (4 * scale).dp) {
             Text(
-                text = state.displaySubtitle,
+                text = "${state.confirmedActionCount ?: breakdown.totalConfirmedCount} actions completed",
+                fontSize = (17 * scale).sp,
+                fontWeight = FontWeight.Medium,
+                color = WearPalette.TextPrimary,
+                textAlign = TextAlign.Center,
+            )
+            breakdown.reversibleActions.forEach { action ->
+                Text(
+                    formatActionLine(action),
+                    fontSize = (13 * scale).sp,
+                    color = if (canUndo) WearPalette.Success else WearPalette.TextPrimary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            breakdown.irreversibleActions.forEach { action ->
+                Text(formatActionLine(action), fontSize = (13 * scale).sp, color = WearPalette.TextPrimary, textAlign = TextAlign.Center)
+            }
+            breakdown.irreversibleMcpActions.forEach { action ->
+                Text(formatActionLine(action), fontSize = (13 * scale).sp, color = WearPalette.TextPrimary, textAlign = TextAlign.Center)
+            }
+            Text(
+                text = if (canUndo) formatMixedUndoHint(state.undoAvailability, breakdown.reversibleActions) else "Can’t be undone",
                 fontSize = (13 * scale).sp,
                 color = WearPalette.TextSecondary,
                 textAlign = TextAlign.Center,
             )
+            Spacer(modifier = Modifier.height((2 * scale).dp))
+            if (canUndo) {
+                WearPillButton(
+                    text = formatMixedUndoButton(breakdown.reversibleActions),
+                    onClick = onUndo,
+                    modifier = Modifier.widthIn(min = (140 * scale).dp),
+                )
+                WearTextButton(text = "Close", onClick = onClose)
+            } else {
+                WearPillButton(
+                    text = "Close",
+                    onClick = onClose,
+                    modifier = Modifier.widthIn(min = (104 * scale).dp),
+                )
+            }
         }
-        Spacer(modifier = Modifier.height((4 * scale).dp))
-        WearPillButton(
-            text = "Undo",
-            onClick = onUndo,
-            modifier = Modifier.widthIn(min = (104 * scale).dp),
-        )
+    } else {
+        WearScrollableColumn(horizontalPadding = (24 * scale).dp, verticalPadding = (20 * scale).dp, spacing = (6 * scale).dp) {
+            Box(
+                modifier = Modifier.size((44 * scale).dp).background(WearPalette.SuccessSurface, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = "Confirmed", tint = WearPalette.Success, modifier = Modifier.size((24 * scale).dp))
+            }
+            Text(
+                text = state.displaySummary,
+                fontSize = (18 * scale).sp,
+                fontWeight = FontWeight.Medium,
+                color = WearPalette.TextPrimary,
+                textAlign = TextAlign.Center,
+            )
+            formatConfirmedSubtitle(state)?.let { subtitle ->
+                Text(subtitle, fontSize = (13 * scale).sp, color = WearPalette.TextSecondary, textAlign = TextAlign.Center)
+            }
+            if (!canUndo) {
+                Text("Can’t be undone", fontSize = (13 * scale).sp, color = WearPalette.TextSecondary, textAlign = TextAlign.Center)
+            }
+            Spacer(modifier = Modifier.height((4 * scale).dp))
+            WearPillButton(
+                text = if (canUndo) "Undo" else "Close",
+                onClick = if (canUndo) onUndo else onClose,
+                modifier = Modifier.widthIn(min = (104 * scale).dp),
+            )
+        }
     }
 }
 
@@ -1057,7 +1210,7 @@ private fun UndoneScreen(onAutoFinish: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Check,
+                    imageVector = Icons.Filled.Check,
                     contentDescription = "Undone",
                     tint = WearPalette.Success,
                     modifier = Modifier.size((26 * scale).dp),
@@ -1120,26 +1273,43 @@ private fun ApprovalRequiredScreen(
     onApprove: (String) -> Unit,
 ) {
     val scale = rememberWatchScale()
-    WearScrollableColumn(horizontalPadding = (24 * scale).dp, verticalPadding = (22 * scale).dp, spacing = (8 * scale).dp) {
+    val copy = formatApprovalDisplayCopy(state.approval)
+    WearScrollableColumn(horizontalPadding = (28 * scale).dp, verticalPadding = (26 * scale).dp, spacing = (7 * scale).dp) {
         Text(
-            text = "Google approval",
+            text = copy.title,
             fontSize = (17 * scale).sp,
             fontWeight = FontWeight.Medium,
             color = WearPalette.TextPrimary,
             textAlign = TextAlign.Center,
         )
         Text(
-            text = state.approval.message.ifBlank { state.approval.question },
-            fontSize = (17 * scale).sp,
+            text = copy.primaryText,
+            fontSize = (18 * scale).sp,
             color = WearPalette.TextPrimary,
             textAlign = TextAlign.Center,
         )
+        copy.detailText?.let { detail ->
+            Text(
+                text = detail,
+                fontSize = (13 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
+        copy.argumentsPreview?.let { preview ->
+            Text(
+                text = preview,
+                fontSize = (13 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
         if (state.approval.allowOnce) {
             WearPillButton(
                 text = "Allow once",
                 onClick = { onApprove("allow_once") },
                 isPrimary = true,
-                modifier = Modifier.fillMaxWidth(0.85f),
+                modifier = Modifier.widthIn(min = (162 * scale).dp),
             )
         }
         WearPillButton(
@@ -1147,6 +1317,191 @@ private fun ApprovalRequiredScreen(
             onClick = { onApprove("deny") },
             modifier = Modifier.widthIn(min = (104 * scale).dp),
         )
+    }
+}
+
+@Composable
+private fun ReconnectIntegrationScreen(
+    state: CaptureState.ReconnectIntegration,
+    onRetry: () -> Unit,
+    onLater: () -> Unit,
+) {
+    val scale = rememberWatchScale()
+    WearScrollableColumn(horizontalPadding = (24 * scale).dp, verticalPadding = (14 * scale).dp, spacing = (4 * scale).dp) {
+        Box(
+            modifier = Modifier.size((40 * scale).dp).background(WearPalette.Surface, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.Link, contentDescription = "Reconnect ${state.providerName}", tint = WearPalette.Warning, modifier = Modifier.size((20 * scale).dp))
+        }
+        Text(
+            text = "Reconnect ${state.providerName}",
+            fontSize = (18 * scale).sp,
+            fontWeight = FontWeight.Medium,
+            color = WearPalette.TextPrimary,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = "Authorize in browser setup, then retry.",
+            fontSize = (13 * scale).sp,
+            color = WearPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+        state.partialCompletedSummary?.let { summary ->
+            Text(
+                text = summary,
+                fontSize = (12 * scale).sp,
+                color = WearPalette.Success,
+                textAlign = TextAlign.Center,
+            )
+        }
+        Spacer(Modifier.height((2 * scale).dp))
+        WearPillButton("Retry", onRetry, isPrimary = true, modifier = Modifier.widthIn(min = (124 * scale).dp))
+        WearPillButton("Later", onLater, modifier = Modifier.widthIn(min = (88 * scale).dp), minHeight = (40 * scale).dp)
+    }
+}
+
+@Composable
+private fun UnknownOutcomeScreen(
+    state: CaptureState.UnknownOutcome,
+    onUndo: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val scale = rememberWatchScale()
+    val (primaryLine, secondaryLine) = formatUnknownOutcomeLines(state)
+    val canUndoEarlier = state.captureId != null && (state.undoAvailability == "available" || state.undoAvailability == "partial")
+    WearScrollableColumn(horizontalPadding = (27 * scale).dp, verticalPadding = (28 * scale).dp, spacing = (7 * scale).dp) {
+        Text("Outcome unknown", fontSize = (18 * scale).sp, fontWeight = FontWeight.Medium, color = WearPalette.Warning, textAlign = TextAlign.Center)
+        Text(
+            text = primaryLine,
+            fontSize = (15 * scale).sp,
+            color = WearPalette.TextPrimary,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = secondaryLine,
+            fontSize = (13 * scale).sp,
+            color = WearPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+        if (canUndoEarlier) {
+            Text(
+                text = "Earlier changes can be undone.",
+                fontSize = (12 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+            WearPillButton("Undo earlier", { onUndo(state.captureId!!) }, modifier = Modifier.widthIn(min = (124 * scale).dp))
+            WearTextButton("Close", onClose)
+        } else {
+            Spacer(Modifier.height((8 * scale).dp))
+            WearPillButton("Close", onClose, modifier = Modifier.widthIn(min = (104 * scale).dp))
+        }
+    }
+}
+
+@Composable
+private fun PartialUndoScreen(state: CaptureState.PartialUndo, onClose: () -> Unit) {
+    val scale = rememberWatchScale()
+    WearScrollableColumn(horizontalPadding = (27 * scale).dp, verticalPadding = (28 * scale).dp, spacing = (7 * scale).dp) {
+        Text("Partly undone", fontSize = (18 * scale).sp, fontWeight = FontWeight.Medium, color = WearPalette.Warning, textAlign = TextAlign.Center)
+        Text(
+            text = formatPartialUndoRevertedText(state),
+            fontSize = (15 * scale).sp,
+            fontWeight = FontWeight.Medium,
+            color = WearPalette.Success,
+            textAlign = TextAlign.Center,
+        )
+        if (state.irreversibleLabels.isNotEmpty()) {
+            state.irreversibleLabels.forEach { label ->
+                Text(
+                    text = "$label\nCan’t be undone",
+                    fontSize = (13 * scale).sp,
+                    color = WearPalette.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else if (state.irreversibleCount > 0) {
+            Text(
+                text = "${state.irreversibleCount} action${if (state.irreversibleCount == 1) "" else "s"} can’t be undone.",
+                fontSize = (13 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (state.remainingCount > 0) {
+            Text(
+                text = "${state.remainingCount} action${if (state.remainingCount == 1) "" else "s"} still need Undo.",
+                fontSize = (13 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
+        Spacer(Modifier.height((8 * scale).dp))
+        WearPillButton("Close", onClose, modifier = Modifier.widthIn(min = (104 * scale).dp))
+    }
+}
+
+@Composable
+private fun DeclinedScreen(
+    state: CaptureState.Declined,
+    onUndo: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val scale = rememberWatchScale()
+    val canUndoPartial = state.partialCaptureId != null &&
+        (state.partialUndoAvailable == "available" || state.partialUndoAvailable == "partial")
+    WearScrollableColumn(horizontalPadding = (27 * scale).dp, verticalPadding = (26 * scale).dp, spacing = (7 * scale).dp) {
+        Box(
+            modifier = Modifier.size((44 * scale).dp).background(WearPalette.Surface, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.Close, contentDescription = "Action declined", tint = WearPalette.Error, modifier = Modifier.size((24 * scale).dp))
+        }
+        Text("Action declined", fontSize = (18 * scale).sp, fontWeight = FontWeight.Medium, color = WearPalette.TextPrimary, textAlign = TextAlign.Center)
+        Text(
+            text = "${state.providerName} · ${state.actionLabel.ifBlank { "Action not completed" }}",
+            fontSize = (13 * scale).sp,
+            color = WearPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+        state.completedSummary?.let { summary ->
+            Text(
+                text = summary,
+                fontSize = (12 * scale).sp,
+                color = WearPalette.Success,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (canUndoPartial) {
+            WearPillButton("Undo earlier", { onUndo(state.partialCaptureId!!) }, modifier = Modifier.widthIn(min = (124 * scale).dp))
+            WearTextButton("Close", onClose)
+        } else {
+            Spacer(Modifier.height((10 * scale).dp))
+            WearPillButton("Close", onClose, modifier = Modifier.widthIn(min = (104 * scale).dp))
+        }
+    }
+}
+
+@Composable
+private fun NoIntegrationsScreen(state: CaptureState.NoIntegrations, onClose: () -> Unit) {
+    val scale = rememberWatchScale()
+    WearScrollableColumn(horizontalPadding = (27 * scale).dp, verticalPadding = (28 * scale).dp, spacing = (7 * scale).dp) {
+        Box(
+            modifier = Modifier.size((42 * scale).dp).background(WearPalette.Surface, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.Link, contentDescription = "Integrations", tint = WearPalette.Warning, modifier = Modifier.size((22 * scale).dp))
+        }
+        Text("No integrations", fontSize = (18 * scale).sp, fontWeight = FontWeight.Medium, color = WearPalette.TextPrimary, textAlign = TextAlign.Center)
+        Text(
+            text = formatNoIntegrationsSubtitle(state.displaySummary),
+            fontSize = (13 * scale).sp,
+            color = WearPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height((12 * scale).dp))
+        WearPillButton("Close", onClose, modifier = Modifier.widthIn(min = (104 * scale).dp))
     }
 }
 
@@ -1184,6 +1539,14 @@ private fun ReconnectGoogleScreen(
             color = WearPalette.TextSecondary,
             textAlign = TextAlign.Center,
         )
+        state.partialCompletedSummary?.let { summary ->
+            Text(
+                text = summary,
+                fontSize = (12 * scale).sp,
+                color = WearPalette.Success,
+                textAlign = TextAlign.Center,
+            )
+        }
         Spacer(modifier = Modifier.height((2 * scale).dp))
         WearPillButton(
             text = "Retry",
@@ -1217,7 +1580,7 @@ private fun ErrorScreen(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.Close,
+                imageVector = Icons.Filled.Close,
                 contentDescription = "Error",
                 tint = WearPalette.Error,
                 modifier = Modifier.size((24 * scale).dp),

@@ -131,6 +131,7 @@ function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 410 |
     code === "write_outcome_unknown" ||
     code === "approval_invalidated" ||
     code === "stale_capture" ||
+    code === "no_integrations" ||
     code === "undo_unavailable"
   ) return 409;
   return 502;
@@ -376,6 +377,8 @@ app.post("/v1/capture", async (c) => {
         { error: result.status, display_summary: "No speech detected" },
         400,
       );
+    if (result.status === "no_integrations")
+      return c.json({ error: "no_integrations", display_summary: "No integrations" }, 409);
     if (result.status === "target_not_found")
       return c.json(
         { error: result.status, display_summary: "Item not found" },

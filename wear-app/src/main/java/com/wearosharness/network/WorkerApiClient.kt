@@ -23,6 +23,11 @@ data class CaptureActionDto(
     val externalId: String,
     val backend: String?,
     val detail: String,
+    val provider: String? = null,
+    val connectionId: String? = null,
+    val connectionName: String? = null,
+    val reversible: Boolean? = null,
+    val undoReason: String? = null,
 )
 
 data class CaptureResponseDto(
@@ -36,10 +41,31 @@ data class CaptureResponseDto(
     val searchUsed: Boolean = false,
     val searchSourceCount: Int? = null,
     val conversationId: String? = null,
+    val mcpActions: List<McpActionDto> = emptyList(),
+    val undoAvailable: String? = null,
+    val outcome: String? = null,
+    val confirmedActionCount: Int? = null,
+    val irreversibleCount: Int? = null,
+    val errorCode: String? = null,
+    val connectionId: String? = null,
+    val connectionName: String? = null,
+    val toolName: String? = null,
+)
+
+data class McpActionDto(
+    val invocationId: String,
+    val connectionId: String,
+    val connectionName: String,
+    val toolName: String,
+    val isReadOnly: Boolean,
+    val isError: Boolean,
+    val summary: String,
+    val truncated: Boolean,
+    val undoAvailable: Boolean,
 )
 
 data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
-data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null)
+data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val undoAvailable: String? = null, val irreversibleCount: Int? = null, val confirmedActionCount: Int? = null, val remainingCount: Int? = null, val totalRevertedCount: Int? = null)
 data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
 sealed interface HistoryResult<out T> {
     data class Success<T>(val value: T) : HistoryResult<T>
@@ -56,6 +82,13 @@ data class ApprovalPromptDto(
     val message: String,
     val question: String,
     val allowOnce: Boolean,
+    val kind: String? = null,
+    val source: String? = null,
+    val connectionId: String? = null,
+    val connectionName: String? = null,
+    val actionLabel: String? = null,
+    val argumentsPreview: String? = null,
+    val redactedArguments: Map<String, Any?> = emptyMap(),
 )
 
 data class ApprovalDecisionHeader(
@@ -97,14 +130,33 @@ sealed interface PairingPollResult {
 sealed interface CaptureApiOutcome {
     data class Success(val response: CaptureResponseDto) : CaptureApiOutcome
     data object UnauthorizedDevice : CaptureApiOutcome
-    data class GoogleAuthRequired(val displaySummary: String, val setupUrl: String) : CaptureApiOutcome
+    data class GoogleAuthRequired(
+        val displaySummary: String,
+        val setupUrl: String,
+        val connectionId: String? = null,
+        val connectionName: String? = null,
+        val providerName: String? = null,
+        val partialCapture: CaptureResponseDto? = null,
+        val errorCode: String? = null,
+    ) : CaptureApiOutcome
+
     data class ApprovalRequired(
         val displaySummary: String,
         val approval: ApprovalPromptDto,
         val partialCaptureId: String?,
+        val partialCapture: CaptureResponseDto? = null,
     ) : CaptureApiOutcome
 
-    data class PermanentError(val errorCode: String, val displaySummary: String) : CaptureApiOutcome
+    data class PermanentError(
+        val errorCode: String,
+        val displaySummary: String,
+        val partialCapture: CaptureResponseDto? = null,
+        val connectionId: String? = null,
+        val connectionName: String? = null,
+        val toolName: String? = null,
+        val message: String? = null,
+    ) : CaptureApiOutcome
+
     data class RetryableError(val message: String) : CaptureApiOutcome
 }
 
@@ -113,16 +165,51 @@ sealed interface UndoApiOutcome {
         val captureId: String,
         val undone: Boolean,
         val revertedCount: Int,
+        val undoAvailable: String? = null,
+        val partial: Boolean = false,
+        val irreversibleCount: Int? = null,
+        val reversibleCount: Int? = null,
+        val remainingCount: Int? = null,
+        val totalRevertedCount: Int? = null,
     ) : UndoApiOutcome
 
     data object UnauthorizedDevice : UndoApiOutcome
-    data class GoogleAuthRequired(val displaySummary: String, val setupUrl: String) : UndoApiOutcome
+    data class GoogleAuthRequired(
+        val displaySummary: String,
+        val setupUrl: String,
+        val connectionId: String? = null,
+        val connectionName: String? = null,
+        val providerName: String? = null,
+        val partial: Boolean? = null,
+        val undoAvailable: String? = null,
+        val remainingCount: Int? = null,
+        val irreversibleCount: Int? = null,
+        val errorCode: String? = null,
+    ) : UndoApiOutcome
+
     data class ApprovalRequired(
         val displaySummary: String,
         val approval: ApprovalPromptDto,
+        val partial: Boolean? = null,
+        val undoAvailable: String? = null,
+        val remainingCount: Int? = null,
+        val irreversibleCount: Int? = null,
+        val totalRevertedCount: Int? = null,
     ) : UndoApiOutcome
 
-    data class Error(val errorCode: String, val displaySummary: String) : UndoApiOutcome
+    data class Error(
+        val errorCode: String,
+        val displaySummary: String,
+        val partial: Boolean? = null,
+        val undoAvailable: String? = null,
+        val remainingCount: Int? = null,
+        val irreversibleCount: Int? = null,
+        val totalRevertedCount: Int? = null,
+        val connectionId: String? = null,
+        val connectionName: String? = null,
+        val toolName: String? = null,
+    ) : UndoApiOutcome
+
     data class RetryableError(val message: String) : UndoApiOutcome
 }
 
@@ -159,7 +246,10 @@ class WorkerApiClient(
                 val turn = turns.getJSONObject(i)
                 ConversationTurn(turn.getString("client_capture_id"), turn.getString("question"),
                     if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
-                    parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn))
+                    parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn),
+                    parseMcpActions(turn.optJSONArray("mcp_actions")), optionalString(turn, "capture_id"), optionalString(turn, "error"),
+                    optionalString(turn, "outcome"), optionalString(turn, "undo_available"), optionalInt(turn, "irreversible_count"),
+                    optionalInt(turn, "confirmed_action_count"), optionalInt(turn, "remaining_count"), optionalInt(turn, "total_reverted_count"))
             })
         }
     }
@@ -325,18 +415,23 @@ class WorkerApiClient(
                 val raw = response.body?.string().orEmpty()
                 val json = parseJsonOrNull(raw)
                 when (response.code) {
-                    200, 201 -> parseCaptureSuccess(json)
+                    200, 201 -> parseCaptureSuccess(json, clientCaptureId)
                     401 -> CaptureApiOutcome.UnauthorizedDevice
                     403 -> {
                         val errorCode = json?.optString("error").nonBlankOr("forbidden")
                         val summary = json?.optString("display_summary").nonBlankOr("Request blocked")
-                        if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED) {
+                        if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED || errorCode == ERROR_CONNECTION_AUTHORIZATION_REQUIRED) {
                             CaptureApiOutcome.GoogleAuthRequired(
                                 displaySummary = summary,
                                 setupUrl = setupPageUrl,
+                                connectionId = optionalString(json, "connection_id"),
+                                connectionName = optionalString(json, "connection_name"),
+                                providerName = optionalString(json, "provider"),
+                                partialCapture = parsePartialCapture(json, clientCaptureId),
+                                errorCode = errorCode,
                             )
                         } else {
-                            CaptureApiOutcome.PermanentError(errorCode, summary)
+                            parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
                         }
                     }
                     409 -> {
@@ -348,23 +443,43 @@ class WorkerApiClient(
                                 CaptureApiOutcome.ApprovalRequired(
                                     displaySummary = summary,
                                     approval = approval,
-                                    partialCaptureId = json?.optString("capture_id")?.takeIf { it.isNotBlank() },
+                                    partialCaptureId = optionalString(json, "capture_id"),
+                                    partialCapture = parsePartialCapture(json, clientCaptureId),
                                 )
                             } else {
-                                CaptureApiOutcome.PermanentError(errorCode, summary)
+                                parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
                             }
                         } else {
-                            CaptureApiOutcome.PermanentError(errorCode, summary)
+                            parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
                         }
                     }
                     400, 404, 413 -> {
                         val errorCode = json?.optString("error").nonBlankOr("invalid_request")
                         val summary = json?.optString("display_summary").nonBlankOr("Request failed (${response.code})")
-                        CaptureApiOutcome.PermanentError(errorCode, summary)
+                        parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
                     }
-                    else -> CaptureApiOutcome.RetryableError(
-                        json?.optString("display_summary").nonBlankOr("Server error (${response.code})"),
+                    410 -> parseCapturePermanentError(
+                        json,
+                        json?.optString("error").nonBlankOr("legacy_integration_removed"),
+                        json?.optString("display_summary").nonBlankOr("Integration removed"),
+                        clientCaptureId,
                     )
+                    else -> {
+                        val errorCode = optionalString(json, "error")
+                        val partial = parsePartialCapture(json, clientCaptureId)
+                        if (errorCode in PERMANENT_CAPTURE_ERRORS || (partial != null && optionalString(json, "outcome") in setOf("partial", "failed", "unknown"))) {
+                            parseCapturePermanentError(
+                                json,
+                                errorCode ?: "capture_failed",
+                                json?.optString("display_summary").nonBlankOr("Capture failed"),
+                                clientCaptureId,
+                            )
+                        } else {
+                            CaptureApiOutcome.RetryableError(
+                                json?.optString("display_summary").nonBlankOr("Server error (${response.code})"),
+                            )
+                        }
+                    }
                 }
             }
         } catch (e: IOException) {
@@ -396,16 +511,28 @@ class WorkerApiClient(
                         val id = json?.optString("capture_id").nonBlankOr(captureId)
                         val undone = json?.optBoolean("undone", false) ?: false
                         val revertedCount = json?.optInt("reverted_count", 0) ?: 0
-                        UndoApiOutcome.Success(id, undone, revertedCount)
+                        UndoApiOutcome.Success(id, undone, revertedCount, optionalString(json, "undo_available"), json?.optBoolean("partial", false) ?: false,
+                            optionalInt(json, "irreversible_count"), optionalInt(json, "reversible_count"), optionalInt(json, "remaining_count"), optionalInt(json, "total_reverted_count"))
                     }
                     401 -> UndoApiOutcome.UnauthorizedDevice
                     403 -> {
                         val errorCode = json?.optString("error").nonBlankOr("forbidden")
                         val summary = json?.optString("display_summary").nonBlankOr("Undo blocked")
-                        if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED) {
-                            UndoApiOutcome.GoogleAuthRequired(summary, setupPageUrl)
+                        if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED || errorCode == ERROR_CONNECTION_AUTHORIZATION_REQUIRED) {
+                            UndoApiOutcome.GoogleAuthRequired(
+                                displaySummary = summary,
+                                setupUrl = setupPageUrl,
+                                connectionId = optionalString(json, "connection_id"),
+                                connectionName = optionalString(json, "connection_name"),
+                                providerName = optionalString(json, "provider"),
+                                partial = optionalBoolean(json, "partial"),
+                                undoAvailable = optionalString(json, "undo_available"),
+                                remainingCount = optionalInt(json, "remaining_count"),
+                                irreversibleCount = optionalInt(json, "irreversible_count"),
+                                errorCode = errorCode,
+                            )
                         } else {
-                            UndoApiOutcome.Error(errorCode, summary)
+                            parseUndoError(json, errorCode, summary)
                         }
                     }
                     409 -> {
@@ -414,22 +541,40 @@ class WorkerApiClient(
                         if (errorCode == ERROR_APPROVAL_REQUIRED) {
                             val approval = parseApprovalPrompt(json?.optJSONObject("approval"))
                             if (approval != null) {
-                                UndoApiOutcome.ApprovalRequired(summary, approval)
+                                UndoApiOutcome.ApprovalRequired(
+                                    summary,
+                                    approval,
+                                    optionalBoolean(json, "partial"),
+                                    optionalString(json, "undo_available"),
+                                    optionalInt(json, "remaining_count"),
+                                    optionalInt(json, "irreversible_count"),
+                                    optionalInt(json, "total_reverted_count"),
+                                )
                             } else {
-                                UndoApiOutcome.Error(errorCode, summary)
+                                parseUndoError(json, errorCode, summary)
                             }
                         } else {
-                            UndoApiOutcome.Error(errorCode, summary)
+                            parseUndoError(json, errorCode, summary)
                         }
                     }
                     400, 404 -> {
                         val errorCode = json?.optString("error").nonBlankOr("not_found")
                         val summary = json?.optString("display_summary").nonBlankOr("Item not found")
-                        UndoApiOutcome.Error(errorCode, summary)
+                        parseUndoError(json, errorCode, summary)
                     }
-                    else -> UndoApiOutcome.RetryableError(
-                        json?.optString("display_summary").nonBlankOr("Undo failed (${response.code})"),
+                    410 -> parseUndoError(
+                        json,
+                        json?.optString("error").nonBlankOr("legacy_integration_removed"),
+                        json?.optString("display_summary").nonBlankOr("Integration removed"),
                     )
+                    else -> {
+                        val errorCode = optionalString(json, "error")
+                        if (errorCode in PERMANENT_CAPTURE_ERRORS) {
+                            parseUndoError(json, errorCode ?: "undo_failed", json?.optString("display_summary").nonBlankOr("Undo failed"))
+                        } else {
+                            UndoApiOutcome.RetryableError(json?.optString("display_summary").nonBlankOr("Undo failed (${response.code})"))
+                        }
+                    }
                 }
             }
         } catch (e: IOException) {
@@ -488,34 +633,72 @@ class WorkerApiClient(
         return (value as? Int)?.takeIf { it > 0 }
     }
 
-    private fun parseCaptureSuccess(json: JSONObject?): CaptureApiOutcome {
+    private fun parseCaptureSuccess(json: JSONObject?, fallbackClientCaptureId: String): CaptureApiOutcome {
         if (json == null) return CaptureApiOutcome.RetryableError("Malformed capture response")
-        val captureId = json.optString("capture_id", "")
-        val clientCaptureId = json.optString("client_capture_id", "")
-        val transcript = json.optString("transcript", "")
-        val displaySummary = json.optString("display_summary", "")
-        val displaySubtitle = json.optString("display_subtitle", "")
-        val actions = parseActions(json.optJSONArray("actions"))
+        val response = parseCaptureResponse(json, fallbackClientCaptureId)
+            ?: return CaptureApiOutcome.RetryableError("Missing capture_id")
+        return CaptureApiOutcome.Success(response)
+    }
 
-        if (captureId.isBlank()) {
-            return CaptureApiOutcome.RetryableError("Missing capture_id")
-        }
+    private fun parsePartialCapture(json: JSONObject?, fallbackClientCaptureId: String): CaptureResponseDto? =
+        json?.let { parseCaptureResponse(it, fallbackClientCaptureId) }
 
-        return CaptureApiOutcome.Success(
-            CaptureResponseDto(
-                captureId = captureId,
-                clientCaptureId = clientCaptureId,
-                transcript = transcript,
-                actions = actions,
-                displaySummary = displaySummary,
-                displaySubtitle = displaySubtitle,
-                answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
-                searchUsed = json.optBoolean("search_used", false),
-                searchSourceCount = sourceCount(json),
-                conversationId = json.optString("conversation_id", "").takeIf { it.isNotBlank() },
-            ),
+    private fun parseCaptureResponse(json: JSONObject, fallbackClientCaptureId: String): CaptureResponseDto? {
+        val captureId = optionalString(json, "capture_id") ?: return null
+        return CaptureResponseDto(
+            captureId = captureId,
+            clientCaptureId = optionalString(json, "client_capture_id") ?: fallbackClientCaptureId,
+            transcript = optionalString(json, "transcript").orEmpty(),
+            actions = parseActions(json.optJSONArray("actions")),
+            displaySummary = json.optString("display_summary", ""),
+            displaySubtitle = json.optString("display_subtitle", ""),
+            answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
+            searchUsed = json.optBoolean("search_used", false),
+            searchSourceCount = sourceCount(json),
+            conversationId = optionalString(json, "conversation_id"),
+            mcpActions = parseMcpActions(json.optJSONArray("mcp_actions")),
+            undoAvailable = optionalString(json, "undo_available"),
+            outcome = optionalString(json, "outcome"),
+            confirmedActionCount = optionalInt(json, "confirmed_action_count"),
+            irreversibleCount = optionalInt(json, "irreversible_count"),
+            errorCode = optionalString(json, "error"),
+            connectionId = optionalString(json, "connection_id"),
+            connectionName = optionalString(json, "connection_name"),
+            toolName = optionalString(json, "tool_name"),
         )
     }
+
+    private fun parseCapturePermanentError(
+        json: JSONObject?,
+        errorCode: String,
+        summary: String,
+        fallbackClientCaptureId: String,
+    ): CaptureApiOutcome.PermanentError = CaptureApiOutcome.PermanentError(
+        errorCode = errorCode,
+        displaySummary = summary,
+        partialCapture = parsePartialCapture(json, fallbackClientCaptureId),
+        connectionId = optionalString(json, "connection_id"),
+        connectionName = optionalString(json, "connection_name"),
+        toolName = optionalString(json, "tool_name"),
+        message = optionalString(json, "message"),
+    )
+
+    private fun parseUndoError(
+        json: JSONObject?,
+        errorCode: String,
+        summary: String,
+    ): UndoApiOutcome.Error = UndoApiOutcome.Error(
+        errorCode = errorCode,
+        displaySummary = summary,
+        partial = optionalBoolean(json, "partial"),
+        undoAvailable = optionalString(json, "undo_available"),
+        remainingCount = optionalInt(json, "remaining_count"),
+        irreversibleCount = optionalInt(json, "irreversible_count"),
+        totalRevertedCount = optionalInt(json, "total_reverted_count"),
+        connectionId = optionalString(json, "connection_id"),
+        connectionName = optionalString(json, "connection_name"),
+        toolName = optionalString(json, "tool_name"),
+    )
 
     private fun parseActions(array: JSONArray?): List<CaptureActionDto> {
         if (array == null) return emptyList()
@@ -530,6 +713,11 @@ class WorkerApiClient(
                     externalId = item.optString("external_id", ""),
                     backend = item.optString("backend", "").takeIf { it.isNotEmpty() },
                     detail = item.optString("detail", ""),
+                    provider = optionalString(item, "provider"),
+                    connectionId = optionalString(item, "connection_id"),
+                    connectionName = optionalString(item, "connection_name"),
+                    reversible = item.opt("reversible") as? Boolean,
+                    undoReason = optionalString(item, "undo_reason"),
                 ),
             )
         }
@@ -547,8 +735,60 @@ class WorkerApiClient(
             message = json.optString("message", ""),
             question = json.optString("question", ""),
             allowOnce = json.optBoolean("allow_once", false),
+            kind = optionalString(json, "kind"),
+            source = optionalString(json, "source"),
+            connectionId = optionalString(json, "connection_id"),
+            connectionName = optionalString(json, "connection_name"),
+            actionLabel = optionalString(json, "action_label"),
+            argumentsPreview = optionalString(json, "arguments_preview"),
+            redactedArguments = parseJsonObject(json.optJSONObject("redacted_arguments")),
         )
     }
+
+    private fun parseMcpActions(array: JSONArray?): List<McpActionDto> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val tool = optionalString(item, "toolName") ?: optionalString(item, "tool_name") ?: ""
+            val connection = optionalString(item, "connectionName") ?: optionalString(item, "connection_name") ?: ""
+            if (tool.isBlank() || connection.isBlank()) return@mapNotNull null
+            McpActionDto(
+                invocationId = optionalString(item, "invocationId") ?: optionalString(item, "invocation_id") ?: "",
+                connectionId = optionalString(item, "connectionId") ?: optionalString(item, "connection_id") ?: "",
+                connectionName = connection,
+                toolName = tool,
+                isReadOnly = item.optBoolean("isReadOnly", item.optBoolean("is_read_only", false)),
+                isError = item.optBoolean("isError", item.optBoolean("is_error", false)),
+                summary = item.optString("summary", ""),
+                truncated = item.optBoolean("truncated", false),
+                undoAvailable = item.optBoolean("undoAvailable", item.optBoolean("undo_available", false)),
+            )
+        }
+    }
+
+    private fun parseJsonObject(json: JSONObject?): Map<String, Any?> {
+        if (json == null) return emptyMap()
+        return json.keys().asSequence().associateWith { key -> jsonValue(json.opt(key)) }
+    }
+
+    private fun jsonValue(value: Any?): Any? = when (value) {
+        JSONObject.NULL -> null
+        is JSONObject -> parseJsonObject(value)
+        is JSONArray -> (0 until value.length()).map { jsonValue(value.opt(it)) }
+        else -> value
+    }
+
+    private fun optionalString(json: JSONObject?, key: String): String? =
+        if (json == null || !json.has(key) || json.isNull(key)) null else json.optString(key).takeIf { it.isNotBlank() }
+
+    private fun optionalInt(json: JSONObject?, key: String): Int? = when (val value = json?.opt(key)) {
+        is Int -> value
+        is Long -> value.toInt()
+        else -> null
+    }
+
+    private fun optionalBoolean(json: JSONObject?, key: String): Boolean? =
+        if (json == null || !json.has(key) || json.isNull(key)) null else json.opt(key) as? Boolean
 
     private fun parseJsonOrNull(raw: String): JSONObject? {
         if (raw.isBlank()) return null
@@ -565,7 +805,13 @@ class WorkerApiClient(
     companion object {
         const val DEFAULT_DEVICE_LABEL = "Galaxy Watch Ultra"
         const val ERROR_GOOGLE_AUTHORIZATION_REQUIRED = "google_authorization_required"
+        const val ERROR_CONNECTION_AUTHORIZATION_REQUIRED = "connection_authorization_required"
         const val ERROR_APPROVAL_REQUIRED = "approval_required"
+        private val PERMANENT_CAPTURE_ERRORS = setOf(
+            "stale_capture", "write_outcome_unknown", "approval_invalidated", "approval_denied",
+            "approval_unavailable", "undo_unavailable", "legacy_integration_removed", "tool_denied",
+            "connection_disabled", "connection_authorization_required", "authorization_changed",
+        )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

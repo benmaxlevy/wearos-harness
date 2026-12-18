@@ -53,21 +53,22 @@ import kotlinx.coroutines.launch
 /** Figma dark palette tokens aligned to the 240x240 logical watch reference. */
 object WearPalette {
     val Background = Color.Black
+    val Outline = Color(0xFF303846)
     val Surface = Color(0xFF1B2029)
     val SurfaceAlt = Color(0xFF232B36)
     val SurfaceTrack = Color(0xFF232B36)
     val Primary = Color(0xFFA8C7FA)
     val OnPrimary = Color(0xFF102641)
     val UnreadDot = Color(0xFF8AB4F8)
-    val Success = Color(0xFF57DD93)
+    val Success = Color(0xFF82DAA3)
     val SuccessSurface = Color(0xFF1B2029)
     val Recording = Color(0xFFEF5350)
     val Error = Color(0xFFEF5350)
     val ErrorText = Color(0xFFFCA5A5)
-    val Warning = Color(0xFFF5C66A)
+    val Warning = Color(0xFFF3C577)
     val TextPrimary = Color(0xFFF3F5F8)
-    val TextSecondary = Color(0xFFA4ABB6)
-    val TextMuted = Color(0xFFA4ABB6)
+    val TextSecondary = Color(0xFFA7B0C0)
+    val TextMuted = Color(0xFFA7B0C0)
 }
 
 private val WearMaterialColors = Colors(
@@ -152,13 +153,14 @@ fun WearPillButton(
     icon: ImageVector? = null,
     showUnreadDot: Boolean = false,
     contentDescriptionOverride: String? = null,
+    minHeight: Dp = 40.dp,
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
     val fg = if (isPrimary) WearPalette.OnPrimary else WearPalette.TextPrimary
     Box(contentAlignment = Alignment.Center) {
         Box(
             modifier = modifier
-                .heightIn(min = 40.dp)
+                .heightIn(min = minHeight)
                 .then(
                     if (contentDescriptionOverride != null) {
                         Modifier.clearAndSetSemantics {

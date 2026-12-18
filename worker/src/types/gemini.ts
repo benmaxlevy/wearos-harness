@@ -33,7 +33,7 @@ export type GeminiGenerateRequest = {
   generationConfig?: { temperature?: number; responseMimeType?: string };
 };
 export type GeminiGenerateResponse = { candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: { webSearchQueries?: string[]; searchEntryPoint?: { renderedContent?: string }; groundingChunks?: { web?: { uri?: string } }[] } }[] };
-export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript";
+export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript" | "no_integrations";
 export type AgentFinalSummary = {
   status: AgentStatus;
   transcript: string;

@@ -15,6 +15,10 @@ sealed interface QueueSyncOutcome {
         val setupUrl: String,
         val displaySummary: String,
         val uploadedCount: Int,
+        val connectionId: String? = null,
+        val connectionName: String? = null,
+        val providerName: String? = null,
+        val clientCaptureId: String? = null,
     ) : QueueSyncOutcome
 }
 
@@ -91,6 +95,10 @@ class CaptureQueueManager(
         )
     }
 
+    suspend fun markUnknownOutcome(clientCaptureId: String, errorMessage: String) {
+        dao.updateStatus(clientCaptureId, CaptureSyncStatus.UNKNOWN_OUTCOME.name, errorMessage)
+    }
+
     suspend fun handleAuthFailureForUser(userId: String) {
         credentialStore.markAuthRevoked()
         dao.updateStatusForOwner(
@@ -110,6 +118,41 @@ class CaptureQueueManager(
         )
     }
 
+    suspend fun handleIntegrationAuthFailure(
+        clientCaptureId: String,
+        displaySummary: String,
+        connectionId: String? = null,
+        connectionName: String? = null,
+    ) {
+        dao.updateAuthPaused(
+            clientCaptureId = clientCaptureId,
+            status = CaptureSyncStatus.PAUSED_GOOGLE_AUTH.name,
+            lastError = displaySummary,
+            connectionId = connectionId,
+            connectionName = connectionName,
+        )
+    }
+
+    suspend fun resumeIntegrationCapture(clientCaptureId: String) {
+        dao.updateAuthPaused(
+            clientCaptureId = clientCaptureId,
+            status = CaptureSyncStatus.QUEUED.name,
+            lastError = null,
+            connectionId = null,
+            connectionName = null,
+        )
+    }
+
+    suspend fun onConnectionReconnected(userId: String, connectionId: String) {
+        dao.updateStatusForOwnerAndConnection(
+            ownerUserId = userId,
+            fromStatus = CaptureSyncStatus.PAUSED_GOOGLE_AUTH.name,
+            toStatus = CaptureSyncStatus.QUEUED.name,
+            connectionId = connectionId,
+            lastError = null,
+        )
+    }
+
     /**
      * Saves [newCredential] and resumes ONLY captures belonging to `newCredential.userId`.
      * Captures recorded under any other `ownerUserId` remain paused and isolated.
@@ -125,7 +168,7 @@ class CaptureQueueManager(
     }
 
     suspend fun onGoogleReconnected(userId: String) {
-        dao.updateStatusForOwner(
+        dao.updateLegacyStatusForOwner(
             ownerUserId = userId,
             fromStatus = CaptureSyncStatus.PAUSED_GOOGLE_AUTH.name,
             toStatus = CaptureSyncStatus.QUEUED.name,
@@ -140,6 +183,12 @@ class CaptureQueueManager(
             statuses = listOf(CaptureSyncStatus.QUEUED.name),
         )
     }
+
+    suspend fun approvalRequiredForUser(userId: String): List<PendingCaptureEntity> =
+        dao.getByOwnerAndStatuses(userId, listOf(CaptureSyncStatus.APPROVAL_REQUIRED.name))
+
+    suspend fun pausedAuthForUser(userId: String): List<PendingCaptureEntity> =
+        dao.getByOwnerAndStatuses(userId, listOf(CaptureSyncStatus.PAUSED_GOOGLE_AUTH.name))
 
     suspend fun unreadForUser(userId: String): List<UnreadAnswerEntity> = dao.getUnread(userId)
 
@@ -192,6 +241,20 @@ class CaptureQueueManager(
                 )
             ) {
                 is CaptureApiOutcome.Success -> {
+                    if (outcome.response.outcome == "unknown" || outcome.response.errorCode == "write_outcome_unknown") {
+                        markUnknownOutcome(item.clientCaptureId, outcome.response.displaySummary)
+                        failedPermanentCount++
+                        continue
+                    }
+                    if (outcome.response.outcome == "failed") {
+                        markPermanentFailure(
+                            clientCaptureId = item.clientCaptureId,
+                            audioFilePath = item.audioFilePath,
+                            errorMessage = outcome.response.displaySummary.ifBlank { "Integration error" },
+                        )
+                        failedPermanentCount++
+                        continue
+                    }
                     val answer = outcome.response.answer
                     val conversationId = outcome.response.conversationId
                     if (!answer.isNullOrBlank() && conversationId.isNullOrBlank()) {
@@ -209,11 +272,24 @@ class CaptureQueueManager(
                 }
 
                 is CaptureApiOutcome.GoogleAuthRequired -> {
-                    handleGoogleAuthFailureForUser(credential.userId, outcome.displaySummary)
+                    if (outcome.connectionId != null) {
+                        handleIntegrationAuthFailure(
+                            clientCaptureId = item.clientCaptureId,
+                            displaySummary = outcome.displaySummary,
+                            connectionId = outcome.connectionId,
+                            connectionName = outcome.connectionName,
+                        )
+                    } else {
+                        handleGoogleAuthFailureForUser(credential.userId, outcome.displaySummary)
+                    }
                     return QueueSyncOutcome.GoogleAuthRequired(
                         setupUrl = outcome.setupUrl,
                         displaySummary = outcome.displaySummary,
                         uploadedCount = uploadedCount,
+                        connectionId = outcome.connectionId,
+                        connectionName = outcome.connectionName,
+                        providerName = outcome.providerName,
+                        clientCaptureId = item.clientCaptureId,
                     )
                 }
 
@@ -222,11 +298,15 @@ class CaptureQueueManager(
                 }
 
                 is CaptureApiOutcome.PermanentError -> {
-                    markPermanentFailure(
-                        clientCaptureId = item.clientCaptureId,
-                        audioFilePath = item.audioFilePath,
-                        errorMessage = outcome.displaySummary,
-                    )
+                    if (outcome.errorCode == "write_outcome_unknown") {
+                        markUnknownOutcome(item.clientCaptureId, outcome.displaySummary)
+                    } else {
+                        markPermanentFailure(
+                            clientCaptureId = item.clientCaptureId,
+                            audioFilePath = item.audioFilePath,
+                            errorMessage = outcome.displaySummary,
+                        )
+                    }
                     failedPermanentCount++
                 }
 

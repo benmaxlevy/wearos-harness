@@ -21,6 +21,7 @@ export type AppVariables = {
 };
 export type ErrorCode =
   | "empty_transcript"
+  | "no_integrations"
   | "target_not_found"
   | "ambiguous_target"
   | "invalid_request"

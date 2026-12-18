@@ -286,7 +286,9 @@ export async function runCaptureAgent(
               "target_not_found",
               "ambiguous_target",
               "empty_transcript",
+              "no_integrations",
             ].includes(parsed.status) ||
+            (parsed.status === "no_integrations" && allDeclarations.length > 0) ||
             typeof parsed.transcript !== "string" ||
             typeof parsed.display_summary !== "string" ||
             typeof parsed.display_subtitle !== "string"

@@ -9,6 +9,7 @@ enum class CaptureSyncStatus {
     PAUSED_AUTH,
     PAUSED_GOOGLE_AUTH,
     APPROVAL_REQUIRED,
+    UNKNOWN_OUTCOME,
     FAILED_PERMANENT,
 }
 
@@ -30,4 +31,6 @@ data class PendingCaptureEntity(
     val lastError: String? = null,
     val previousClientCaptureId: String? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val connectionId: String? = null,
+    val connectionName: String? = null,
 )

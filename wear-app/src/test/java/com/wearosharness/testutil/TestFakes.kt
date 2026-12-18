@@ -79,6 +79,22 @@ class InMemoryPendingCaptureDao : PendingCaptureDao {
         rows[clientCaptureId] = existing.copy(status = status, lastError = lastError)
     }
 
+    override suspend fun updateAuthPaused(
+        clientCaptureId: String,
+        status: String,
+        lastError: String?,
+        connectionId: String?,
+        connectionName: String?,
+    ) {
+        val existing = rows[clientCaptureId] ?: return
+        rows[clientCaptureId] = existing.copy(
+            status = status,
+            lastError = lastError,
+            connectionId = connectionId,
+            connectionName = connectionName,
+        )
+    }
+
     override suspend fun updateStatusForOwner(
         ownerUserId: String,
         fromStatus: String,
@@ -88,6 +104,33 @@ class InMemoryPendingCaptureDao : PendingCaptureDao {
         for ((id, entity) in rows) {
             if (entity.ownerUserId == ownerUserId && entity.status == fromStatus) {
                 rows[id] = entity.copy(status = toStatus, lastError = lastError)
+            }
+        }
+    }
+
+    override suspend fun updateLegacyStatusForOwner(
+        ownerUserId: String,
+        fromStatus: String,
+        toStatus: String,
+        lastError: String?,
+    ) {
+        for ((id, entity) in rows) {
+            if (entity.ownerUserId == ownerUserId && entity.status == fromStatus && entity.connectionId == null) {
+                rows[id] = entity.copy(status = toStatus, lastError = lastError)
+            }
+        }
+    }
+
+    override suspend fun updateStatusForOwnerAndConnection(
+        ownerUserId: String,
+        fromStatus: String,
+        toStatus: String,
+        connectionId: String,
+        lastError: String?,
+    ) {
+        for ((id, entity) in rows) {
+            if (entity.ownerUserId == ownerUserId && entity.status == fromStatus && entity.connectionId == connectionId) {
+                rows[id] = entity.copy(status = toStatus, lastError = lastError, connectionId = null, connectionName = null)
             }
         }
     }

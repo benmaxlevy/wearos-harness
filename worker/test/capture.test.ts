@@ -177,6 +177,7 @@ it.each([
   ["empty_transcript", 400, "No speech detected"],
   ["target_not_found", 404, "Item not found"],
   ["ambiguous_target", 409, "Multiple matches found"],
+  ["no_integrations", 409, "No integrations"],
 ] as const)("maps %s", async (status, code, summary) => {
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
     status,

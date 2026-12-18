@@ -6,6 +6,7 @@ import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.QueueSyncOutcome
 import com.wearosharness.data.UnreadAnswerEntity
 import com.wearosharness.network.ApprovalDecisionHeader
+import com.wearosharness.network.ApprovalPromptDto
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.PairingPollResult
 import com.wearosharness.network.PairingStartResult
@@ -59,11 +60,31 @@ class CaptureController(
 
     private var pairingJob: Job? = null
     private var previousAnswer: CaptureState.Answer? = null
-    private data class RetryCapture(val id: String, val path: String, val mime: String, val recordedAt: String, val timezone: String)
+    private data class RetryCapture(
+        val id: String,
+        val path: String,
+        val mime: String,
+        val recordedAt: String,
+        val timezone: String,
+        val previousClientCaptureId: String?,
+        val connectionId: String? = null,
+    )
+    private data class UndoContext(
+        val captureId: String,
+        val revertedLabels: List<String>,
+        val irreversibleLabels: List<String>,
+    )
     private var reconnectCapture: RetryCapture? = null
+    private var reconnectUndoCaptureId: String? = null
+    private var reconnectUndoConnectionId: String? = null
+    private var reconnectSyncConnectionId: String? = null
+    private var reconnectSyncClientCaptureId: String? = null
+    private var lastUndoContext: UndoContext? = null
     private var historyGeneration = 0
+    private var interactiveResumeGeneration = 0
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
+    private var lastPausedAuthCount = 0
 
     suspend fun initialize(): CaptureState {
         val credential = credentialStore.getCredential()
@@ -79,15 +100,108 @@ class CaptureController(
         }
 
         val pendingCount = queueManager.pendingCountForActiveUser()
+        val pausedAuth = validPausedAuthForUser(credential.userId)
         lastPendingCount = pendingCount
+        lastPausedAuthCount = pausedAuth.size
         unreadAnswers = queueManager.unreadForUser(credential.userId)
         _state.value = CaptureState.Ready(
             deviceLabel = credential.label.ifBlank { deviceLabel },
             userId = credential.userId,
             pendingCount = pendingCount,
             hasUnread = unreadAnswers.isNotEmpty(),
+            pausedAuthCount = lastPausedAuthCount,
         )
+        val blockedByApproval = resumeInteractiveQueue(credential)
+        if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
+            showPausedReconnect(pausedAuth.first())
+        }
         return _state.value
+    }
+
+    private suspend fun validPausedAuthForUser(userId: String): List<com.wearosharness.data.PendingCaptureEntity> {
+        val result = mutableListOf<com.wearosharness.data.PendingCaptureEntity>()
+        for (item in queueManager.pausedAuthForUser(userId)) {
+            val bytes = readAudioBytes(item.audioFilePath)
+            if (bytes == null || bytes.isEmpty()) {
+                queueManager.markPermanentFailure(item.clientCaptureId, item.audioFilePath, "Missing audio file")
+                continue
+            }
+            result.add(item)
+        }
+        return result
+    }
+
+    private fun showPausedReconnect(item: com.wearosharness.data.PendingCaptureEntity): CaptureState {
+        reconnectUndoCaptureId = null
+        reconnectUndoConnectionId = null
+        reconnectSyncConnectionId = null
+        reconnectSyncClientCaptureId = null
+        reconnectCapture = RetryCapture(
+            id = item.clientCaptureId,
+            path = item.audioFilePath,
+            mime = item.mimeType,
+            recordedAt = item.recordedAtIso,
+            timezone = item.timezone,
+            previousClientCaptureId = item.previousClientCaptureId,
+            connectionId = item.connectionId,
+        )
+        val summary = item.lastError?.takeIf { it.isNotBlank() } ?: "Reconnect integration"
+        _state.value = if (item.connectionId != null || !item.connectionName.isNullOrBlank()) {
+            CaptureState.ReconnectIntegration(
+                setupUrl = apiClient.setupPageUrl,
+                providerName = item.connectionName?.takeIf { it.isNotBlank() } ?: "integration",
+                displaySummary = summary,
+                retryClientCaptureId = item.clientCaptureId,
+                connectionId = item.connectionId,
+            )
+        } else {
+            CaptureState.ReconnectGoogle(
+                setupUrl = apiClient.setupPageUrl,
+                displaySummary = summary,
+            )
+        }
+        return _state.value
+    }
+
+    fun dismissReconnect() {
+        interactiveResumeGeneration++
+        reconnectCapture = null
+        reconnectUndoCaptureId = null
+        reconnectUndoConnectionId = null
+        reconnectSyncConnectionId = null
+        reconnectSyncClientCaptureId = null
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            transitionToLinkRequired()
+        } else {
+            _state.value = CaptureState.Ready(
+                deviceLabel = credential.label.ifBlank { deviceLabel },
+                userId = credential.userId,
+                pendingCount = lastPendingCount,
+                hasUnread = unreadAnswers.isNotEmpty(),
+                pausedAuthCount = lastPausedAuthCount,
+            )
+        }
+    }
+
+    suspend fun openNextPausedReconnect(): CaptureState {
+        interactiveResumeGeneration++
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            transitionToLinkRequired()
+            return _state.value
+        }
+        val paused = validPausedAuthForUser(credential.userId)
+        lastPausedAuthCount = paused.size
+        return paused.firstOrNull()?.let(::showPausedReconnect) ?: _state.value.also {
+            _state.value = CaptureState.Ready(
+                deviceLabel = credential.label.ifBlank { deviceLabel },
+                userId = credential.userId,
+                pendingCount = lastPendingCount,
+                hasUnread = unreadAnswers.isNotEmpty(),
+                pausedAuthCount = 0,
+            )
+        }
     }
 
     fun startPairingInBackground(errorMessage: String? = null) {
@@ -247,6 +361,7 @@ class CaptureController(
         }
 
         historyGeneration++
+        interactiveResumeGeneration++
         previousAnswer = _state.value as? CaptureState.Answer
         val recording = CaptureState.Recording(
             clientCaptureId = uuidProvider(),
@@ -280,6 +395,7 @@ class CaptureController(
                 userId = credential.userId,
                 pendingCount = lastPendingCount,
                 hasUnread = unreadAnswers.isNotEmpty(),
+                pausedAuthCount = lastPausedAuthCount,
             )
         }
     }
@@ -290,6 +406,7 @@ class CaptureController(
         mimeType: String = "audio/mp4",
         recordedAtIso: String? = null,
         timezone: String? = null,
+        previousClientCaptureId: String? = previousAnswer?.clientCaptureId,
     ): CaptureState {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
@@ -308,7 +425,7 @@ class CaptureController(
             mimeType = mimeType,
             recordedAtIso = resolvedRecordedAt,
             timezone = resolvedTimezone,
-            previousClientCaptureId = previousAnswer?.clientCaptureId,
+            previousClientCaptureId = previousClientCaptureId,
         )
         lastPendingCount = queueManager.pendingCountForActiveUser()
 
@@ -334,7 +451,7 @@ class CaptureController(
             recordedAtIso = resolvedRecordedAt,
             timezone = resolvedTimezone,
             clientCaptureId = clientCaptureId,
-            previousClientCaptureId = previousAnswer?.clientCaptureId,
+            previousClientCaptureId = previousClientCaptureId,
         )
 
         return handleCaptureOutcome(
@@ -345,6 +462,7 @@ class CaptureController(
             recordedAtIso = resolvedRecordedAt,
             timezone = resolvedTimezone,
             userId = credential.userId,
+            previousClientCaptureId = previousClientCaptureId,
         )
     }
 
@@ -356,12 +474,43 @@ class CaptureController(
         }
 
         previousAnswer = (_state.value as? CaptureState.Answer) ?: previousAnswer
+        captureUndoContext(captureId, _state.value)?.let { lastUndoContext = it }
         _state.value = CaptureState.Undoing(captureId)
         val outcome = apiClient.undoCapture(
             deviceToken = credential.deviceToken,
             captureId = captureId,
         )
         return handleUndoOutcome(outcome, captureId, credential.userId)
+    }
+
+    private fun buildUndoContext(
+        captureId: String,
+        actions: List<com.wearosharness.network.CaptureActionDto>,
+        mcpActions: List<com.wearosharness.network.McpActionDto>,
+    ): UndoContext {
+        val breakdown = analyzeConfirmedActions(actions, mcpActions)
+        return UndoContext(
+            captureId = captureId,
+            revertedLabels = breakdown.reversibleActions.map(::formatRevertedSummary),
+            irreversibleLabels = breakdown.irreversibleActions.map(::formatActionLine) +
+                breakdown.irreversibleMcpActions.map(::formatActionLine),
+        )
+    }
+
+    private fun captureUndoContext(captureId: String, current: CaptureState): UndoContext? = when (current) {
+        is CaptureState.Confirmed -> if (current.captureId == captureId) {
+            buildUndoContext(captureId, current.actions, current.mcpActions)
+        } else null
+        is CaptureState.Answer -> if (current.captureId == captureId) {
+            buildUndoContext(captureId, current.actions, current.mcpActions)
+        } else null
+        is CaptureState.UnknownOutcome -> if (current.captureId == captureId) {
+            buildUndoContext(captureId, current.actions, current.mcpActions)
+        } else null
+        is CaptureState.Declined -> if (current.partialCaptureId == captureId) {
+            buildUndoContext(captureId, current.partialActions, current.partialMcpActions)
+        } else null
+        else -> lastUndoContext?.takeIf { it.captureId == captureId }
     }
 
     suspend fun submitApprovalDecision(choice: String): CaptureState {
@@ -382,7 +531,7 @@ class CaptureController(
                 captureId = captureId,
                 approvalDecision = decision,
             )
-            return handleUndoOutcome(outcome, captureId, credential.userId)
+            return handleUndoOutcome(outcome, captureId, credential.userId, current.approval)
         }
 
         val clientCaptureId = current.originalClientCaptureId ?: return _state.value
@@ -406,7 +555,7 @@ class CaptureController(
             timezone = timezone,
             clientCaptureId = clientCaptureId,
             approvalDecision = decision,
-            previousClientCaptureId = previousAnswer?.clientCaptureId,
+            previousClientCaptureId = current.previousClientCaptureId ?: previousAnswer?.clientCaptureId,
         )
         return handleCaptureOutcome(
             outcome = outcome,
@@ -416,6 +565,8 @@ class CaptureController(
             recordedAtIso = recordedAtIso,
             timezone = timezone,
             userId = credential.userId,
+            previousClientCaptureId = current.previousClientCaptureId ?: previousAnswer?.clientCaptureId,
+            deniedApproval = current.approval,
         )
     }
 
@@ -426,29 +577,71 @@ class CaptureController(
             return _state.value
         }
 
-        queueManager.onGoogleReconnected(credential.userId)
+        reconnectUndoCaptureId?.let { captureId ->
+            val connId = reconnectUndoConnectionId
+            reconnectUndoCaptureId = null
+            reconnectUndoConnectionId = null
+            if (connId == null) {
+                queueManager.onGoogleReconnected(credential.userId)
+            }
+            return submitUndo(captureId)
+        }
         reconnectCapture?.let { request ->
             reconnectCapture = null
-            return submitRecording(request.id, request.path, request.mime, request.recordedAt, request.timezone)
+            if (request.connectionId != null) {
+                queueManager.resumeIntegrationCapture(request.id)
+            } else {
+                queueManager.onGoogleReconnected(credential.userId)
+            }
+            lastPausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+            return submitRecording(request.id, request.path, request.mime, request.recordedAt, request.timezone, request.previousClientCaptureId)
+        }
+        val syncConnId = reconnectSyncConnectionId
+        val syncCaptureId = reconnectSyncClientCaptureId
+        reconnectSyncConnectionId = null
+        reconnectSyncClientCaptureId = null
+        if (syncCaptureId != null && syncConnId != null) {
+            queueManager.resumeIntegrationCapture(syncCaptureId)
+        } else if (syncConnId != null) {
+            queueManager.onConnectionReconnected(credential.userId, syncConnId)
+        } else {
+            queueManager.onGoogleReconnected(credential.userId)
         }
         return when (val sync = queueManager.syncPendingCaptures()) {
             is QueueSyncOutcome.Completed -> {
-                lastPendingCount = 0
+                lastPendingCount = queueManager.pendingCountForActiveUser()
+                lastPausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
                 unreadAnswers = queueManager.unreadForUser(credential.userId)
                 _state.value = CaptureState.Ready(
                     deviceLabel = credential.label.ifBlank { deviceLabel },
                     userId = credential.userId,
-                    pendingCount = 0,
+                    pendingCount = lastPendingCount,
                     hasUnread = unreadAnswers.isNotEmpty(),
+                    pausedAuthCount = lastPausedAuthCount,
                 )
                 _state.value
             }
 
             is QueueSyncOutcome.GoogleAuthRequired -> {
-                _state.value = CaptureState.ReconnectGoogle(
-                    setupUrl = sync.setupUrl,
-                    displaySummary = sync.displaySummary,
-                )
+                lastPausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                reconnectSyncConnectionId = sync.connectionId
+                reconnectSyncClientCaptureId = sync.clientCaptureId
+                _state.value = if (sync.connectionName != null || sync.connectionId != null) {
+                    CaptureState.ReconnectIntegration(
+                        setupUrl = sync.setupUrl,
+                        providerName = sync.connectionName?.takeIf { it.isNotBlank() }
+                            ?: sync.providerName?.takeIf { it.isNotBlank() }
+                            ?: "integration",
+                        displaySummary = sync.displaySummary,
+                        retryClientCaptureId = sync.clientCaptureId,
+                        connectionId = sync.connectionId,
+                    )
+                } else {
+                    CaptureState.ReconnectGoogle(
+                        setupUrl = sync.setupUrl,
+                        displaySummary = sync.displaySummary,
+                    )
+                }
                 _state.value
             }
 
@@ -466,11 +659,61 @@ class CaptureController(
         }
     }
 
+    suspend fun retryAfterIntegrationReconnect(): CaptureState = retryAfterGoogleReconnect()
+
+    /**
+     * Foreground-only recovery: approval rows are never selected by WorkManager.
+     * Returns true if recovery paused or transitioned away from Ready.
+     */
+    private suspend fun resumeInteractiveQueue(credential: StoredDeviceCredential): Boolean {
+        val generation = ++interactiveResumeGeneration
+        val pending = queueManager.approvalRequiredForUser(credential.userId)
+        for (item in pending) {
+            if (generation != interactiveResumeGeneration || _state.value !is CaptureState.Ready) {
+                return true
+            }
+            val bytes = readAudioBytes(item.audioFilePath)
+            if (bytes == null || bytes.isEmpty()) {
+                queueManager.markPermanentFailure(item.clientCaptureId, item.audioFilePath, "Missing audio file")
+                lastPendingCount = queueManager.pendingCountForActiveUser()
+                continue
+            }
+            val outcome = apiClient.uploadCapture(
+                deviceToken = credential.deviceToken,
+                audioBytes = bytes,
+                mimeType = item.mimeType,
+                recordedAtIso = item.recordedAtIso,
+                timezone = item.timezone,
+                previousClientCaptureId = item.previousClientCaptureId,
+                clientCaptureId = item.clientCaptureId,
+            )
+            // Never clobber an active recording or user navigation while upload was in flight.
+            if (generation != interactiveResumeGeneration || _state.value !is CaptureState.Ready) {
+                return true
+            }
+            // Keep APPROVAL_REQUIRED untouched on transient offline errors instead of auto-exiting launch.
+            if (outcome is CaptureApiOutcome.RetryableError) return true
+            handleCaptureOutcome(
+                outcome = outcome,
+                clientCaptureId = item.clientCaptureId,
+                audioFilePath = item.audioFilePath,
+                mimeType = item.mimeType,
+                recordedAtIso = item.recordedAtIso,
+                timezone = item.timezone,
+                userId = credential.userId,
+                previousClientCaptureId = item.previousClientCaptureId,
+            )
+            if (_state.value !is CaptureState.Ready) return true
+        }
+        return false
+    }
+
     suspend fun openHistory(loadMore: Boolean = false) {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
         val existing = if (loadMore) _state.value as? CaptureState.HistoryList else null
         if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
+        interactiveResumeGeneration++
         val generation = ++historyGeneration
         _state.value = existing?.copy(loadingMore = true, pageError = false) ?: CaptureState.HistoryLoading
         val result = apiClient.listConversations(credential.deviceToken, existing?.nextCursor)
@@ -502,10 +745,31 @@ class CaptureController(
                     unreadAnswers = queueManager.unreadForUser(credential.userId)
                     if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
                 }
-                _state.value = if (latest == null) CaptureState.ConversationUnavailable else CaptureState.Answer(
-                    clientCaptureId = latest.clientCaptureId, captureId = "", text = latest.answer ?: "",
-                    searchUsed = latest.searchUsed, actionSummary = latest.actions.takeIf { it.isNotEmpty() }?.joinToString { it.title },
-                    canUndo = false, fromHistory = true, historyTurns = turns, searchSourceCount = latest.searchSourceCount, conversationId = result.value.id)
+                _state.value = if (latest == null) CaptureState.ConversationUnavailable else {
+                    val mcpWrites = latest.mcpActions.filter { !it.isReadOnly && !it.isError }
+                    val summary = when {
+                        latest.actions.isNotEmpty() -> latest.actions.joinToString { it.title }
+                        mcpWrites.isNotEmpty() -> mcpWrites.joinToString { formatActionLine(it) }
+                        else -> null
+                    }
+                    CaptureState.Answer(
+                        clientCaptureId = latest.clientCaptureId,
+                        captureId = latest.captureId.orEmpty(),
+                        text = latest.answer ?: "",
+                        searchUsed = latest.searchUsed,
+                        actionSummary = summary,
+                        canUndo = false,
+                        fromHistory = true,
+                        historyTurns = turns,
+                        searchSourceCount = latest.searchSourceCount,
+                        conversationId = result.value.id,
+                        undoAvailability = latest.undoAvailable,
+                        outcome = latest.outcome,
+                        confirmedActionCount = latest.confirmedActionCount,
+                        mcpActions = latest.mcpActions,
+                        actions = latest.actions,
+                    )
+                }
             }
             HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
             HistoryResult.NotFound -> {
@@ -526,6 +790,7 @@ class CaptureController(
 
     fun dismissHistory() {
         historyGeneration++
+        interactiveResumeGeneration++
         previousAnswer = null
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) transitionToLinkRequired()
@@ -534,6 +799,7 @@ class CaptureController(
             userId = credential.userId,
             pendingCount = lastPendingCount,
             hasUnread = unreadAnswers.isNotEmpty(),
+            pausedAuthCount = lastPausedAuthCount,
         )
     }
 
@@ -557,22 +823,59 @@ class CaptureController(
         recordedAtIso: String,
         timezone: String,
         userId: String,
+        previousClientCaptureId: String? = previousAnswer?.clientCaptureId,
+        deniedApproval: ApprovalPromptDto? = null,
     ): CaptureState {
         when (outcome) {
             is CaptureApiOutcome.Success -> {
                 reconnectCapture = null
-                queueManager.markUploaded(clientCaptureId, audioFilePath)
-                lastPendingCount = queueManager.pendingCountForActiveUser()
                 val response = outcome.response
-                _state.value = if (!response.answer.isNullOrBlank() || (previousAnswer?.fromHistory == true && response.actions.isNotEmpty())) {
+                val isUnknown = response.outcome == "unknown" || response.errorCode == "write_outcome_unknown"
+                if (isUnknown) {
+                    queueManager.markUnknownOutcome(clientCaptureId, response.displaySummary)
+                } else if (response.outcome == "failed") {
+                    val message = response.displaySummary.ifBlank { "Integration error" }
+                    queueManager.markPermanentFailure(clientCaptureId, audioFilePath, message)
+                    lastPendingCount = queueManager.pendingCountForActiveUser()
+                    _state.value = CaptureState.Error(message)
+                    return _state.value
+                } else {
+                    queueManager.markUploaded(clientCaptureId, audioFilePath)
+                }
+                lastPendingCount = queueManager.pendingCountForActiveUser()
+                val hasMcpWrites = response.mcpActions.any { !it.isReadOnly && !it.isError }
+                val hasConfirmedWrites = response.actions.isNotEmpty() || hasMcpWrites
+                _state.value = if (!response.answer.isNullOrBlank() || (previousAnswer?.fromHistory == true && (hasConfirmedWrites || response.mcpActions.isNotEmpty()))) {
+                    val actionSummary = if (hasConfirmedWrites) {
+                        response.displaySummary.ifBlank {
+                            response.actions.firstOrNull()?.let(::formatActionLine)
+                                ?: response.mcpActions.firstOrNull { !it.isReadOnly && !it.isError }?.let(::formatActionLine)
+                                ?: "Action completed"
+                        }
+                    } else null
                     CaptureState.Answer(clientCaptureId, response.captureId, response.answer.orEmpty(),
-                        response.searchUsed, response.displaySummary.takeIf { response.actions.isNotEmpty() },
-                        response.actions.any { it.op in listOf("create", "update", "delete") },
+                        response.searchUsed, actionSummary,
+                        isAnswerUndoAvailable(response.undoAvailable, response.actions),
                         previousAnswer?.fromHistory ?: false,
                         if (previousAnswer?.fromHistory == true) listOf(ConversationTurn(clientCaptureId, response.transcript,
-                            response.answer, recordedAtIso, response.actions, response.searchUsed, response.searchSourceCount)) + previousAnswer!!.historyTurns
-                        else emptyList(), response.searchSourceCount, response.conversationId ?: previousAnswer?.conversationId)
-                } else CaptureState.Confirmed(response.captureId, response.displaySummary, response.displaySubtitle)
+                            response.answer, recordedAtIso, response.actions, response.searchUsed, response.searchSourceCount,
+                            response.mcpActions, response.captureId, response.errorCode, response.outcome, response.undoAvailable,
+                            response.irreversibleCount, response.confirmedActionCount)) + previousAnswer!!.historyTurns
+                        else emptyList(), response.searchSourceCount, response.conversationId ?: previousAnswer?.conversationId,
+                        response.undoAvailable, if (isUnknown) "unknown" else response.outcome, response.confirmedActionCount, response.mcpActions, response.actions)
+                } else if (isUnknown) {
+                    CaptureState.UnknownOutcome(
+                        displaySummary = response.displaySummary,
+                        captureId = response.captureId,
+                        confirmedActionCount = response.confirmedActionCount,
+                        undoAvailability = response.undoAvailable,
+                        actions = response.actions,
+                        mcpActions = response.mcpActions,
+                        connectionName = response.connectionName,
+                        toolName = response.toolName,
+                    )
+                } else CaptureState.Confirmed(response.captureId, response.displaySummary, response.displaySubtitle,
+                    response.undoAvailable, response.outcome, response.confirmedActionCount, response.mcpActions, response.actions)
             }
 
             is CaptureApiOutcome.UnauthorizedDevice -> {
@@ -586,13 +889,51 @@ class CaptureController(
             }
 
             is CaptureApiOutcome.GoogleAuthRequired -> {
-                reconnectCapture = RetryCapture(clientCaptureId, audioFilePath, mimeType, recordedAtIso, timezone)
-                queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
-                lastPendingCount = queueManager.pendingCountForActiveUser()
-                _state.value = CaptureState.ReconnectGoogle(
-                    setupUrl = outcome.setupUrl,
-                    displaySummary = outcome.displaySummary,
+                reconnectUndoCaptureId = null
+                reconnectUndoConnectionId = null
+                reconnectSyncConnectionId = null
+                reconnectSyncClientCaptureId = null
+                reconnectCapture = RetryCapture(
+                    id = clientCaptureId,
+                    path = audioFilePath,
+                    mime = mimeType,
+                    recordedAt = recordedAtIso,
+                    timezone = timezone,
+                    previousClientCaptureId = previousClientCaptureId,
+                    connectionId = outcome.connectionId,
                 )
+                if (outcome.connectionId != null) {
+                    queueManager.handleIntegrationAuthFailure(
+                        clientCaptureId = clientCaptureId,
+                        displaySummary = outcome.displaySummary,
+                        connectionId = outcome.connectionId,
+                        connectionName = outcome.connectionName,
+                    )
+                } else {
+                    queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
+                }
+                lastPendingCount = queueManager.pendingCountForActiveUser()
+                lastPausedAuthCount = queueManager.pausedAuthForUser(userId).size
+                val partialSummary = outcome.partialCapture?.let {
+                    formatPartialCompletedSummary(it.actions, it.mcpActions)
+                }
+                val isGeneric = outcome.connectionName != null ||
+                    outcome.errorCode == WorkerApiClient.ERROR_CONNECTION_AUTHORIZATION_REQUIRED
+                _state.value = if (isGeneric) {
+                    val label = outcome.connectionName?.takeIf { it.isNotBlank() }
+                        ?: outcome.providerName?.takeIf { it.isNotBlank() }
+                        ?: "integration"
+                    CaptureState.ReconnectIntegration(
+                        setupUrl = outcome.setupUrl,
+                        providerName = label,
+                        displaySummary = outcome.displaySummary,
+                        retryClientCaptureId = clientCaptureId,
+                        connectionId = outcome.connectionId,
+                        partialCompletedSummary = partialSummary,
+                    )
+                } else {
+                    CaptureState.ReconnectGoogle(outcome.setupUrl, outcome.displaySummary, partialSummary)
+                }
             }
 
             is CaptureApiOutcome.ApprovalRequired -> {
@@ -607,14 +948,76 @@ class CaptureController(
                     mimeType = mimeType,
                     recordedAtIso = recordedAtIso,
                     timezone = timezone,
+                    partialCapture = outcome.partialCapture,
+                    previousClientCaptureId = previousClientCaptureId,
                 )
             }
 
             is CaptureApiOutcome.PermanentError -> {
+                if (outcome.errorCode == "write_outcome_unknown") {
+                    queueManager.markUnknownOutcome(clientCaptureId, outcome.displaySummary)
+                    lastPendingCount = queueManager.pendingCountForActiveUser()
+                    _state.value = CaptureState.UnknownOutcome(
+                        displaySummary = outcome.displaySummary,
+                        captureId = outcome.partialCapture?.captureId,
+                        confirmedActionCount = outcome.partialCapture?.confirmedActionCount,
+                        undoAvailability = outcome.partialCapture?.undoAvailable,
+                        actions = outcome.partialCapture?.actions.orEmpty(),
+                        mcpActions = outcome.partialCapture?.mcpActions.orEmpty(),
+                        connectionName = outcome.connectionName ?: outcome.partialCapture?.connectionName,
+                        toolName = outcome.toolName ?: outcome.partialCapture?.toolName,
+                    )
+                    return _state.value
+                }
                 queueManager.markPermanentFailure(clientCaptureId, audioFilePath, outcome.displaySummary)
                 lastPendingCount = queueManager.pendingCountForActiveUser()
-                val message = if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary
-                _state.value = CaptureState.Error(message)
+                val partial = outcome.partialCapture
+                val hasPartialWrites = partial != null && (
+                    partial.actions.isNotEmpty() || partial.mcpActions.any { !it.isReadOnly && !it.isError }
+                    )
+                val isGenericDenial = outcome.errorCode == "approval_denied" && (
+                    outcome.connectionName != null ||
+                        deniedApproval?.connectionName != null ||
+                        deniedApproval?.kind == "mcp_tool" ||
+                        partial?.mcpActions?.isNotEmpty() == true
+                    )
+                _state.value = if (isGenericDenial) {
+                    val provider = outcome.connectionName
+                        ?: deniedApproval?.connectionName?.takeIf { it.isNotBlank() }
+                        ?: deniedApproval?.service?.takeIf { it.isNotBlank() }
+                        ?: partial?.mcpActions?.lastOrNull()?.connectionName
+                        ?: "Integration"
+                    val completedSummary = if (hasPartialWrites) {
+                        formatPartialCompletedSummary(partial.actions, partial.mcpActions)
+                    } else null
+                    CaptureState.Declined(
+                        providerName = provider,
+                        actionLabel = formatDeclinedActionLabel(outcome.toolName, deniedApproval, provider),
+                        displaySummary = outcome.displaySummary,
+                        partialCaptureId = partial?.captureId,
+                        completedSummary = completedSummary,
+                        partialUndoAvailable = partial?.undoAvailable,
+                        partialActions = partial?.actions.orEmpty(),
+                        partialMcpActions = partial?.mcpActions.orEmpty(),
+                    )
+                } else if (outcome.errorCode == "approval_denied") {
+                    CaptureState.Error("Action declined")
+                } else if (outcome.errorCode == "no_integrations" || outcome.errorCode == "no_enabled_tools") {
+                    CaptureState.NoIntegrations(apiClient.setupPageUrl, outcome.displaySummary)
+                } else if (hasPartialWrites) {
+                    CaptureState.Confirmed(
+                        partial.captureId,
+                        "Some changes completed",
+                        outcome.displaySummary,
+                        partial.undoAvailable,
+                        "partial",
+                        partial.confirmedActionCount,
+                        partial.mcpActions,
+                        partial.actions,
+                    )
+                } else {
+                    CaptureState.Error(outcome.displaySummary)
+                }
             }
 
             is CaptureApiOutcome.RetryableError -> {
@@ -629,10 +1032,27 @@ class CaptureController(
         outcome: UndoApiOutcome,
         captureId: String,
         userId: String,
+        deniedApproval: ApprovalPromptDto? = null,
     ): CaptureState {
         when (outcome) {
             is UndoApiOutcome.Success -> {
-                _state.value = if (outcome.undone) {
+                val context = lastUndoContext?.takeIf { it.captureId == captureId }
+                lastUndoContext = null
+                _state.value = if (outcome.partial || !outcome.undone) {
+                    val totalReverted = outcome.totalRevertedCount ?: outcome.revertedCount
+                    val revertedSummary = if (totalReverted == 1 && context?.revertedLabels?.size == 1) {
+                        context.revertedLabels.first()
+                    } else null
+                    CaptureState.PartialUndo(
+                        captureId = captureId,
+                        revertedCount = totalReverted,
+                        remainingCount = outcome.remainingCount ?: 0,
+                        irreversibleCount = outcome.irreversibleCount ?: 0,
+                        displaySummary = if ((outcome.irreversibleCount ?: 0) > 0) "Some actions cannot be undone" else "Some actions remain to be undone",
+                        revertedSummary = revertedSummary,
+                        irreversibleLabels = context?.irreversibleLabels.orEmpty(),
+                    )
+                } else if (outcome.undone) {
                     val updated = previousAnswer?.takeIf { it.captureId == captureId }?.let { prev ->
                         val updatedTurns = if (prev.fromHistory && prev.historyTurns.isNotEmpty()) {
                             listOf(prev.historyTurns.first().copy(actions = emptyList())) + prev.historyTurns.drop(1)
@@ -653,6 +1073,7 @@ class CaptureController(
             }
 
             is UndoApiOutcome.UnauthorizedDevice -> {
+                lastUndoContext = null
                 queueManager.handleAuthFailureForUser(userId)
                 val msg = "Watch link revoked. Link again."
                 if (autoStartPairingOnUnauthorized) {
@@ -663,11 +1084,31 @@ class CaptureController(
             }
 
             is UndoApiOutcome.GoogleAuthRequired -> {
-                queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
-                _state.value = CaptureState.ReconnectGoogle(
-                    setupUrl = outcome.setupUrl,
-                    displaySummary = outcome.displaySummary,
-                )
+                reconnectCapture = null
+                reconnectSyncConnectionId = null
+                reconnectSyncClientCaptureId = null
+                reconnectUndoCaptureId = captureId
+                reconnectUndoConnectionId = outcome.connectionId
+                if (outcome.connectionId == null) {
+                    queueManager.handleGoogleAuthFailureForUser(userId, outcome.displaySummary)
+                }
+                val isGeneric = outcome.connectionName != null ||
+                    outcome.errorCode == WorkerApiClient.ERROR_CONNECTION_AUTHORIZATION_REQUIRED
+                _state.value = if (isGeneric) {
+                    val label = outcome.connectionName?.takeIf { it.isNotBlank() }
+                        ?: outcome.providerName?.takeIf { it.isNotBlank() }
+                        ?: "integration"
+                    CaptureState.ReconnectIntegration(
+                        setupUrl = outcome.setupUrl,
+                        providerName = label,
+                        displaySummary = outcome.displaySummary,
+                        retryClientCaptureId = captureId,
+                        isUndo = true,
+                        connectionId = outcome.connectionId,
+                    )
+                } else {
+                    CaptureState.ReconnectGoogle(outcome.setupUrl, outcome.displaySummary)
+                }
             }
 
             is UndoApiOutcome.ApprovalRequired -> {
@@ -684,8 +1125,51 @@ class CaptureController(
             }
 
             is UndoApiOutcome.Error -> {
-                val message = if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary
-                _state.value = CaptureState.Error(message)
+                val context = lastUndoContext?.takeIf { it.captureId == captureId }
+                lastUndoContext = null
+                _state.value = when {
+                    outcome.errorCode == "write_outcome_unknown" -> CaptureState.UnknownOutcome(
+                        displaySummary = outcome.displaySummary,
+                        captureId = captureId,
+                        undoAvailability = outcome.undoAvailable,
+                        connectionName = outcome.connectionName,
+                        toolName = outcome.toolName,
+                    )
+                    outcome.partial == true -> {
+                        val totalReverted = outcome.totalRevertedCount ?: 0
+                        val revertedSummary = if (totalReverted == 1 && context?.revertedLabels?.size == 1) {
+                            context.revertedLabels.first()
+                        } else null
+                        CaptureState.PartialUndo(
+                            captureId = captureId,
+                            revertedCount = totalReverted,
+                            remainingCount = outcome.remainingCount ?: 0,
+                            irreversibleCount = outcome.irreversibleCount ?: 0,
+                            displaySummary = outcome.displaySummary,
+                            revertedSummary = revertedSummary,
+                            irreversibleLabels = context?.irreversibleLabels.orEmpty(),
+                        )
+                    }
+                    outcome.errorCode == "approval_denied" && (
+                        outcome.connectionName != null ||
+                            deniedApproval?.connectionName != null ||
+                            deniedApproval?.kind == "mcp_tool"
+                        ) -> {
+                        val provider = outcome.connectionName
+                            ?: deniedApproval?.connectionName?.takeIf { it.isNotBlank() }
+                            ?: deniedApproval?.service?.takeIf { it.isNotBlank() }
+                            ?: "Integration"
+                        CaptureState.Declined(
+                            providerName = provider,
+                            actionLabel = formatDeclinedActionLabel(outcome.toolName, deniedApproval, provider),
+                            displaySummary = outcome.displaySummary,
+                            partialCaptureId = captureId,
+                        )
+                    }
+                    else -> CaptureState.Error(
+                        if (outcome.errorCode == "approval_denied") "Action declined" else outcome.displaySummary,
+                    )
+                }
             }
 
             is UndoApiOutcome.RetryableError -> {
@@ -698,9 +1182,16 @@ class CaptureController(
     private fun transitionToLinkRequired(errorMessage: String? = null) {
         unreadAnswers = emptyList()
         lastPendingCount = 0
+        lastPausedAuthCount = 0
         historyGeneration++
+        interactiveResumeGeneration++
         previousAnswer = null
         reconnectCapture = null
+        reconnectUndoCaptureId = null
+        reconnectUndoConnectionId = null
+        reconnectSyncConnectionId = null
+        reconnectSyncClientCaptureId = null
+        lastUndoContext = null
         _state.value = CaptureState.LinkRequired(
             setupUrl = apiClient.setupPageUrl,
             pairingCode = null,

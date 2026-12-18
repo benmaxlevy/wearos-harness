@@ -175,6 +175,19 @@ describe("capture agent", () => {
     expect(tasks.listTasks).not.toHaveBeenCalled();
   });
 
+  it("reports an integration-required request with no enabled tools", async () => {
+    const bareUser = `usr_bare_${seq}`;
+    await ensureTestUser(db, bareUser);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply({ text: JSON.stringify({ status: "no_integrations", transcript: "Add a task", display_summary: "No integrations", display_subtitle: "" }) })));
+    const result = await runCaptureAgent(env, bareUser, input);
+    expect(result).toMatchObject({ status: "no_integrations", actions: [], undoEntries: [] });
+  });
+
+  it("rejects no_integrations when enabled integration declarations are present", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply({ text: JSON.stringify({ status: "no_integrations", transcript: "Add a task", display_summary: "No integrations", display_subtitle: "" }) })));
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ status: 502, service: "gemini" });
+  });
+
   it("answers an empty personal lookup", async () => {
     vi.mocked(tasks.listTasks).mockResolvedValue([]);
     vi.stubGlobal(

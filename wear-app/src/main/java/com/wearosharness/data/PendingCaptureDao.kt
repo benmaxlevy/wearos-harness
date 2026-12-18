@@ -58,6 +58,19 @@ interface PendingCaptureDao {
     )
 
     @Query(
+        "UPDATE pending_captures SET status = :status, lastError = :lastError, " +
+            "connectionId = :connectionId, connectionName = :connectionName " +
+            "WHERE clientCaptureId = :clientCaptureId",
+    )
+    suspend fun updateAuthPaused(
+        clientCaptureId: String,
+        status: String,
+        lastError: String?,
+        connectionId: String?,
+        connectionName: String?,
+    )
+
+    @Query(
         "UPDATE pending_captures SET status = :toStatus, lastError = :lastError " +
             "WHERE ownerUserId = :ownerUserId AND status = :fromStatus",
     )
@@ -65,6 +78,30 @@ interface PendingCaptureDao {
         ownerUserId: String,
         fromStatus: String,
         toStatus: String,
+        lastError: String?,
+    )
+
+    @Query(
+        "UPDATE pending_captures SET status = :toStatus, lastError = :lastError " +
+            "WHERE ownerUserId = :ownerUserId AND status = :fromStatus AND connectionId IS NULL",
+    )
+    suspend fun updateLegacyStatusForOwner(
+        ownerUserId: String,
+        fromStatus: String,
+        toStatus: String,
+        lastError: String?,
+    )
+
+    @Query(
+        "UPDATE pending_captures SET status = :toStatus, lastError = :lastError, " +
+            "connectionId = NULL, connectionName = NULL " +
+            "WHERE ownerUserId = :ownerUserId AND status = :fromStatus AND connectionId = :connectionId",
+    )
+    suspend fun updateStatusForOwnerAndConnection(
+        ownerUserId: String,
+        fromStatus: String,
+        toStatus: String,
+        connectionId: String,
         lastError: String?,
     )
 
