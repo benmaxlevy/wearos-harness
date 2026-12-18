@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { executeUndo } from "../src/undo";
 import { app } from "../src/index";
-import { sha256Hex } from "../src/auth";
+import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
 import { mockKv } from "./helpers/mockKv";
 import type { Env } from "../src/types/env";
 import type { UndoEntry } from "../src/types/sinks";
@@ -73,14 +73,10 @@ it("persists successful reverts once after failure and skips them on retry", asy
 });
 it("isolates missing, expired, and other users' captures through the router", async () => {
   vi.useFakeTimers();
-  await env.PIPELINE_KV.put(
-    `apikey:${await sha256Hex("alice")}`,
-    JSON.stringify({ userId: "alice", active: true }),
-  );
-  await env.PIPELINE_KV.put(
-    `apikey:${await sha256Hex("bob")}`,
-    JSON.stringify({ userId: "bob", active: true }),
-  );
+  const devices = mockDeviceAuth();
+  env.DB = devices.db;
+  await devices.add("alice", "alice");
+  await devices.add("bob", "bob");
   await env.PIPELINE_KV.put("undo:alice:expired", "[]", { expirationTtl: 60 });
   vi.advanceTimersByTime(61000);
   const del = (id: string, token: string) =>

@@ -2,7 +2,7 @@
 
 The tickets cover the Worker capture API, mocked test suites, and the planned browser setup and watch pairing rollout. The stack is Cloudflare Workers, TypeScript, Hono, Vitest, KV (`PIPELINE_KV`), D1 for planned auth state, and Kotlin with Jetpack Compose for Wear OS.
 
-Waves 1–8 cover the current manual key and OAuth flow. Wave 9 adds Google sign-in, the setup page, and runtime pairing. The first deployment admits one owner through a configurable enrollment restriction. Account and device records support self-service signup later without an application-level user-count cap.
+Waves 1–8 document the original implementation. The manual key and OAuth flow and owner migration endpoint have since been retired. Wave 9 adds Google sign-in, the setup page, and runtime pairing. See the [current setup guide](design-doc.md#6-google-setup-and-postman-verification). The first deployment admits one owner through a configurable enrollment restriction. Account and device records support self-service signup later without an application-level user-count cap.
 
 Put shared Worker types in `worker/src/types/` using `type` over `interface`. Follow KISS and DRY. Keep live API calls out of `npm test`.
 

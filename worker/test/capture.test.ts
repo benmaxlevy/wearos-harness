@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { app } from "../src/index";
-import { sha256Hex } from "../src/auth";
+import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
 import { mockKv } from "./helpers/mockKv";
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
@@ -34,11 +34,9 @@ const post = (payload: unknown = body, headers: Record<string, string> = {}) =>
     env,
   );
 beforeEach(async () => {
-  env = { PIPELINE_KV: mockKv(), AUTH_SETUP_SECRET: "secret" } as Env;
-  await env.PIPELINE_KV.put(
-    `apikey:${await sha256Hex("token")}`,
-    JSON.stringify({ userId: "alice", active: true }),
-  );
+  const devices = mockDeviceAuth();
+  env = { PIPELINE_KV: mockKv(), DB: devices.db } as Env;
+  await devices.add("token", "alice");
   vi.mocked(runCaptureAgent)
     .mockReset()
     .mockResolvedValue({
@@ -60,30 +58,11 @@ afterEach(() => {
   else Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
   vi.restoreAllMocks();
 });
-it("provisions a hashed key that immediately authenticates", async () => {
-  const response = await app.request(
-    "/admin/keys",
-    {
-      method: "POST",
-      headers: {
-        "X-Admin-Secret": "secret",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ user_id: "bob" }),
-    },
-    env,
-  );
-  expect(response.status).toBe(201);
-  const key = ((await response.json()) as { api_key: string }).api_key;
-  expect(
-    await env.PIPELINE_KV.get(`apikey:${await sha256Hex(key)}`),
-  ).not.toContain(key);
-  expect((await post(body, { Authorization: `Bearer ${key}` })).status).toBe(
-    201,
-  );
-  expect((await post(body, { Authorization: "Bearer unknown" })).status).toBe(
-    401,
-  );
+it("rejects removed administrative routes and unknown credentials", async () => {
+  for (const [method, path] of [["POST", "/admin/keys"], ["POST", "/admin/migrate-owner"], ["GET", "/auth/login"], ["GET", "/auth/callback"]] as const) {
+    expect((await app.request(path, { method }, env)).status).toBe(404);
+  }
+  expect((await post(body, { Authorization: "Bearer unknown" })).status).toBe(401);
 });
 it("validates JSON metadata and exact content type before calling the agent", async () => {
   for (const invalid of [

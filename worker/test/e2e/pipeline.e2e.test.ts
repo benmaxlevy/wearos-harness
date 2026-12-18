@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { app } from "../../src/index";
-import { sha256Hex } from "../../src/auth";
+import { exchangeGoogleCode, saveGoogleTokens } from "../../src/auth";
 import type { Env } from "../../src/types/env";
 import type { CaptureResponse } from "../../src/types/capture";
-import type { IssueApiKeyResponse } from "../../src/types/auth";
+import { mockDeviceAuth } from "../helpers/mockDeviceAuth";
 import type { UndoEntry } from "../../src/types/sinks";
 import { mockKv } from "../helpers/mockKv";
 import { mockMcp, type MockCall } from "../helpers/mockMcp";
@@ -30,6 +30,7 @@ const final = {
   }),
 };
 let env: Env;
+let devices: ReturnType<typeof mockDeviceAuth>;
 let key: string;
 let parts: unknown[][];
 let requests: unknown[];
@@ -92,39 +93,11 @@ function eventFields(args: Record<string, unknown>, previous?: Record<string, un
 }
 
 async function provision(user: string) {
-  const response = await app.request(
-    "/admin/keys",
-    {
-      method: "POST",
-      headers: {
-        "X-Admin-Secret": "secret",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ user_id: user }),
-    },
-    env,
-  );
-  expect(response.status).toBe(201);
-  return ((await response.json()) as IssueApiKeyResponse).api_key;
+  return devices.add(crypto.randomUUID(), user);
 }
 async function oauth(user: string) {
-  const login = await app.request(
-    `/auth/login?secret=secret&user_id=${user}`,
-    {},
-    env,
-  );
-  expect(login.status).toBe(302);
-  const state = new URL(login.headers.get("location")!).searchParams.get(
-    "state",
-  )!;
-  expect(await env.PIPELINE_KV.get(`oauth:state:${state}`, "json")).toEqual({
-    userId: user,
-  });
-  expect(
-    (await app.request(`/auth/callback?code=code&state=${state}`, {}, env))
-      .status,
-  ).toBe(200);
-  expect(await env.PIPELINE_KV.get(`oauth:state:${state}`)).toBeNull();
+  const token = await exchangeGoogleCode(env, "code", "https://worker/setup/google/callback");
+  await saveGoogleTokens(env, user, token);
 }
 function capture(token = key, captureId = id, headers = {}, transcript = "hello") {
   return app.request(
@@ -154,12 +127,12 @@ beforeEach(async () => {
     configurable: true,
     value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]),
   });
+  devices = mockDeviceAuth();
   env = {
     PIPELINE_KV: mockKv(),
-    AUTH_SETUP_SECRET: "secret",
+    DB: devices.db,
     GOOGLE_CLIENT_ID: "client",
     GOOGLE_CLIENT_SECRET: "client-secret",
-    GOOGLE_REDIRECT_URI: "https://worker/auth/callback",
     GEMINI_MODEL: "test",
     GEMINI_API_KEY: "gemini",
     DEFAULT_TASKS_LIST: "My Tasks",
@@ -542,10 +515,7 @@ it("provisions OAuth, reports health and refreshes an expired token", async () =
   expect(taskBearer).toBe("Bearer refreshed");
 });
 it("rejects missing, invalid and inactive credentials on both routes", async () => {
-  await env.PIPELINE_KV.put(
-    `apikey:${await sha256Hex("inactive")}`,
-    JSON.stringify({ userId: "user_a", active: false }),
-  );
+  await devices.add("inactive", "user_a", true);
   for (const token of ["", "invalid", "inactive"])
     for (const method of ["POST", "DELETE"]) {
       const response = await app.request(

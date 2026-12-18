@@ -5,16 +5,12 @@ import type * as S from "../src/types/sinks";
 import type * as G from "../src/types/gemini";
 
 test("auth and capture contracts", () => {
-  const key: A.ApiKeyRecord = { userId: "u", label: "l", active: true, createdAt: "now" };
-  const state: A.OAuthStateRecord = { userId: "u" };
-  const issue: A.IssueApiKeyRequest = { user_id: "u", label: "l" };
-  const issued: A.IssueApiKeyResponse = { api_key: "k", user_id: "u", label: "l" };
   const token: A.GoogleTokenResponse = { access_token: "a", expires_in: 3600, refresh_token: "r" };
   const request: C.CaptureJsonRequest = { transcript: "t", recorded_at: "r", timezone: "UTC", client_capture_id: "c" };
   const result: C.CaptureResponse = { capture_id: "c", client_capture_id: "c", transcript: "t", actions: [{ domain: "tasks", op: "create", title: "t", external_id: "i", detail: "d" }], display_summary: "s", display_subtitle: "s" };
   const undo: C.UndoResponse = { capture_id: "c", undone: true, reverted_count: 1 };
   const health: C.HealthResponse = { status: "ok", oauth_configured: true, keep_configured: false };
-  expect([key.userId, state.userId, issue.user_id, issued.user_id, token.expires_in, request.transcript, result.actions.length, undo.reverted_count, health.status]).toEqual(["u", "u", "u", "u", 3600, "t", 1, 1, "ok"]);
+  expect([token.expires_in, request.transcript, result.actions.length, undo.reverted_count, health.status]).toEqual([3600, "t", 1, 1, "ok"]);
 });
 
 test("tool inputs, outputs and snapshots", () => {

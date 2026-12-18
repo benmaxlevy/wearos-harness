@@ -75,7 +75,7 @@ The Orchestrator **must reject** any submission that violates these rules:
    - Use Web Standards APIs and Cloudflare bindings (`KVNamespace`, `D1Database`). Zero Node.js-only runtime imports (`fs`, `path`, `Buffer`, `process`).
    - **Base64 rule:** Audio buffers must be encoded in **8 KB chunks** (`src/utils/base64.ts`). Never use `String.fromCharCode(...new Uint8Array(buf))`.
    - **Account and device auth:**
-     - The manual flow stores watch key hashes in `PIPELINE_KV` until migration. The browser setup uses D1 for account mappings, sessions, OAuth transactions, pairing attempts, and device credential hashes. Use transactions for pairing and current primary data when checking revocation.
+     - The browser setup uses D1 for account mappings, sessions, OAuth transactions, pairing attempts, and device credential hashes. Use transactions for pairing and current primary data when checking revocation.
      - Resolve `userId` from a verified browser session or active device credential. Keep Google tokens, caches, idempotency records, and Undo in their per-user KV namespaces. Preserve the internal `userId` during migration so existing records remain accessible to their owner.
      - Store deployment secrets in Worker Secrets or local `.dev.vars`. The watch app stores its credential at runtime using Android Keystore-backed encryption.
    - **Bounded loop:** Hard cap of **3 Gemini turns** per capture request.
@@ -156,7 +156,7 @@ The Orchestrator **must reject** any submission that violates these rules:
 | **Wave 3** | `WKR-005`, `WKR-006`, `WKR-007` | `WKR-002`, `WKR-003`, `WKR-004` | Google Tasks sink · Google Calendar sink · Google Keep adapter |
 | **Wave 4** | `WKR-008` | `WKR-002` | 12 Gemini FunctionDeclarations & system prompt |
 | **Wave 5** | `WKR-009` | `WKR-005`, `WKR-006`, `WKR-007`, `WKR-008` | Bounded 3-turn Gemini loop & parallel tool dispatcher |
-| **Wave 6** | `WKR-010` | `WKR-004`, `WKR-009` | Router wiring, `/admin/keys`, `/v1/capture`, idempotency, snapshot `DELETE` undo |
+| **Wave 6** | `WKR-010` | `WKR-004`, `WKR-009` | Router wiring, `/v1/capture`, idempotency, snapshot `DELETE` undo |
 | **Wave 7** | `WKR-011` | `WKR-010` | Full mocked E2E acceptance test suite (incl. multi-user isolation) |
 | **Wave 8** | `WKR-012` | `WKR-011` | Google Tasks and Calendar MCP, approvals, and backwards-compatible Undo |
 | **Wave 9** | `WKR-014` → `WKR-015` → `WEAR-001` → `WKR-016` | `WKR-012` | Setup page, Google sign-in and consent, runtime watch pairing, and owner migration |
@@ -171,7 +171,7 @@ Wave 9 follows the dependencies in the [pairing tickets](tickets.md#wave-9--web-
 - Review midnight UTC and DST cases against the original `recorded_at` and IANA `timezone`. Tasks set the actual scheduled fields and use a separate deadline. Calendar sends the capture's local start/end and supports an explicit popup.
 - Check lookup evidence before updates and deletes. Confirm Google's write before recording success. Show approval as pending and verify that the decision replays the exact saved Google call, with no second write on an ordinary retry. Treat an unknown write outcome as a separate state.
 - Check Undo with MCP and pre-migration REST records. Verify Task schedule and Calendar reminder restoration, Task undelete, Calendar recreation, and pending approvals during capture and Undo.
-- Run `npm run typecheck` and `npm test` from `worker/` before local integration. [Set up Google OAuth and run the local Postman walkthrough](design-doc.md#6-local-google-oauth-and-postman-verification). Track the live Google account and Galaxy Watch checks separately.
+- Run `npm run typecheck` and `npm test` from `worker/` before local integration. [Set up Google OAuth and run the local Postman walkthrough](design-doc.md#6-google-setup-and-postman-verification). Track the live Google account and Galaxy Watch checks separately.
 
 ## 7. Subagent Prompt Template
 

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getGoogleAccessToken, sha256Hex } from "../src/auth";
 import { app } from "../src/index";
-import type { IssueApiKeyResponse } from "../src/types/auth";
 import type { Env } from "../src/types/env";
 import type { SetupUserRow } from "../src/types/setup";
 import { createMockD1 } from "./helpers/mockD1";
@@ -93,12 +92,10 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
       DEFAULT_TASKS_LIST: "My Tasks",
       DEFAULT_CALENDAR_ID: "primary",
       KEEP_BRIDGE_URL: "",
-      GOOGLE_REDIRECT_URI: "https://example.test/auth/callback",
       GOOGLE_SIGNIN_REDIRECT_URI: "https://example.test/setup/callback",
       GOOGLE_CONNECT_REDIRECT_URI: "https://example.test/setup/google/callback",
       ENROLLMENT_MODE: "restricted",
       ALLOWED_GOOGLE_SUBS: "sub-owner",
-      AUTH_SETUP_SECRET: "admin-secret",
       GEMINI_API_KEY: "gemini-key",
       GOOGLE_CLIENT_ID: "google-client-id",
       GOOGLE_CLIENT_SECRET: "google-client-secret",
@@ -750,17 +747,9 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
       .bind("sub-owner")
       .first<SetupUserRow>())!;
 
-    // Issue a watch API key bound to this userId
-    const keyRes = await req("/admin/keys", {
-      method: "POST",
-      headers: {
-        "X-Admin-Secret": "admin-secret",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ user_id: user.user_id, label: "Galaxy Watch Ultra" }),
-    });
-    expect(keyRes.status).toBe(201);
-    const { api_key } = (await keyRes.json()) as IssueApiKeyResponse;
+    const deviceToken = crypto.randomUUID();
+    await db.prepare("INSERT INTO devices (id, user_id, label, token_hash, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(crypto.randomUUID(), user.user_id, "Galaxy Watch Ultra", await sha256Hex(deviceToken), new Date().toISOString()).run();
 
     // Connect Google initially
     expect(
@@ -798,7 +787,7 @@ describe("WKR-014 setup page, Google sign-in, and session-bound consent", () => 
     const captureRes = await req("/v1/capture", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${api_key}`,
+        Authorization: `Bearer ${deviceToken}`,
         "Content-Type": "application/json",
         "Idempotency-Key": "550e8400-e29b-41d4-a716-446655440000",
       },

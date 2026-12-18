@@ -5,13 +5,10 @@ export type Env = {
   DEFAULT_TASKS_LIST: string;
   DEFAULT_CALENDAR_ID: string;
   KEEP_BRIDGE_URL: string;
-  GOOGLE_REDIRECT_URI: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;
   GOOGLE_CONNECT_REDIRECT_URI?: string;
   ENROLLMENT_MODE?: string;
   ALLOWED_GOOGLE_SUBS?: string;
-  RETIRE_LEGACY_AUTH?: string;
-  AUTH_SETUP_SECRET: string;
   GEMINI_API_KEY: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;

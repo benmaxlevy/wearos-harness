@@ -1,6 +1,6 @@
 # Design Doc: Wear OS Voice-to-AI Capture Pipeline (v2 — Full CRUD)
 
-**Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), owner migration (`POST /admin/migrate-owner`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later.
+**Status:** The Worker capture pipeline, D1-backed `/setup` portal, watch pairing (`/pairing/start`, `/pairing/poll`), and Wear OS runtime pairing (`wear-app/`) are implemented and verified with local mocked/Miniflare suites. Live Google OAuth and physical Galaxy Watch Ultra verification remain owner-executed steps. The first rollout is restricted to one owner, using the same account and device model intended for self-service signup later.
 
 **Target Audience:** Coding Agents (Backend & Wear OS)  
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
@@ -52,8 +52,8 @@ Decouple voice capture from AI reasoning and tool execution:
 ### 3.1 Stack & Cloudflare Bindings
 * **Runtime:** Cloudflare Workers (Free Tier: 100k req/day, 10 ms CPU limit, 50 subrequests/req; `fetch()` I/O does not count toward CPU).
 * **Language:** TypeScript (strict mode, `type` over `interface`, all shared/domain types in `src/types/`), using Web Standards (`fetch`, `FormData`, `crypto.subtle`) and **Hono**.
-* **KV Namespace (`PIPELINE_KV`):** Stores per-user Google OAuth tokens, MCP tool/list caches, idempotency records, and Undo snapshots. Also stores legacy `apikey:` hashes and `oauth:state:` entries until `RETIRE_LEGACY_AUTH = "true"`.
-* **D1 Database (`DB`):** Configured via `wrangler.toml` (`database_name = "wearos-harness"`, `migrations_dir = "migrations"` with `0001_setup_auth.sql` and `0002_watch_pairing.sql`). Stores `users`, `sessions`, `oauth_transactions`, `devices`, `pairing_attempts`, and `rate_limits`. Uses primary-pinned reads (`withSession("first-primary")`) for session/device checks and `db.batch()` transactions for pairing approval, credential delivery, and owner migration so a removed watch loses access on its next request. [D1 Worker API](https://developers.cloudflare.com/d1/worker-api/d1-database/) · [D1 read routing](https://developers.cloudflare.com/d1/best-practices/read-replication/)
+* **KV Namespace (`PIPELINE_KV`):** Stores per-user Google OAuth tokens, MCP tool/list caches, idempotency records, and Undo snapshots.
+* **D1 Database (`DB`):** Configured via `wrangler.toml` (`database_name = "wearos-harness"`, `migrations_dir = "migrations"` with `0001_setup_auth.sql` and `0002_watch_pairing.sql`). Stores `users`, `sessions`, `oauth_transactions`, `devices`, `pairing_attempts`, and `rate_limits`. Uses primary-pinned reads (`withSession("first-primary")`) for session/device checks and `db.batch()` transactions for pairing approval, and credential delivery so a removed watch loses access on its next request. [D1 Worker API](https://developers.cloudflare.com/d1/worker-api/d1-database/) · [D1 read routing](https://developers.cloudflare.com/d1/best-practices/read-replication/)
 
 
 #### Environment Variables & Secrets (`wrangler.toml` + `wrangler secret put`)
@@ -63,13 +63,10 @@ Decouple voice capture from AI reasoning and tool execution:
 | `DEFAULT_TASKS_LIST` | `vars` | Default Google Tasks list name (e.g., `"My Tasks"`). |
 | `DEFAULT_CALENDAR_ID` | `vars` | Default Google Calendar ID (`"primary"`). |
 | `KEEP_BRIDGE_URL` | `vars` | Base URL for the Google Keep HTTP sidecar bridge. |
-| `GOOGLE_REDIRECT_URI` | `vars` | Legacy manual OAuth callback URL (`https://<worker-domain>/auth/callback` or `http://localhost:8787/auth/callback`). |
 | `GOOGLE_SIGNIN_REDIRECT_URI` | `vars` | OIDC sign-in callback URL for `/setup/callback`. |
 | `GOOGLE_CONNECT_REDIRECT_URI` | `vars` | Session-bound Tasks/Calendar consent callback URL for `/setup/google/callback`. |
 | `ENROLLMENT_MODE` | `vars` | `"restricted"` (default, allowlist only) or `"open"` (self-service signup). |
 | `ALLOWED_GOOGLE_SUBS` | `vars` | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is `"restricted"`. |
-| `RETIRE_LEGACY_AUTH` | `vars` | `"false"` (default during migration) or `"true"` (disables `/admin/keys`, `/auth/*` with `410` and disables KV `apikey:` fallback). |
-| `AUTH_SETUP_SECRET` | `secret` | Legacy operator secret for manual key issuance and Google authorization. |
 | `GEMINI_API_KEY` | `secret` | Gemini API key. |
 | `GOOGLE_CLIENT_ID` | `secret` | OAuth 2.0 Web Client ID from Google Cloud Console. |
 | `GOOGLE_CLIENT_SECRET` | `secret` | OAuth 2.0 Client Secret from Google Cloud Console. |
@@ -87,17 +84,7 @@ Decouple voice capture from AI reasoning and tool execution:
 4. **Manage watches.** Show a device label and link date for each of the signed-in user's watches. **Remove** revokes that device's credential. Each `/v1/*` request still uses `Authorization: Bearer <token>`, and the Worker resolves the account from the active credential. Keep Google tokens, captures, cached data, and Undo scoped by the same internal `userId`. Return `401` for invalid or revoked device credentials.
 5. **Start with a private rollout.** Restrict enrollment to an operator-configured allowlist of verified Google subjects (`ENROLLMENT_MODE = "restricted"` and `ALLOWED_GOOGLE_SUBS`) and add only the owner's account initially. Use that same account model when opening self-service signup later (`ENROLLMENT_MODE = "open"`), with one account per Google subject and no application-level user-count cap. See [rollout and migration](#7-rollout-and-migration).
 
-#### Legacy manual setup (during migration)
-
-1. **API Key Provisioning & Watch-to-Worker Auth:**
-   * `POST /admin/keys` (gated by `AUTH_SETUP_SECRET` via constant-time comparison) generates a high-entropy API key for a `user_id` and stores only its SHA-256 hash in KV at `apikey:<sha256(apiKey)>` → `{ userId, label, active, createdAt }`.
-   * Every `/v1/*` route MUST extract `Authorization: Bearer <token>`, compute `sha256(token)`, look up `apikey:<hash>` in `PIPELINE_KV`, verify `active === true`, and attach `userId` to the Hono request context. Return `401 Unauthorized` on missing, invalid, or inactive keys.
-2. **One-Time Google OAuth Flow (Desktop Browser):**
-   * Enable Tasks MCP API, Calendar MCP API and Google Calendar API in the OAuth client's project. Use a Web application OAuth client with **Use this client for an AI-powered agent** enabled. See [manual setup](#6-manual-setup-and-postman-verification-legacy-flow-during-migration) for consent and legacy Undo requirements. Set `RETIRE_LEGACY_AUTH = "true"` after migration to retire `/admin/keys`, `/auth/login`, `/auth/callback`, and KV `apikey:` lookup.
-   * **Scopes:** `https://www.googleapis.com/auth/tasks` and `https://www.googleapis.com/auth/calendar.events`.
-   * The current Postman setup sends `GET /auth/login?user_id=<userId>` with `X-Admin-Secret` and `Accept: application/json`. The Worker validates the secret, stores a random `state` nonce at `oauth:state:<nonce>` with `{ userId }` and a 10-minute TTL, and returns the Google authorization URL.
-   * `GET /auth/callback?code=...&state=...`: Validates and immediately deletes `oauth:state:<nonce>` from KV, exchanges `code` at `https://oauth2.googleapis.com/token`, stores `refresh_token` at `oauth:google:refresh_token:<userId>` and `access_token` at `oauth:google:access_token:<userId>` (TTL: `expires_in - 120` seconds), and returns a minimal `200 OK` HTML confirmation page.
-   * **Token Refresh Helper:** Before any Google API call for `userId`, read `oauth:google:access_token:<userId>`. On cache miss, exchange `oauth:google:refresh_token:<userId>` for a new `access_token` and cache it in KV.
+All watch requests authenticate against D1 device credential hashes. Google access tokens are cached per user in KV and refreshed using the stored refresh token.
 
 ---
 
@@ -111,7 +98,7 @@ Decouple voice capture from AI reasoning and tool execution:
 Accepts either **raw audio** (`multipart/form-data`, primary watch path) or **text** (`application/json`, for testing/fallback).
 
 * **Headers:**
-  * `Authorization: Bearer <API_KEY>`
+  * `Authorization: Bearer <DEVICE_TOKEN>`
   * `Idempotency-Key: <uuid>` (matches `client_capture_id`)
 * **Request (`multipart/form-data`):**
   * `audio`: Binary file (`audio/mp4`, `audio/m4a`, `audio/aac`, or `audio/ogg`). Max size: **2 MB** (reject larger with `413 Payload Too Large`).
@@ -158,7 +145,7 @@ Accepts either **raw audio** (`multipart/form-data`, primary watch path) or **te
   * `502 Bad Gateway`: Upstream Gemini, Google API, or Keep Bridge failure (retryable by watch `WorkManager`).
 
 #### `DELETE /v1/capture/:capture_id` (Snapshot-Based Undo)
-* **Headers:** `Authorization: Bearer <API_KEY>`
+* **Headers:** `Authorization: Bearer <DEVICE_TOKEN>`
 * **Behavior:** Reads KV key `undo:<userId>:<capture_id>`, iterates over the stored reversible action log in **reverse order**, and rolls back each mutation:
   * `op: "create"` → Deletes the created Task, Event, or trashes the Keep Note.
   * `op: "update"` restores the changed fields from the pre-mutation snapshot, including the previous Task schedule or Calendar reminder settings.
@@ -222,12 +209,10 @@ The Worker hosts the official Google MCP connections at `https://tasksmcp.google
 
 ### 3.5 KV Key Schema (Per-User Namespaced)
 
-The first two rows describe the legacy manual auth flow (`RETIRE_LEGACY_AUTH = "false"`). D1 (`0001_setup_auth.sql`, `0002_watch_pairing.sql`) holds user mappings, browser sessions, OAuth transactions, pairing attempts, rate limits, and device credential hashes; `cache:google:oidc:jwks` caches Google OIDC public keys in KV (`3600s` TTL).
+D1 (`0001_setup_auth.sql`, `0002_watch_pairing.sql`) holds user mappings, browser sessions, OAuth transactions, pairing attempts, rate limits, and device credential hashes; `cache:google:oidc:jwks` caches Google OIDC public keys in KV (`3600s` TTL).
 
 | Key Pattern | Value | TTL |
 | :--- | :--- | :--- |
-| `apikey:<sha256(apiKey)>` | JSON `{ userId, label, active, createdAt }` | None |
-| `oauth:state:<nonce>` | JSON `{ userId }` | `600s` (10 min) |
 | `oauth:google:refresh_token:<userId>` | Raw refresh token string | None (persistent) |
 | `oauth:google:access_token:<userId>` | Short-lived access token | `expires_in - 120s` |
 | `cache:gtasks:mcp:lists:<userId>` | MCP list IDs and titles with `backend: "mcp"` | `900s` (15 min) |
@@ -254,14 +239,13 @@ worker/
 └── src/
     ├── types/
     │   ├── env.ts            # Env bindings, ErrorCode, ApiErrorResponse
-    │   ├── auth.ts           # ApiKeyRecord, OAuthStateRecord, key provisioning types
+    │   ├── auth.ts           # Google token response type
     │   ├── capture.ts        # CaptureJsonRequest, CaptureResponse, UndoResponse, HealthResponse
     │   ├── sinks.ts          # Task/Event/Keep item & snapshot types, UndoEntry, 12 tool I/O types
     │   ├── sinks.ts          # Task/Event/Keep item & snapshot types, UndoEntry, 12 tool I/O types
     │   ├── gemini.ts         # Gemini FunctionDeclaration, Content, GenerateRequest/Response
     │   ├── setup.ts          # /setup view models, D1 session/user/OAuth tx types, OIDC claims
-    │   ├── pairing.ts        # /pairing/start & /pairing/poll contracts, D1 device/attempt rows
-    │   └── migration.ts      # OwnerMigrationRequest, OwnerMigrationResponse, conflict errors
+    │   └── pairing.ts        # /pairing/start & /pairing/poll contracts, D1 device/attempt rows
     ├── utils/
     │   ├── base64.ts         # Chunk-safe ArrayBuffer -> base64 (8 KB chunks, avoids stack overflow)
     │   ├── format.ts         # Watch display_summary (<=48 chars) & display_subtitle (<=32 chars)
@@ -270,17 +254,16 @@ worker/
     │   ├── googleTasks.ts    # list/create/update/delete + snapshot & list cache
     │   ├── googleCalendar.ts # list/create/update/delete + snapshot
     │   └── googleKeep.ts     # Keep HTTP bridge client (search/create/update/trash/untrash)
-    ├── auth.ts               # Key hashing/provisioning, Bearer middleware, OAuth & token refresh
+    ├── auth.ts               # Device token hashing, Bearer middleware, OAuth & token refresh
     ├── db.ts                 # Primary-pinned D1 queries & atomic batch transactions
     ├── oidc.ts               # Google OIDC ID token signature & nonce verification
     ├── setup.ts              # /setup portal, Google sign-in/consent & device management
     ├── pairing.ts            # /pairing/start & /pairing/poll handlers + encrypted delivery
-    ├── migration.ts          # POST /admin/migrate-owner idempotent owner & key migration
     ├── tools.ts              # All 12 Gemini FunctionDeclaration schemas & system prompt
     ├── agent.ts              # Bounded 3-turn Gemini loop and fixed command dispatch
     ├── mcp.ts                # Google MCP transport, discovery, approvals, and checkpoints
     ├── undo.ts               # Reverse-order snapshot Undo executor
-    └── index.ts              # Hono router, /health, /admin/*, /auth/*, /pairing/*, /setup/*, /v1/*
+    └── index.ts              # Hono router, /health, /pairing/*, /setup/*, /v1/*
 ```
 
 ---
@@ -353,24 +336,23 @@ worker/
 
 Implement the setup page and Google account connection, then the Worker pairing endpoints and Wear OS link screen. Verify with the owner's live Google account and two isolated accounts in automated tests. See [implementation tickets](tickets.md#wave-9--web-setup-and-watch-pairing).
 
-## 6. Manual setup and Postman verification (legacy flow during migration)
+## 6. Google setup and Postman verification
 
-This walkthrough applies to the legacy manual auth flow (`POST /admin/keys`, `GET /auth/login`, `GET /auth/callback`). It remains usable while `RETIRE_LEGACY_AUTH` is `"false"` (the default in `wrangler.toml`) or unset during owner migration; once `RETIRE_LEGACY_AUTH = "true"`, these legacy endpoints return `410 Gone` and `/v1/*` accepts only D1-backed device tokens. See [Rollout and migration](#7-rollout-and-migration) for `/setup` browser auth, watch pairing, and owner migration.
+Use the D1-backed setup portal to sign in, connect Google, and pair a watch before testing captures. See [Local D1 and OAuth setup](#71-local-d1--oauth-setup).
 
 ### Google Cloud Console
 
 1. Select the project that owns the Worker's Google OAuth client. Go to **APIs & Services → Library**, open **Tasks MCP API** (`tasksmcp.googleapis.com`), and click **Enable**. Repeat for **Calendar MCP API** (`calendarmcp.googleapis.com`) and **Google Calendar API** (`calendar-json.googleapis.com`). Keep **Google Tasks API** (`tasks.googleapis.com`) enabled if you have REST-backed Task Undo records to verify. [Tasks setup](https://developers.google.com/workspace/tasks/guides/configure-mcp-server) · [Calendar setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server)
 2. In **Google Auth Platform → Clients**, open the existing **Web application** client. Check **Use this client for an AI-powered agent** and save it if the setting can be edited. If the existing client cannot be updated, or also handles a separate non-agent app, use **Create Client → Web application**, select that setting and use the new ID and secret in the Worker.
-3. Under **Authorized redirect URIs** add `http://localhost:8787/auth/callback` exactly. In **Google Auth Platform → Data Access → Add or Remove Scopes**, configure the scopes below. For an External app in Testing, add the Google account under **Audience → Test users**. Testing refresh tokens for these scopes can expire after seven days. Google's Personal mode setup is also available for a single Google account. [Tasks OAuth setup](https://developers.google.com/workspace/tasks/guides/configure-mcp-server) · [Calendar OAuth setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server)
+3. Under **Authorized redirect URIs** add `http://localhost:8787/setup/callback` and `http://localhost:8787/setup/google/callback` exactly. In **Google Auth Platform → Data Access → Add or Remove Scopes**, configure the scopes below. For an External app in Testing, add the Google account under **Audience → Test users**. Testing refresh tokens for these scopes can expire after seven days. Google's Personal mode setup is also available for a single Google account. [Tasks OAuth setup](https://developers.google.com/workspace/tasks/guides/configure-mcp-server) · [Calendar OAuth setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server)
    * `https://www.googleapis.com/auth/tasks`
    * `https://www.googleapis.com/auth/calendar.events`
 
 ### Wrangler configuration
 
-Use `worker/.dev.vars` for the local credentials. Keep the same setup secret and working Gemini key. Use empty values for Keep if it is disabled.
+Use `worker/.dev.vars` for the local credentials. Keep your working Gemini key. Use empty values for Keep if it is disabled.
 
 ```dotenv
-AUTH_SETUP_SECRET="<EXISTING_SETUP_SECRET>"
 GEMINI_API_KEY="<GEMINI_API_KEY>"
 GOOGLE_CLIENT_ID="<AI_AGENT_WEB_CLIENT_ID>.apps.googleusercontent.com"
 GOOGLE_CLIENT_SECRET="<AI_AGENT_WEB_CLIENT_SECRET>"
@@ -388,26 +370,33 @@ compatibility_date = "2025-01-01"
 binding = "PIPELINE_KV"
 id = "<EXISTING_PIPELINE_KV_NAMESPACE_ID>"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "wearos-harness"
+database_id = "<D1_DATABASE_ID>"
+migrations_dir = "migrations"
+
 [vars]
 GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_TASKS_LIST = "My Tasks"
 DEFAULT_CALENDAR_ID = "primary"
 KEEP_BRIDGE_URL = ""
-GOOGLE_REDIRECT_URI = "http://localhost:8787/auth/callback"
+GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
+GOOGLE_CONNECT_REDIRECT_URI = "http://localhost:8787/setup/google/callback"
 ```
 
-Stop the old Wrangler process with **Ctrl+C**, then restart it from `worker/` using the same persistence directory as before. This preserves the watch key registration. If you already used `--persist-to`, pass that same path again. [Wrangler local data](https://developers.cloudflare.com/workers/development-testing/local-data/)
+Stop the old Wrangler process with **Ctrl+C**, then restart it from `worker/` using the same persistence directory as before. This preserves D1 accounts and paired devices. If you already used `--persist-to`, pass that same path again. [Wrangler local data](https://developers.cloudflare.com/workers/development-testing/local-data/)
 
 ```powershell
 cd C:\Users\Ben\Documents\wearos-harness\worker
 npm run dev -- --port 8787
 ```
 
-Start Google authorization from Postman as described below, then open its returned URL in your browser. Sign in to the intended Google account and grant both scopes. The callback should show **Authorization complete.** Send `GET http://localhost:8787/health` and check `oauth_configured: true`. The health flag means that a refresh token exists in KV. Successful authenticated captures in both Google services verify that the new grant works. Keep `.dev.vars`, `.wrangler/`, and any custom persistence directory containing OAuth and API key state out of Git. Use a local secret variable for the watch bearer in Postman.
+Open `/setup` in your browser, sign in to the intended Google account, and click **Connect Google** to grant both scopes. Send `GET http://localhost:8787/health` and check `oauth_configured: true`. The health flag means that a refresh token exists in KV. Successful authenticated captures in both Google services verify that the new grant works. Keep `.dev.vars`, `.wrangler/`, and any custom persistence directory containing OAuth and device credential state out of Git. Use a local secret variable for the watch bearer in Postman.
 
 ### Postman live test
 
-Open the **wearos-harness** collection in Postman, select the **wearos-harness - Local** environment, set the local `admin_secret` to `AUTH_SETUP_SECRET`, and set `user_id` to the ID tied to your watch key. Under **Setup**, send **Reauthorize Google**. It calls `GET /auth/login?user_id=<userId>` with `X-Admin-Secret: {{admin_secret}}` and `Accept: application/json`. The Worker returns a short-lived `authorization_url`. Open it in your browser, grant Tasks and Calendar permissions, and wait for **Authorization complete.** Keep your existing watch key for the tests below.
+Sign in at `/setup` and connect Google. For Postman testing, pair a test device through `/pairing/start`, approve its code in the setup portal, and obtain its device token through `/pairing/poll`. Store the returned token as a local secret variable.
 
 Set local Postman variables `base_url = http://localhost:8787`, `watch_key = <EXISTING_WATCH_BEARER>` and `timezone = America/New_York`. Use the IANA time zone of the phone/watch you are testing if it differs. To set representatively short times, run this pre-request script once on a throwaway `GET {{base_url}}/health` request, then remove the script or leave it only on that request. It records a single anchor at the current minute. Generate a fresh pair for each new run, and keep the same values while retrying a capture or approval.
 
@@ -544,7 +533,7 @@ Authorization: Bearer {{watch_key}}
    ```
    This applies `migrations/0001_setup_auth.sql` (`users`, `sessions`, `oauth_transactions`) and `migrations/0002_watch_pairing.sql` (`devices`, `pairing_attempts`, `rate_limits`). Use separate local and deployed `PIPELINE_KV` and `DB` bindings so local testing stays isolated from production.
 2. **Register Google OAuth redirect URIs:** In Google Cloud Console (**Google Auth Platform → Clients → Authorized redirect URIs**), register all active environment callbacks:
-   * Local dev: `http://localhost:8787/setup/callback` and `http://localhost:8787/setup/google/callback` (keep `http://localhost:8787/auth/callback` only until legacy auth is retired).
+   * Local dev: `http://localhost:8787/setup/callback` and `http://localhost:8787/setup/google/callback`.
    * Deployed Worker: `https://<worker-domain>/setup/callback` and `https://<worker-domain>/setup/google/callback`.
    * Keep `openid`, `email`, `https://www.googleapis.com/auth/tasks`, and `https://www.googleapis.com/auth/calendar.events` configured under **Data Access → Add or Remove Scopes**, with **Use this client for an AI-powered agent** enabled.
 3. **Configure restricted enrollment (`wrangler.toml` / `.dev.vars`):**
@@ -554,9 +543,8 @@ Authorization: Bearer {{watch_key}}
    GOOGLE_CONNECT_REDIRECT_URI = "http://localhost:8787/setup/google/callback"
    ENROLLMENT_MODE = "restricted"
    ALLOWED_GOOGLE_SUBS = "<OWNER_GOOGLE_SUB>"
-   RETIRE_LEGACY_AUTH = "false"
    ```
-   Keep `AUTH_SETUP_SECRET`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `KEEP_BRIDGE_TOKEN` in `worker/.dev.vars` locally or `wrangler secret put` in production.
+   Keep `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `KEEP_BRIDGE_TOKEN` in `worker/.dev.vars` locally or `wrangler secret put` in production.
 
 ### 7.2 First rollout — owner only
 
@@ -572,22 +560,9 @@ Authorization: Bearer {{watch_key}}
 5. Open **Link watch** on the watch (`POST /pairing/start`), enter the 8-character code on `/setup` (`POST /setup/devices/link`), and wait for the watch to receive and encrypt its `device_token` in Android Keystore via `POST /pairing/poll`.
 6. Verify a live voice capture and **Undo** on the watch, then test **Remove** on `/setup` (`POST /setup/devices/:deviceId/remove`), confirm the watch returns `401` and re-opens **Link watch**, and relink using the exact same installed APK without reinstalling.
 
-### 7.3 Migrating the current owner account
+### 7.3 Existing accounts
 
-Run this procedure while `RETIRE_LEGACY_AUTH` is `"false"` so existing watch keys and legacy KV data remain active during verification:
-
-1. **Bind Google `sub` and import legacy KV keys:** Call `POST /admin/migrate-owner` with `X-Admin-Secret: <AUTH_SETUP_SECRET>`:
-   ```powershell
-   curl -X POST http://localhost:8787/admin/migrate-owner `
-     -H "X-Admin-Secret: <AUTH_SETUP_SECRET>" `
-     -H "Content-Type: application/json" `
-     -d '{"user_id":"<EXISTING_USER_ID>","google_sub":"<OWNER_GOOGLE_SUB>","email":"<OWNER_EMAIL>"}'
-   ```
-   The Worker checks D1 `users` and `devices` for conflicts (`409 migration_conflict` with zero mutations if either `user_id` or `google_sub` maps elsewhere), inserts `(user_id, google_sub)` with `google_connected_at = NULL`, imports `apikey:*` records belonging to `user_id` into D1 `devices` (preserving `active: false` as `revoked_at` non-null), and preserves all existing `oauth:google:*`, `idem:*`, `undo:*`, and `cache:*` KV keys under `<EXISTING_USER_ID>`.
-2. **Verify repeatability:** Rerunning `POST /admin/migrate-owner` with the same `(user_id, google_sub)` is safe and idempotent (`imported_devices: 0`, `skipped_existing_devices` incremented, and any D1 revocations preserved).
-3. **Reconnect Google to bind the verified grant:** Sign in at `/setup` as the owner. Because the migrated account has `google_connected_at = NULL`, `/setup` displays **Reconnect needed** and **Reconnect Google** even if a legacy KV refresh token exists. Click **Reconnect Google** and complete consent with the same Google account so `/setup/google/callback` verifies `sub`, replaces the KV tokens under `<EXISTING_USER_ID>`, and marks both services **Connected** while keeping migrated watch keys valid.
-4. **Verify migrated devices and KV records:** Test `/v1/capture` and `DELETE /v1/capture/:capture_id` (including any pre-migration Undo snapshots under `<EXISTING_USER_ID>`), confirm revoked legacy keys return `401`, and verify any newly paired watches work alongside migrated keys.
-5. **Retire legacy auth:** Once verified, set `RETIRE_LEGACY_AUTH = "true"` in `wrangler.toml` (vars) and redeploy/restart. `POST /admin/keys`, `GET /auth/login`, and `GET /auth/callback` now return `410 Gone` (`legacy_auth_retired`), and `/v1/*` authenticates exclusively against D1 `devices`.
+Accounts and active device credentials already stored in D1 continue to work. Watches with KV-only keys must be paired through the setup page. Existing Google tokens and Undo records remain scoped to their original internal user IDs.
 
 ### 7.4 Opening self-service enrollment later
 

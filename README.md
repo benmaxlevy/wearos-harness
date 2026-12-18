@@ -11,7 +11,7 @@ Voice-to-AI capture pipeline for Wear OS (**Google Tasks**, **Google Calendar**,
 
 ### 1. Start the Local Worker (`worker/`)
 
-1. Create `worker/.dev.vars` from [`worker/.dev.vars.example`](worker/.dev.vars.example) and fill in your `AUTH_SETUP_SECRET`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET` (leave `KEEP_BRIDGE_TOKEN` empty if Keep is unused).
+1. Create `worker/.dev.vars` from [`worker/.dev.vars.example`](worker/.dev.vars.example) and fill in your `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET` (leave `KEEP_BRIDGE_TOKEN` empty if Keep is unused).
 2. Install dependencies, apply local D1 migrations, and start Wrangler on port `8787`:
 
    ```powershell

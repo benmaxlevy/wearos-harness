@@ -4,14 +4,10 @@ import type { AgentInput } from "./types/gemini";
 import type { CaptureResponse } from "./types/capture";
 import {
   getHealthStatus,
-  handleIssueApiKey,
-  handleAuthLogin,
-  handleAuthCallback,
   requireWatchAuth,
   sha256Hex,
 } from "./auth";
 import { handlePairingPoll, handlePairingStart } from "./pairing";
-import { handleOwnerMigration } from "./migration";
 import {
   handleSetupGoogleCallback,
   handleSetupGoogleConnect,
@@ -81,10 +77,6 @@ app.onError((error, c) => {
   return c.json(response, failureStatus(response.error));
 });
 app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
-app.post("/admin/keys", handleIssueApiKey);
-app.post("/admin/migrate-owner", handleOwnerMigration);
-app.get("/auth/login", handleAuthLogin);
-app.get("/auth/callback", handleAuthCallback);
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
