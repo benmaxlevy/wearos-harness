@@ -1,6 +1,8 @@
 package com.wearosharness.ui
 
 import com.wearosharness.network.ApprovalPromptDto
+import com.wearosharness.network.ConversationSummary
+import com.wearosharness.network.ConversationTurn
 
 sealed interface CaptureState {
     data class LinkRequired(
@@ -17,6 +19,11 @@ sealed interface CaptureState {
         val userId: String,
         val pendingCount: Int = 0,
     ) : CaptureState
+
+    data object HistoryLoading : CaptureState
+    data class HistoryList(val conversations: List<ConversationSummary>, val nextCursor: String?, val loadingMore: Boolean = false, val pageError: Boolean = false) : CaptureState
+    data class HistoryUnavailable(val conversationId: String? = null) : CaptureState
+    data object ConversationUnavailable : CaptureState
 
     data class Recording(
         val clientCaptureId: String,
@@ -38,6 +45,9 @@ sealed interface CaptureState {
         val actionSummary: String?,
         val canUndo: Boolean,
         val fromHistory: Boolean = false,
+        val historyTurns: List<ConversationTurn> = emptyList(),
+        val searchSourceCount: Int? = null,
+        val conversationId: String? = null,
     ) : CaptureState
 
     data class Confirmed(

@@ -1,0 +1,71 @@
+package com.wearosharness
+
+import com.wearosharness.auth.StoredDeviceCredential
+import com.wearosharness.data.CaptureQueueManager
+import com.wearosharness.network.WorkerApiClient
+import com.wearosharness.testutil.*
+import com.wearosharness.ui.*
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.flow.first
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.*
+import org.junit.Test
+
+class ConversationHistoryTest {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun listPaginationOpenResumeAndBack() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "new-id" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            controller.initialize()
+            server.enqueue(MockResponse().setBody("""{"conversations":[{"conversation_id":"one","title":"First","updated_at":"2026-12-18T10:00:00Z"}],"next_cursor":"a+/="}"""))
+            controller.openHistory()
+            assertEquals("one", (controller.state.value as CaptureState.HistoryList).conversations.single().id)
+            val list = server.takeRequest(); assertEquals("Bearer token", list.getHeader("Authorization")); assertEquals("20", list.requestUrl!!.queryParameter("limit"))
+            server.enqueue(MockResponse().setBody("""{"conversations":[{"conversation_id":"two","title":"Second","updated_at":"2026-12-17T10:00:00Z"}],"next_cursor":null}"""))
+            controller.openHistory(true)
+            assertEquals(2, (controller.state.value as CaptureState.HistoryList).conversations.size)
+            assertEquals("a+/=", server.takeRequest().requestUrl!!.queryParameter("cursor"))
+            server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[]},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"search_used":true,"search_source_count":3}]}"""))
+            controller.openConversation("one")
+            val answer = controller.state.value as CaptureState.Answer
+            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals("one", answer.conversationId); assertFalse(answer.canUndo)
+            assertEquals("/v1/conversations/one", server.takeRequest().path)
+            controller.beginRecording(); controller.cancelRecording(); assertEquals(answer, controller.state.value)
+            val recording = controller.beginRecording()!!; files.put("audio")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap","transcript":"Q3","answer":"A3","actions":[]}"""))
+            val next = controller.submitRecording(recording.clientCaptureId, "audio") as CaptureState.Answer
+            assertEquals(listOf("Q3", "Q2", "Q1"), next.historyTurns.map { it.question })
+            assertTrue(server.takeRequest().body.readUtf8().contains("latest"))
+            server.enqueue(MockResponse().setBody("""{"conversations":[],"next_cursor":null}"""))
+            controller.dismissAnswer(); controller.state.first { it is CaptureState.HistoryList }
+            assertTrue(controller.state.value is CaptureState.HistoryList)
+            controller.dismissHistory(); assertTrue(controller.state.value is CaptureState.Ready)
+            assertFalse(controller.beginRecording()!!.isFollowUp)
+        } finally { server.shutdown() }
+    }
+
+    @Test fun unavailableDeletedAndRevoked() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api)
+            val controller = CaptureController(api, store, queue, this)
+            controller.initialize()
+            server.enqueue(MockResponse().setResponseCode(503)); controller.openHistory()
+            assertTrue(controller.state.value is CaptureState.HistoryUnavailable)
+            server.enqueue(MockResponse().setResponseCode(503)); controller.openConversation("retry-me")
+            assertEquals("retry-me", (controller.state.value as CaptureState.HistoryUnavailable).conversationId)
+            server.enqueue(MockResponse().setResponseCode(404)); controller.openConversation("deleted")
+            assertTrue(controller.state.value is CaptureState.ConversationUnavailable)
+            server.enqueue(MockResponse().setResponseCode(401)); controller.openHistory()
+            assertTrue(controller.state.value is CaptureState.LinkRequired); assertTrue(store.isAuthPaused())
+        } finally { server.shutdown() }
+    }
+}

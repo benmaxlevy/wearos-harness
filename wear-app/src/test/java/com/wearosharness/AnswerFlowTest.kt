@@ -22,16 +22,16 @@ class AnswerFlowTest {
             var id = 0
             val controller = CaptureController(api, store, queue, this, uuidProvider = { "id${++id}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
             controller.initialize()
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap1","answer":"Hello","search_used":true}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap1","answer":"Hello","search_used":true,"search_source_count":2,"conversation_id":"thread"}"""))
             val first = controller.beginRecording()!!; files.put("a")
             val answer = controller.submitRecording(first.clientCaptureId, "a") as CaptureState.Answer
-            assertEquals("Hello", answer.text); assertTrue(answer.searchUsed)
+            assertEquals("Hello", answer.text); assertTrue(answer.searchUsed); assertEquals(2, answer.searchSourceCount); assertEquals("thread", answer.conversationId)
             controller.beginRecording(); controller.cancelRecording()
             assertEquals(answer, controller.state.value)
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap2","answer":"Next"}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap2","answer":"Next","search_source_count":9}"""))
             val next = controller.beginRecording()!!; files.put("b")
             val second = controller.submitRecording(next.clientCaptureId, "b") as CaptureState.Answer
-            assertFalse(second.searchUsed)
+            assertFalse(second.searchUsed); assertNull(second.searchSourceCount)
             server.takeRequest()
             assertTrue(server.takeRequest().body.readUtf8().contains("previous_client_capture_id"))
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"google_authorization_required"}"""))
