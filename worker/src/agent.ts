@@ -68,6 +68,13 @@ function validate(call: Call): void {
       throw new UpstreamError(502, "gemini");
   }
 }
+function parseModelJson(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  const parsed: unknown = JSON.parse(fenced ? fenced[1]! : trimmed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+  return parsed as Record<string, unknown>;
+}
 export async function runCaptureAgent(
   env: Env,
   userId: string,
@@ -211,7 +218,7 @@ export async function runCaptureAgent(
       const final = () => {
         if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
         try {
-          const parsed = JSON.parse(text) as Record<string, unknown>;
+          const parsed = parseModelJson(text);
           if (
             typeof parsed.status !== "string" ||
             ![

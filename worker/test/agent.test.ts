@@ -329,5 +329,25 @@ describe("capture agent", () => {
       status: 502,
     });
   });
+  it("parses final JSON wrapped in markdown code fences", async () => {
+    const payload = {
+      status: "ok",
+      transcript: "What is the capital of Canada?",
+      display_summary: "Capital of Canada",
+      display_subtitle: "Ottawa",
+      answer: "The capital of Canada is Ottawa.",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        reply({ text: `\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`` }),
+      ),
+    );
+    const result = await runCaptureAgent(env, "u", input);
+    expect(result.status).toBe("ok");
+    expect(result.answer).toBe("The capital of Canada is Ottawa.");
+    expect(result.display_summary).toBe("Capital of Canada");
+    expect(result.display_subtitle).toBe("Ottawa");
+  });
 
 });
