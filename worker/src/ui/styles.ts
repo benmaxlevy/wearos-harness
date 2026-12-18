@@ -600,6 +600,9 @@ export const SHARED_STYLES = `
     align-items: flex-end;
     gap: 8px;
   }
+  .confirm-remove-start {
+    align-items: flex-start;
+  }
   .confirm-remove summary {
     list-style: none;
     cursor: pointer;
@@ -951,6 +954,12 @@ export const SHARED_STYLES = `
   }
   .policy-form:last-child .policy-btn { border-right: none; }
   .policy-btn:hover { background: rgba(51, 65, 85, 0.55); color: var(--text); }
+  .policy-btn:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: -2px;
+    position: relative;
+    z-index: 1;
+  }
   .policy-btn.is-active.is-deny { background: var(--danger-bg); color: #ffffff; }
   .policy-btn.is-active.is-ask { background: var(--warn-bg); color: var(--warn-text); }
   .policy-btn.is-active.is-allow { background: var(--ok-bg); color: var(--ok-text); }

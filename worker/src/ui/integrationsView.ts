@@ -83,7 +83,7 @@ function renderCallbackUrlBox(callbackUrl: string | null): string {
   return `
     <div class="field">
       <span>Harness OAuth callback URL</span>
-      <div class="code-box" aria-label="Harness OAuth callback URL">${escapeHtml(callbackUrl)}</div>
+      <div class="code-box" role="region" aria-label="Harness OAuth callback URL">${escapeHtml(callbackUrl)}</div>
       <span class="field-hint">Register this exact redirect URI in your OAuth provider when using manual credentials.</span>
     </div>`;
 }
@@ -378,6 +378,10 @@ export function renderAuthSelectionHtml(input: {
   let banner: IntegrationNotice | undefined = input.notice;
   let oauthDetailsHtml = "";
 
+  const canConnectNone = connection.authMode === "auto" || connection.authMode === "none";
+  const canUseOAuth = connection.authMode === "auto" || connection.authMode === "oauth";
+  const canUseToken = connection.authMode === "auto" || connection.authMode === "token";
+
   if (probe.kind === "anonymous_ok") {
     banner ??= {
       kind: "success",
@@ -386,7 +390,9 @@ export function renderAuthSelectionHtml(input: {
     if (probe.oauth) {
       oauthDetailsHtml = renderOAuthSummaryDetails(probe.oauth);
     }
-    options.push(`
+    options.push(
+      canConnectNone
+        ? `
       <div class="option-card option-card-primary">
         <h3>Anonymous connection</h3>
         <p class="muted">Connect without credentials using the ${probe.tools.length} discovered ${probe.tools.length === 1 ? "tool" : "tools"}.</p>
@@ -394,60 +400,121 @@ export function renderAuthSelectionHtml(input: {
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
           <button type="submit" class="btn btn-primary">Connect without authentication</button>
         </form>
-      </div>`);
-    options.push(`
+      </div>`
+        : `
       <div class="option-card">
+        <h3>Anonymous connection</h3>
+        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to connect without authentication.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
+      </div>`,
+    );
+    if (canUseOAuth) {
+      options.push(`
+      <div class="option-card${canConnectNone ? "" : " option-card-primary"}">
         <h3>Configure OAuth 2.0 instead</h3>
         <p class="muted">Some servers (such as Google Workspace MCP) allow anonymous tool listing while requiring OAuth to call tools.</p>
-        <div><a href="/setup/integrations/${encodedId}/oauth" class="btn btn-secondary">Set up OAuth 2.0</a></div>
+        <div><a href="/setup/integrations/${encodedId}/oauth" class="btn ${canConnectNone ? "btn-secondary" : "btn-primary"}">Set up OAuth 2.0</a></div>
       </div>`);
-    options.push(`
+    } else {
+      options.push(`
       <div class="option-card">
+        <h3>Configure OAuth 2.0 instead</h3>
+        <p class="muted">Switch authentication mode to OAuth 2.0 or Auto-detect before authorizing with OAuth.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
+      </div>`);
+    }
+    if (canUseToken) {
+      options.push(`
+      <div class="option-card${!canConnectNone && !canUseOAuth ? " option-card-primary" : ""}">
         <h3>Use a token / API key</h3>
         <p class="muted">Send a bearer token or validated custom header on every call.</p>
-        <div><a href="/setup/integrations/${encodedId}/token" class="btn btn-ghost">Enter token or API key</a></div>
+        <div><a href="/setup/integrations/${encodedId}/token" class="btn ${!canConnectNone && !canUseOAuth ? "btn-primary" : "btn-ghost"}">Enter token or API key</a></div>
       </div>`);
+    } else {
+      options.push(`
+      <div class="option-card">
+        <h3>Use a token / API key</h3>
+        <p class="muted">Switch authentication mode to Token / API key or Auto-detect before saving a static token.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
+      </div>`);
+    }
   } else if (probe.kind === "oauth_discovered") {
     banner ??= { kind: "success", message: probe.message };
     oauthDetailsHtml = renderOAuthSummaryDetails(probe.oauth);
-    options.push(`
+    options.push(
+      canUseOAuth
+        ? `
       <div class="option-card option-card-primary">
         <h3>Automatic OAuth 2.0 (${escapeHtml(probe.oauth.registrationMethod.toUpperCase())})</h3>
         <p class="muted">This authorization server supports automatic client setup. Review scopes and continue to authorize.</p>
         <div><a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Continue with OAuth 2.0</a></div>
-      </div>`);
-    options.push(`
+      </div>`
+        : `
+      <div class="option-card option-card-primary">
+        <h3>Automatic OAuth 2.0 (${escapeHtml(probe.oauth.registrationMethod.toUpperCase())})</h3>
+        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to authorize with OAuth 2.0.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a></div>
+      </div>`,
+    );
+    options.push(
+      canUseToken
+        ? `
       <div class="option-card">
         <h3>Use a token / API key instead</h3>
         <p class="muted">Switch to static token authentication if your server accepts API keys.</p>
         <div><a href="/setup/integrations/${encodedId}/token" class="btn btn-ghost">Enter token or API key</a></div>
-      </div>`);
+      </div>`
+        : `
+      <div class="option-card">
+        <h3>Use a token / API key instead</h3>
+        <p class="muted">Switch authentication mode to Token / API key or Auto-detect to enter a static token.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
+      </div>`,
+    );
   } else if (probe.kind === "manual_credentials_required") {
     banner ??= { kind: "warn", message: probe.message };
     oauthDetailsHtml = `${renderOAuthSummaryDetails(probe.oauth)}${renderCallbackUrlBox(input.callbackUrl)}`;
     options.push(`
       <div class="option-card option-card-primary">
         <h3>Pre-registered OAuth credentials</h3>
-        <p class="muted">Select a reusable OAuth profile or enter your client ID and optional secret.</p>
+        <p class="muted">${canUseOAuth ? "Select a reusable OAuth profile or enter your client ID and optional secret." : `This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to configure OAuth credentials.`}</p>
         <div class="button-row">
-          <a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Set up OAuth credentials</a>
+          ${canUseOAuth ? `<a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Set up OAuth credentials</a>` : `<a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a>`}
           <a href="/setup/integrations/profiles" class="btn btn-secondary">Manage OAuth profiles</a>
         </div>
       </div>`);
   } else if (probe.kind === "token_required") {
     banner ??= { kind: "warn", message: probe.message };
-    options.push(`
+    options.push(
+      canUseToken
+        ? `
       <div class="option-card option-card-primary">
         <h3>Token / API key</h3>
         <p class="muted">Enter a bearer token or validated custom authentication header. Saved values are never shown again.</p>
         <div><a href="/setup/integrations/${encodedId}/token" class="btn btn-primary">Enter token or API key</a></div>
-      </div>`);
-    options.push(`
+      </div>`
+        : `
+      <div class="option-card option-card-primary">
+        <h3>Token / API key</h3>
+        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to enter a token or API key.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a></div>
+      </div>`,
+    );
+    options.push(
+      canUseOAuth
+        ? `
       <div class="option-card">
         <h3>Configure OAuth 2.0 manually</h3>
         <p class="muted">If metadata was not advertised, supply issuer and endpoint overrides on the OAuth setup screen.</p>
         <div><a href="/setup/integrations/${encodedId}/oauth" class="btn btn-secondary">Try OAuth 2.0</a></div>
-      </div>`);
+      </div>`
+        : `
+      <div class="option-card">
+        <h3>Configure OAuth 2.0 manually</h3>
+        <p class="muted">Switch authentication mode to OAuth 2.0 or Auto-detect to supply manual OAuth overrides.</p>
+        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
+      </div>`,
+    );
   } else {
     banner ??= { kind: "error", message: probe.message };
     options.push(`
@@ -1025,7 +1092,7 @@ export function renderEditConnectionHtml(input: {
             <span>Custom auth header name (for Token mode)</span>
             <input type="text" name="custom_header_name" value="${escapeHtml(draft.customHeaderName ?? connection.customHeaderName ?? "")}" placeholder="Leave blank for Authorization: Bearer" />
           </label>
-          <details class="advanced-details"${draft.issuer || connection.issuer || connection.authorizationUrl || connection.tokenUrl ? " open" : ""}>
+          <details class="advanced-details"${(draft.issuer ?? connection.issuer ?? "") || (draft.authorizationUrl ?? connection.authorizationUrl ?? "") || (draft.tokenUrl ?? connection.tokenUrl ?? "") ? " open" : ""}>
             <summary>Advanced OAuth settings</summary>
             <div class="stack-form">
               <label class="field">
@@ -1375,10 +1442,16 @@ export function renderOAuthProfileFormHtml(input: {
     ? `<section class="card card-stack">
          <h2>Delete profile</h2>
          <p class="muted">Deleting this profile revokes active grants and detaches it from dependent connections.</p>
-         <form method="post" action="/setup/integrations/profiles/${encodeURIComponent(input.profile!.id)}/delete" class="inline-form">
-           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-           <button type="submit" class="btn btn-danger">Delete profile</button>
-         </form>
+         <details class="confirm-remove confirm-remove-start">
+           <summary class="btn btn-danger-outline btn-sm">Delete profile</summary>
+           <div class="confirm-remove-box">
+             <span>Revoke dependent grants?</span>
+             <form method="post" action="/setup/integrations/profiles/${encodeURIComponent(input.profile!.id)}/delete" class="inline-form">
+               <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
+               <button type="submit" class="btn btn-danger">Confirm delete</button>
+             </form>
+           </div>
+         </details>
        </section>`
     : "";
 

@@ -58,15 +58,6 @@ const PAIRING_LINK_RATE_LIMIT = 10;
 
 const STATUS_NOTICES: Record<string, SetupNotice> = {
   connected: { kind: "success", message: "Google Tasks and Calendar connected." },
-  integration_connected: { kind: "success", message: "Integration connected." },
-  integration_step_up_required: {
-    kind: "error",
-    message: "Integration authorized, but additional scopes are required to access tools.",
-  },
-  integration_unverified: {
-    kind: "error",
-    message: "Integration authorized, but tool discovery could not be completed yet.",
-  },
   signed_out: { kind: "success", message: "Signed out." },
   linked: { kind: "success", message: "Watch linked." },
   removed: { kind: "success", message: "Watch removed." },

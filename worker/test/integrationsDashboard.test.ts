@@ -731,16 +731,37 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(cbDownHtml).toContain("Authorized, tool discovery incomplete");
     expect(cbDownHtml).toContain("Retry tool discovery");
 
-    // 4. Provider error callback
-    const cbError = await req(
-      `/setup/integrations/oauth/callback?error=access_denied&error_description=User+cancelled`,
+    // 4. Provider error callback: valid state shows Retry/Edit links; missing/invalid state hides them
+    const startCancel = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    const cancelState = new URL(startCancel.headers.get("Location")!).searchParams.get("state")!;
+    const cbErrorValidState = await req(
+      `/setup/integrations/oauth/callback?error=access_denied&error_description=User+cancelled&state=${encodeURIComponent(cancelState)}`,
       {},
       user.jar,
     );
-    expect(cbError.status).toBe(400);
-    const cbErrorHtml = await cbError.text();
-    expect(cbErrorHtml).toContain("Authorization could not be completed");
-    expect(cbErrorHtml).toContain("User cancelled");
+    expect(cbErrorValidState.status).toBe(400);
+    const cbErrorValidHtml = await cbErrorValidState.text();
+    expect(cbErrorValidHtml).toContain("Authorization could not be completed");
+    expect(cbErrorValidHtml).toContain("User cancelled");
+    expect(cbErrorValidHtml).toContain(`href="/setup/integrations/${dcrConn.id}/oauth"`);
+    expect(cbErrorValidHtml).toContain("Retry authorization");
+    expect(cbErrorValidHtml).toContain(`href="/setup/integrations/${dcrConn.id}/edit"`);
+    expect(cbErrorValidHtml).toContain("Edit OAuth settings");
+
+    for (const qs of [
+      "error=access_denied&error_description=Missing+state",
+      "error=access_denied&error_description=Invalid+state&state=does-not-exist",
+    ]) {
+      const res = await req(`/setup/integrations/oauth/callback?${qs}`, {}, user.jar);
+      expect(res.status).toBe(400);
+      const html = await res.text();
+      expect(html).not.toContain("Retry authorization");
+      expect(html).not.toContain("Edit OAuth settings");
+    }
 
     // 5. CIMD flow
     toolsMode = "ok";
@@ -989,6 +1010,8 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(editProfHtml).toContain("&lt;b&gt;Prof&lt;/b&gt;");
     expect(editProfHtml).not.toContain("profile-secret-54321");
     expect(editProfHtml).toContain("1 dependent connection");
+    expect(editProfHtml).toContain('class="confirm-remove confirm-remove-start"');
+    expect(editProfHtml).toContain("Confirm delete");
 
     // Edit with blank client_id & blank client_secret keeps saved credentials
     const renameProfRes = await req(
@@ -1035,5 +1058,204 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(delProfRes.status).toBe(303);
     expect(await listOAuthProfiles(db, user.userId)).toHaveLength(0);
     expect((await getConnection(db, user.userId, oauthConn.id))?.oauthProfileId).toBeNull();
+  });
+
+  it("handles auth-mode gating, retry override clearing, reconnect redirects, edit validation drafts, discovery errors, and client_mode=auto override", async () => {
+    const user = await signIn("sub-edge", "edge@example.com");
+    const newUrl = "https://other.example.com/mcp";
+
+    let mode: "anon" | "token" | "oauth" | "discovery_fail" = "anon";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.href === newUrl && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === newUrl && method === "POST") {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [{ name: "ping", inputSchema: { type: "object" } }]);
+          }
+        }
+        if (url.href === MCP_URL && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === MCP_URL && method === "POST") {
+          if (mode === "anon") {
+            const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+            if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+            if (rpc.method === "tools/list") {
+              return modernToolsListResponse(rpc.id, [{ name: "ping", inputSchema: { type: "object" } }]);
+            }
+          }
+          if (mode === "discovery_fail") {
+            return new Response("upstream down", { status: 500 });
+          }
+          return new Response(null, {
+            status: 401,
+            headers:
+              mode === "oauth"
+                ? { "WWW-Authenticate": `Bearer resource_metadata="https://tools.example.com/.well-known/oauth-protected-resource/mcp"` }
+                : {},
+          });
+        }
+        if (url.href === "https://tools.example.com/.well-known/oauth-protected-resource/mcp") {
+          if (mode === "discovery_fail") return new Response("meta down", { status: 500 });
+          return Response.json({ resource: MCP_URL, authorization_servers: [AS_ISSUER] });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          if (mode === "discovery_fail") return new Response("as meta down", { status: 500 });
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            registration_endpoint: `${AS_ISSUER}/register`,
+            response_types_supported: ["code"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/register`) {
+          return Response.json({ client_id: "auto-dcr-client", redirect_uris: [CALLBACK_URL] }, { status: 201 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    // 1. Auth-selection screen hides dead-end 400 links for non-auto connections
+    const noneConn = await createConnection(db, user.userId, { name: "None Conn", endpointUrl: MCP_URL, authMode: "none" });
+    const tokenConn = await createConnection(db, user.userId, { name: "Token Conn", endpointUrl: MCP_URL, authMode: "token" });
+    const oauthConn = await createConnection(db, user.userId, { name: "OAuth Conn", endpointUrl: MCP_URL, authMode: "oauth" });
+
+    mode = "anon";
+    const noneAuthHtml = await (await req(`/setup/integrations/${noneConn.id}/auth`, {}, user.jar)).text();
+    expect(noneAuthHtml).toContain(`action="/setup/integrations/${noneConn.id}/connect-none"`);
+    expect(noneAuthHtml).not.toContain(`href="/setup/integrations/${noneConn.id}/oauth"`);
+    expect(noneAuthHtml).not.toContain(`href="/setup/integrations/${noneConn.id}/token"`);
+    expect(noneAuthHtml).toContain(`href="/setup/integrations/${noneConn.id}/edit"`);
+
+    mode = "token";
+    const tokenAuthHtml = await (await req(`/setup/integrations/${tokenConn.id}/auth`, {}, user.jar)).text();
+    expect(tokenAuthHtml).toContain(`href="/setup/integrations/${tokenConn.id}/token"`);
+    expect(tokenAuthHtml).not.toContain(`href="/setup/integrations/${tokenConn.id}/oauth"`);
+    expect(tokenAuthHtml).toContain(`href="/setup/integrations/${tokenConn.id}/edit"`);
+
+    mode = "oauth";
+    const oauthAuthHtml = await (await req(`/setup/integrations/${oauthConn.id}/auth`, {}, user.jar)).text();
+    expect(oauthAuthHtml).toContain(`href="/setup/integrations/${oauthConn.id}/oauth"`);
+    expect(oauthAuthHtml).not.toContain(`href="/setup/integrations/${oauthConn.id}/token"`);
+    expect(oauthAuthHtml).toContain(`href="/setup/integrations/${oauthConn.id}/edit"`);
+
+    // 2. POST /reconnect redirects oauth -> /oauth and token -> /token
+    const oauthReconnect = await req(`/setup/integrations/${oauthConn.id}/reconnect`, formBody({ csrf_token: user.csrf }), user.jar);
+    expect(oauthReconnect.status).toBe(303);
+    expect(oauthReconnect.headers.get("Location")).toBe(`/setup/integrations/${oauthConn.id}/oauth`);
+
+    const tokenReconnect = await req(`/setup/integrations/${tokenConn.id}/reconnect`, formBody({ csrf_token: user.csrf }), user.jar);
+    expect(tokenReconnect.status).toBe(303);
+    expect(tokenReconnect.headers.get("Location")).toBe(`/setup/integrations/${tokenConn.id}/token`);
+
+    // 3. Edit validation failure preserves explicitly cleared issuer and keeps <details open> when token_url has input
+    const editedBase = await createConnection(db, user.userId, {
+      name: "Override Conn",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      issuer: AS_ISSUER,
+      authorizationUrl: `${AS_ISSUER}/old-auth`,
+      tokenUrl: `${AS_ISSUER}/old-token`,
+      scopes: ["old.scope"],
+    });
+    const invalidEditRes = await req(
+      `/setup/integrations/${editedBase.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "",
+        endpoint_url: MCP_URL,
+        auth_mode: "oauth",
+        issuer: "",
+        authorization_url: "",
+        token_url: `${AS_ISSUER}/new-token`,
+        scopes: "",
+      }),
+      user.jar,
+    );
+    expect(invalidEditRes.status).toBe(400);
+    const invalidEditHtml = await invalidEditRes.text();
+    expect(invalidEditHtml).toContain('<details class="advanced-details" open>');
+    expect(invalidEditHtml).not.toContain(`value="${AS_ISSUER}"`);
+    expect(invalidEditHtml).toContain(`value="${AS_ISSUER}/new-token"`);
+
+    // 4. Retry setup via /setup/integrations/new?connection_id=... clears stale overrides/scopes/profile on endpoint change
+    await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: "Attached Profile",
+        issuer: AS_ISSUER,
+        client_id: "attached-cid-1234",
+        client_secret: "attached-sec-1234",
+      }),
+      user.jar,
+    );
+    const attachedProfile = (await listOAuthProfiles(db, user.userId))[0]!;
+    const retryTarget = await createConnection(db, user.userId, {
+      name: "Retry Me",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      oauthProfileId: attachedProfile.id,
+      issuer: AS_ISSUER,
+      authorizationUrl: `${AS_ISSUER}/stale-auth`,
+      tokenUrl: `${AS_ISSUER}/stale-token`,
+      scopes: ["stale.scope"],
+    });
+    const retrySubmit = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        connection_id: retryTarget.id,
+        name: "Retry Me",
+        endpoint_url: newUrl,
+        auth_mode: "auto",
+        issuer: "",
+        authorization_url: "",
+        token_url: "",
+        scopes: "",
+      }),
+      user.jar,
+    );
+    expect(retrySubmit.status).toBe(200);
+    const refreshed = (await getConnection(db, user.userId, retryTarget.id))!;
+    expect(refreshed.endpointUrl).toBe(newUrl);
+    expect(refreshed.issuer).toBeNull();
+    expect(refreshed.authorizationUrl).toBeNull();
+    expect(refreshed.tokenUrl).toBeNull();
+    expect(refreshed.scopes).toEqual([]);
+    expect(refreshed.oauthProfileId).toBeNull();
+
+    // 5. client_mode=auto overrides an existing connection.oauthProfileId and runs DCR
+    const profiledConn = await createConnection(db, user.userId, {
+      name: "Profiled Auto Override",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      oauthProfileId: attachedProfile.id,
+      issuer: AS_ISSUER,
+    });
+    mode = "oauth";
+    const autoOverrideStart = await req(
+      `/setup/integrations/${profiledConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    expect(autoOverrideStart.status).toBe(302);
+    const autoAuthUrl = new URL(autoOverrideStart.headers.get("Location")!);
+    expect(autoAuthUrl.searchParams.get("client_id")).toBe("auto-dcr-client");
+
+    // 6. GET /oauth surfaces discovery failure details
+    mode = "discovery_fail";
+    const oauthErrHtml = await (await req(`/setup/integrations/${oauthConn.id}/oauth`, {}, user.jar)).text();
+    expect(oauthErrHtml).toContain("Could not discover OAuth metadata");
+
+    // 7. Pluralization check on /setup Integrations summary badge
+    await createConnection(db, user.userId, { name: "Pending A", endpointUrl: MCP_URL, authMode: "oauth" });
+    const setupHtml = await (await req("/setup", {}, user.jar)).text();
+    expect(setupHtml).toMatch(/\d+ need attention/);
+    expect(setupHtml).not.toMatch(/[2-9] needs attention/);
   });
 });

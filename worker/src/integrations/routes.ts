@@ -182,17 +182,17 @@ function buildOverridesFromConnection(conn: McpConnectionView): McpOAuthOverride
 function buildDraftFromFields(fields: Record<string, string>, authMode: McpAuthMode): IntegrationFormDraft {
   return {
     connectionId: fields["connection_id"]?.trim() || undefined,
-    name: fields["name"]?.trim() ?? "",
-    endpointUrl: fields["endpoint_url"]?.trim() ?? "",
+    name: "name" in fields ? fields["name"]!.trim() : "",
+    endpointUrl: "endpoint_url" in fields ? fields["endpoint_url"]!.trim() : "",
     authMode,
-    issuer: fields["issuer"]?.trim() || undefined,
-    authorizationUrl: fields["authorization_url"]?.trim() || undefined,
-    tokenUrl: fields["token_url"]?.trim() || undefined,
-    scopes: fields["scopes"]?.trim() || undefined,
-    customHeaderName: fields["custom_header_name"]?.trim() || undefined,
-    oauthProfileId: fields["oauth_profile_id"]?.trim() || undefined,
-    clientId: fields["client_id"]?.trim() || undefined,
-    saveProfileName: fields["save_profile_name"]?.trim() || undefined,
+    issuer: "issuer" in fields ? fields["issuer"]!.trim() : undefined,
+    authorizationUrl: "authorization_url" in fields ? fields["authorization_url"]!.trim() : undefined,
+    tokenUrl: "token_url" in fields ? fields["token_url"]!.trim() : undefined,
+    scopes: "scopes" in fields ? fields["scopes"]!.trim() : undefined,
+    customHeaderName: "custom_header_name" in fields ? fields["custom_header_name"]!.trim() : undefined,
+    oauthProfileId: "oauth_profile_id" in fields ? fields["oauth_profile_id"]!.trim() : undefined,
+    clientId: "client_id" in fields ? fields["client_id"]!.trim() : undefined,
+    saveProfileName: "save_profile_name" in fields ? fields["save_profile_name"]!.trim() : undefined,
   };
 }
 
@@ -541,7 +541,7 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
         lastError: probe.message,
       }).catch(() => null);
     }
-    const status = probe.kind === "unsupported_transport" || probe.code === "invalid_endpoint" || probe.code === "insecure_scheme" || probe.code === "blocked_hostname" || probe.code === "blocked_ip_literal" || probe.code === "blocked_resolved_ip" || probe.code === "url_credentials_forbidden" || probe.code === "invalid_url" || probe.code === "incomplete_oauth_metadata" || probe.code === "issuer_mismatch"
+    const status = probe.kind === "unsupported_transport" || probe.code === "invalid_endpoint" || probe.code === "invalid_input" || probe.code === "insecure_scheme" || probe.code === "blocked_hostname" || probe.code === "blocked_ip_literal" || probe.code === "blocked_resolved_ip" || probe.code === "url_credentials_forbidden" || probe.code === "invalid_url" || probe.code === "incomplete_oauth_metadata" || probe.code === "issuer_mismatch"
       ? 400
       : 502;
     return c.html(
@@ -587,14 +587,21 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
     }
 
     if (target) {
+      const endpointChanged = target.endpointUrl !== normalizedEndpointUrl;
+      const clearIncompatibleProfile =
+        authMode === "none" ||
+        authMode === "token" ||
+        endpointChanged ||
+        (target.oauthProfileId !== null && target.issuer !== resolvedIssuer);
       connection = await updateConnection(auth.db, auth.session.user_id, target.id, {
         name,
         endpointUrl: normalizedEndpointUrl,
         authMode,
-        issuer: resolvedIssuer ?? target.issuer,
-        authorizationUrl: overrides?.authorizationUrl ?? target.authorizationUrl,
-        tokenUrl: overrides?.tokenUrl ?? target.tokenUrl,
-        scopes: resolvedScopes.length > 0 ? resolvedScopes : target.scopes,
+        issuer: resolvedIssuer,
+        authorizationUrl: overrides?.authorizationUrl ?? null,
+        tokenUrl: overrides?.tokenUrl ?? null,
+        scopes: resolvedScopes,
+        ...(clearIncompatibleProfile ? { oauthProfileId: null } : {}),
         lastError: null,
       });
     } else {
@@ -923,7 +930,11 @@ export async function handleIntegrationTokenSubmit(c: Context<App>): Promise<Res
 async function loadOAuthDiscoveryForView(
   c: Context<App>,
   connection: McpConnectionView,
-): Promise<{ oauthSummary: McpDiscoveredOAuthSummary | null; anonymousListingSucceeded: boolean }> {
+): Promise<{
+  oauthSummary: McpDiscoveredOAuthSummary | null;
+  anonymousListingSucceeded: boolean;
+  discoveryNotice?: IntegrationNotice;
+}> {
   const probe = await probeMcpConnection({
     endpointUrl: connection.endpointUrl,
     authMode: "oauth",
@@ -934,6 +945,16 @@ async function loadOAuthDiscoveryForView(
     return {
       oauthSummary: probe.oauth,
       anonymousListingSucceeded: probe.anonymousListingSucceeded,
+    };
+  }
+  if (probe.kind === "error" || probe.kind === "unsupported_transport") {
+    return {
+      oauthSummary: null,
+      anonymousListingSucceeded: false,
+      discoveryNotice: {
+        kind: probe.code === "incomplete_oauth_metadata" ? "warn" : "error",
+        message: probe.message,
+      },
     };
   }
   return { oauthSummary: null, anonymousListingSucceeded: false };
@@ -969,6 +990,7 @@ export async function handleIntegrationOAuthForm(c: Context<App>): Promise<Respo
       oauthSummary: discovery.oauthSummary,
       callbackUrl: resolveCallbackUrl(c),
       anonymousListingSucceeded: discovery.anonymousListingSucceeded,
+      notice: discovery.discoveryNotice,
     }),
   );
 }
@@ -1071,7 +1093,12 @@ export async function handleIntegrationOAuthSubmit(c: Context<App>): Promise<Res
         connectionId: connection.id,
         redirectUri: callbackUrl,
         clientMetadataUrl: c.env.MCP_OAUTH_CLIENT_METADATA_URL,
-        oauthProfileId: clientMode === "profile" ? oauthProfileId : undefined,
+        oauthProfileId:
+          clientMode === "profile"
+            ? oauthProfileId
+            : clientMode === "auto"
+              ? null
+              : undefined,
         manualCredentials:
           clientMode === "manual"
             ? {

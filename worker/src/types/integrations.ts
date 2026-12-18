@@ -564,7 +564,7 @@ export type McpOAuthStartInput = {
   connectionId: string;
   redirectUri: string;
   clientMetadataUrl?: string;
-  oauthProfileId?: string;
+  oauthProfileId?: string | null;
   manualCredentials?: McpManualOAuthCredentialsInput;
   scopes?: string[];
   overrides?: McpOAuthOverridesInput;

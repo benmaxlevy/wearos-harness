@@ -13,7 +13,7 @@ function renderIntegrationsSummaryBadge(summary: IntegrationSummaryCounts): stri
     return '<span class="badge badge-muted">None configured</span>';
   }
   if (summary.attention > 0) {
-    return `<span class="badge badge-warn">${summary.attention} needs attention</span>`;
+    return `<span class="badge badge-warn">${summary.attention} ${summary.attention === 1 ? "needs" : "need"} attention</span>`;
   }
   if (summary.connected > 0) {
     return `<span class="badge badge-ok">${summary.connected} connected</span>`;
