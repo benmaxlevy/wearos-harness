@@ -564,7 +564,7 @@ export type McpOAuthStartInput = {
   connectionId: string;
   redirectUri: string;
   clientMetadataUrl?: string;
-  oauthProfileId?: string;
+  oauthProfileId?: string | null;
   manualCredentials?: McpManualOAuthCredentialsInput;
   scopes?: string[];
   overrides?: McpOAuthOverridesInput;
@@ -782,3 +782,67 @@ export type SafeDiscoveredOAuthInfo = {
   overridesApplied: boolean;
   discoveredFromServer: boolean;
 };
+
+export type IntegrationSummaryCounts = {
+  total: number;
+  connected: number;
+  attention: number;
+  disabled: number;
+  enabledTools: number;
+};
+
+export type IntegrationNotice = {
+  kind: "success" | "warn" | "error";
+  message: string;
+};
+
+export type IntegrationToolAnnotationHints = {
+  readOnly: boolean;
+  destructive: boolean;
+  idempotent: boolean;
+  openWorld: boolean;
+};
+
+export type IntegrationToolSchemaDiagnostic = {
+  supported: boolean;
+  reason?: string;
+};
+
+export type IntegrationFormDraft = {
+  connectionId?: string;
+  name?: string;
+  endpointUrl?: string;
+  authMode?: McpAuthMode;
+  issuer?: string;
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  scopes?: string;
+  customHeaderName?: string;
+  oauthProfileId?: string;
+  clientMode?: "auto" | "profile" | "manual";
+  clientId?: string;
+  saveProfileName?: string;
+};
+
+export type IntegrationConsentOutcomeView =
+  | {
+      kind: "connected";
+      connection: McpConnectionView;
+      toolCount: number;
+    }
+  | {
+      kind: "authorization_required";
+      connection: McpConnectionView;
+      requiredScopes: string[];
+      message: string;
+    }
+  | {
+      kind: "connected_unverified";
+      connection: McpConnectionView;
+      message: string;
+    }
+  | {
+      kind: "error";
+      message: string;
+      connection?: McpConnectionView;
+    };

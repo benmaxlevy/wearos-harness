@@ -27,7 +27,35 @@ import {
 } from "./setup";
 import {
   handleClientMetadataDocument,
+  handleIntegrationAuthStep,
+  handleIntegrationConnectNone,
+  handleIntegrationDeleteConfirm,
+  handleIntegrationDeleteSubmit,
+  handleIntegrationDetail,
+  handleIntegrationDisableConfirm,
+  handleIntegrationDisableSubmit,
+  handleIntegrationEditForm,
+  handleIntegrationEditSubmit,
+  handleIntegrationEnableSubmit,
+  handleIntegrationNewForm,
+  handleIntegrationNewSubmit,
   handleIntegrationOAuthCallback,
+  handleIntegrationOAuthForm,
+  handleIntegrationOAuthSubmit,
+  handleIntegrationReconnectConfirm,
+  handleIntegrationReconnectSubmit,
+  handleIntegrationRefresh,
+  handleIntegrationsList,
+  handleIntegrationTokenForm,
+  handleIntegrationTokenSubmit,
+  handleIntegrationToolPermission,
+  handleIntegrationTools,
+  handleOAuthProfileDelete,
+  handleOAuthProfileEditForm,
+  handleOAuthProfileEditSubmit,
+  handleOAuthProfileNewForm,
+  handleOAuthProfileNewSubmit,
+  handleOAuthProfilesList,
 } from "./integrations/routes";
 import { runCaptureAgent } from "./agent";
 import { executeUndo } from "./undo";
@@ -109,6 +137,34 @@ app.post("/setup/google/connect", handleSetupGoogleConnect);
 app.get("/setup/google/callback", handleSetupGoogleCallback);
 app.get("/oauth/client-metadata.json", handleClientMetadataDocument);
 app.get("/setup/integrations/oauth/callback", handleIntegrationOAuthCallback);
+app.get("/setup/integrations", handleIntegrationsList);
+app.get("/setup/integrations/new", handleIntegrationNewForm);
+app.post("/setup/integrations/new", handleIntegrationNewSubmit);
+app.get("/setup/integrations/profiles", handleOAuthProfilesList);
+app.get("/setup/integrations/profiles/new", handleOAuthProfileNewForm);
+app.post("/setup/integrations/profiles/new", handleOAuthProfileNewSubmit);
+app.get("/setup/integrations/profiles/:profileId", handleOAuthProfileEditForm);
+app.post("/setup/integrations/profiles/:profileId", handleOAuthProfileEditSubmit);
+app.post("/setup/integrations/profiles/:profileId/delete", handleOAuthProfileDelete);
+app.get("/setup/integrations/:id", handleIntegrationDetail);
+app.get("/setup/integrations/:id/auth", handleIntegrationAuthStep);
+app.post("/setup/integrations/:id/connect-none", handleIntegrationConnectNone);
+app.get("/setup/integrations/:id/edit", handleIntegrationEditForm);
+app.post("/setup/integrations/:id/edit", handleIntegrationEditSubmit);
+app.get("/setup/integrations/:id/token", handleIntegrationTokenForm);
+app.post("/setup/integrations/:id/token", handleIntegrationTokenSubmit);
+app.get("/setup/integrations/:id/oauth", handleIntegrationOAuthForm);
+app.post("/setup/integrations/:id/oauth", handleIntegrationOAuthSubmit);
+app.get("/setup/integrations/:id/tools", handleIntegrationTools);
+app.post("/setup/integrations/:id/tools/permission", handleIntegrationToolPermission);
+app.post("/setup/integrations/:id/refresh", handleIntegrationRefresh);
+app.get("/setup/integrations/:id/reconnect", handleIntegrationReconnectConfirm);
+app.post("/setup/integrations/:id/reconnect", handleIntegrationReconnectSubmit);
+app.get("/setup/integrations/:id/disable", handleIntegrationDisableConfirm);
+app.post("/setup/integrations/:id/disable", handleIntegrationDisableSubmit);
+app.post("/setup/integrations/:id/enable", handleIntegrationEnableSubmit);
+app.get("/setup/integrations/:id/delete", handleIntegrationDeleteConfirm);
+app.post("/setup/integrations/:id/delete", handleIntegrationDeleteSubmit);
 app.post("/setup/devices/link", handleSetupLinkDevice);
 app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);

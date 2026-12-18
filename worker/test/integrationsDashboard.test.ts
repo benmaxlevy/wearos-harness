@@ -1,0 +1,1261 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { app } from "../src/index";
+import {
+  createConnection,
+  getConnection,
+  getConnectionSecrets,
+  getOAuthProfileCredentials,
+  listConnections,
+  listConnectionTools,
+  listOAuthProfiles,
+  saveConnectionCatalog,
+  saveConnectionSecrets,
+} from "../src/integrations/registry";
+import type { Env } from "../src/types/env";
+import type { IntegrationCryptoEnv } from "../src/types/integrations";
+import { createMockD1 } from "./helpers/mockD1";
+import { mockKv } from "./helpers/mockKv";
+import { createMockOidcSigner } from "./helpers/mockOidc";
+
+const ORIGIN = "https://harness.example.com";
+const JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const TEST_KEY_V1 = btoa(String.fromCharCode(...new Uint8Array(32).fill(42)));
+const CIMD_URL = `${ORIGIN}/oauth/client-metadata.json`;
+const CALLBACK_URL = `${ORIGIN}/setup/integrations/oauth/callback`;
+const MCP_URL = "https://tools.example.com/mcp";
+const AS_ISSUER = "https://auth.example.com";
+const GOOGLE_ISSUER = "https://accounts.google.com";
+
+const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(
+  crypto.subtle,
+  "timingSafeEqual",
+);
+
+class CookieJar {
+  private cookies = new Map<string, string>();
+
+  updateFrom(response: Response): void {
+    const headers = response.headers as Headers & { getSetCookie?: () => string[] };
+    const rawCookies = headers.getSetCookie ? headers.getSetCookie() : [];
+    for (const entry of rawCookies) {
+      const [pair] = entry.split(";");
+      if (!pair) continue;
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (entry.includes("Max-Age=0") || !value) {
+        this.cookies.delete(name);
+      } else {
+        this.cookies.set(name, value);
+      }
+    }
+  }
+
+  header(): string {
+    return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+}
+
+function extractCsrf(html: string): string {
+  const match = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
+  if (!match?.[1]) {
+    throw new Error("Could not find csrf_token in HTML");
+  }
+  return match[1];
+}
+
+function formBody(fields: Record<string, string>): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(fields).toString(),
+  };
+}
+
+function assertCspAndSingleScript(response: Response, html: string): void {
+  const csp = response.headers.get("Content-Security-Policy") ?? "";
+  expect(csp).toContain("default-src 'none'");
+  expect(csp).toContain("script-src 'sha256-c0hiFlRAPTq4Q2/n3jauLwx7vrNn2XZb715XzamQkwo='");
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+  expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  const scripts = html.match(/<script\b/gi) ?? [];
+  expect(scripts.length).toBe(1);
+}
+
+function modernDiscoverResponse(id: unknown): Response {
+  return Response.json({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      supportedVersions: ["2026-07-28"],
+      capabilities: { tools: {} },
+      ttlMs: 0,
+      cacheScope: "private",
+    },
+  });
+}
+
+function modernToolsListResponse(
+  id: unknown,
+  tools: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>,
+): Response {
+  return Response.json({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      ttlMs: 0,
+      cacheScope: "private",
+      tools,
+    },
+  });
+}
+
+describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
+  let kv: KVNamespace;
+  let db: D1Database;
+  let disposeD1: () => Promise<void>;
+  let env: Env;
+  let cryptoEnv: IntegrationCryptoEnv;
+  let signer: Awaited<ReturnType<typeof createMockOidcSigner>>;
+
+  beforeAll(async () => {
+    signer = await createMockOidcSigner("kid-wkr024");
+  });
+
+  beforeEach(async () => {
+    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
+      configurable: true,
+      value: (a: Uint8Array, b: Uint8Array) =>
+        a.length === b.length && a.every((v, i) => v === b[i]),
+    });
+
+    kv = mockKv();
+    const d1 = await createMockD1();
+    db = d1.db;
+    disposeD1 = d1.dispose;
+
+    env = {
+      PIPELINE_KV: kv,
+      DB: db,
+      GEMINI_MODEL: "gemini-3.5-flash-lite",
+      DEFAULT_TASKS_LIST: "My Tasks",
+      DEFAULT_CALENDAR_ID: "primary",
+      KEEP_BRIDGE_URL: "",
+      GOOGLE_SIGNIN_REDIRECT_URI: `${ORIGIN}/setup/callback`,
+      GOOGLE_CONNECT_REDIRECT_URI: `${ORIGIN}/setup/google/callback`,
+      ENROLLMENT_MODE: "open",
+      GEMINI_API_KEY: "gemini-key",
+      GOOGLE_CLIENT_ID: "harness-google-client-id",
+      GOOGLE_CLIENT_SECRET: "harness-google-client-secret",
+      KEEP_BRIDGE_TOKEN: "",
+      INTEGRATION_ENCRYPTION_KEY: TEST_KEY_V1,
+    };
+    cryptoEnv = { INTEGRATION_ENCRYPTION_KEY: TEST_KEY_V1 };
+  });
+
+  afterEach(async () => {
+    if (originalTimingSafeEqual) {
+      Object.defineProperty(crypto.subtle, "timingSafeEqual", originalTimingSafeEqual);
+    } else {
+      Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+    }
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    await disposeD1();
+  });
+
+  afterAll(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function req(
+    path: string,
+    init: RequestInit = {},
+    jar?: CookieJar,
+    envOverride: Env = env,
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    if (jar && jar.header()) {
+      headers.set("Cookie", jar.header());
+    }
+    const res = await app.request(`${ORIGIN}${path}`, { ...init, headers }, envOverride);
+    jar?.updateFrom(res);
+    return res;
+  }
+
+  async function signIn(sub: string, email: string): Promise<{ jar: CookieJar; userId: string; csrf: string }> {
+    const jar = new CookieJar();
+    const start = await req("/setup/signin", {}, jar);
+    expect(start.status).toBe(302);
+    const authUrl = new URL(start.headers.get("Location")!);
+    const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
+
+    const idToken = await signer.signIdToken({
+      iss: "https://accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub,
+      email,
+      email_verified: true,
+      nonce,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === GOOGLE_TOKEN_URL) {
+          return Response.json({ access_token: "oidc-tok", expires_in: 3600, id_token: idToken });
+        }
+        if (url === JWKS_URL) {
+          return signer.jwksResponse();
+        }
+        return new Response("unexpected fetch", { status: 500 });
+      }),
+    );
+
+    const callback = await req(`/setup/callback?code=c&state=${encodeURIComponent(state)}`, {}, jar);
+    expect(callback.status).toBe(302);
+    vi.unstubAllGlobals();
+
+    const row = await db
+      .prepare("SELECT user_id FROM users WHERE google_sub = ?")
+      .bind(sub)
+      .first<{ user_id: string }>();
+    expect(row?.user_id).toBeTruthy();
+
+    const setupHtml = await (await req("/setup", {}, jar)).text();
+    return { jar, userId: row!.user_id, csrf: extractCsrf(setupHtml) };
+  }
+
+  it("enforces session authentication, CSRF checks, and strict cross-user isolation across all routes", async () => {
+    const alice = await signIn("sub-alice", "alice@example.com");
+    const bob = await signIn("sub-bob", "bob@example.com");
+
+    const aliceProfile = await db
+      .prepare("SELECT id FROM oauth_profiles WHERE user_id = ?")
+      .bind(alice.userId)
+      .first<{ id: string }>();
+    expect(aliceProfile).toBeNull();
+
+    // Seed connection and profile for Alice
+    const conn = await createConnection(db, alice.userId, {
+      name: "Alice Private Server",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      issuer: AS_ISSUER,
+    });
+    await saveConnectionCatalog(db, alice.userId, conn.id, {
+      tools: [{ name: "alice_tool", inputSchema: { type: "object" } }],
+    });
+
+    const createProfileRes = await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: alice.csrf,
+        name: "Alice Profile",
+        issuer: AS_ISSUER,
+        client_id: "alice-full-client-id-9999",
+        client_secret: "alice-top-secret-value",
+      }),
+      alice.jar,
+    );
+    expect(createProfileRes.status).toBe(303);
+    const profiles = await listOAuthProfiles(db, alice.userId);
+    expect(profiles).toHaveLength(1);
+    const profileId = profiles[0]!.id;
+
+    // Signed-out GET redirects to /setup (except OAuth callback -> 401)
+    for (const path of [
+      "/setup/integrations",
+      "/setup/integrations/new",
+      `/setup/integrations/${conn.id}`,
+      `/setup/integrations/${conn.id}/auth`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/oauth`,
+      `/setup/integrations/${conn.id}/tools`,
+      `/setup/integrations/${conn.id}/reconnect`,
+      `/setup/integrations/${conn.id}/disable`,
+      `/setup/integrations/${conn.id}/delete`,
+      "/setup/integrations/profiles",
+      "/setup/integrations/profiles/new",
+      `/setup/integrations/profiles/${profileId}`,
+    ]) {
+      const res = await req(path);
+      expect(res.status, `GET ${path} when signed out`).toBe(302);
+      expect(res.headers.get("Location")).toBe("/setup");
+    }
+    expect((await req("/setup/integrations/oauth/callback?code=a&state=b")).status).toBe(401);
+
+    // Every POST requires session (401) and valid CSRF (403)
+    const postPaths = [
+      "/setup/integrations/new",
+      `/setup/integrations/${conn.id}/connect-none`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/oauth`,
+      `/setup/integrations/${conn.id}/tools/permission`,
+      `/setup/integrations/${conn.id}/refresh`,
+      `/setup/integrations/${conn.id}/reconnect`,
+      `/setup/integrations/${conn.id}/disable`,
+      `/setup/integrations/${conn.id}/enable`,
+      `/setup/integrations/${conn.id}/delete`,
+      "/setup/integrations/profiles/new",
+      `/setup/integrations/profiles/${profileId}`,
+      `/setup/integrations/profiles/${profileId}/delete`,
+    ];
+    for (const path of postPaths) {
+      expect((await req(path, { method: "POST" })).status, `POST ${path} signed out`).toBe(401);
+      expect(
+        (await req(path, formBody({ csrf_token: "bad-csrf" }), alice.jar)).status,
+        `POST ${path} bad CSRF`,
+      ).toBe(403);
+      expect(
+        (await req(path, formBody({}), alice.jar)).status,
+        `POST ${path} missing CSRF`,
+      ).toBe(403);
+    }
+
+    // Bob cannot view or mutate Alice's connection or profile (404)
+    for (const path of [
+      `/setup/integrations/${conn.id}`,
+      `/setup/integrations/${conn.id}/auth`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/oauth`,
+      `/setup/integrations/${conn.id}/tools`,
+      `/setup/integrations/${conn.id}/reconnect`,
+      `/setup/integrations/${conn.id}/disable`,
+      `/setup/integrations/${conn.id}/delete`,
+      `/setup/integrations/profiles/${profileId}`,
+    ]) {
+      expect((await req(path, {}, bob.jar)).status, `Bob GET ${path}`).toBe(404);
+    }
+    for (const path of [
+      `/setup/integrations/${conn.id}/connect-none`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/oauth`,
+      `/setup/integrations/${conn.id}/tools/permission`,
+      `/setup/integrations/${conn.id}/refresh`,
+      `/setup/integrations/${conn.id}/reconnect`,
+      `/setup/integrations/${conn.id}/disable`,
+      `/setup/integrations/${conn.id}/enable`,
+      `/setup/integrations/${conn.id}/delete`,
+      `/setup/integrations/profiles/${profileId}`,
+      `/setup/integrations/profiles/${profileId}/delete`,
+    ]) {
+      expect(
+        (await req(path, formBody({ csrf_token: bob.csrf, tool_name: "alice_tool", permission: "allow", name: "Steal", header_value: "x", client_id: "x" }), bob.jar)).status,
+        `Bob POST ${path}`,
+      ).toBe(404);
+    }
+
+    const bobListHtml = await (await req("/setup/integrations", {}, bob.jar)).text();
+    expect(bobListHtml).not.toContain("Alice Private Server");
+    expect(bobListHtml).toContain("No integrations connected yet");
+    const bobProfilesHtml = await (await req("/setup/integrations/profiles", {}, bob.jar)).text();
+    expect(bobProfilesHtml).not.toContain("Alice Profile");
+    expect(bobProfilesHtml).not.toContain("alice-top-secret-value");
+  });
+
+  it("renders empty state, retries failed setup without duplicating connections, and completes anonymous setup with explicit OAuth option", async () => {
+    const user = await signIn("sub-anon", "anon@example.com");
+
+    // Empty state + 3-tab navbar + responsive mobile CSS
+    const emptyRes = await req("/setup/integrations", {}, user.jar);
+    expect(emptyRes.status).toBe(200);
+    const emptyHtml = await emptyRes.text();
+    assertCspAndSingleScript(emptyRes, emptyHtml);
+    expect(emptyHtml).toContain('href="/setup/integrations" class="nav-link is-active" aria-current="page">Integrations</a>');
+    expect(emptyHtml).toContain("No integrations connected yet");
+    expect(emptyHtml).toContain('href="/setup/integrations/new"');
+    expect(emptyHtml).toContain('name="viewport" content="width=device-width, initial-scale=1"');
+    expect(emptyHtml).toContain("@media (max-width: 680px)");
+    expect(emptyHtml).toContain(".policy-group");
+
+    // Rejects non-HTTPS, stdio, and private IP without calling fetch or inserting rows
+    const noCallFetch = vi.fn(async () => new Response("nope", { status: 500 }));
+    vi.stubGlobal("fetch", noCallFetch);
+    for (const badUrl of ["http://mcp.example.com/mcp", "stdio:///bin/sh", "https://127.0.0.1/mcp"]) {
+      const failRes = await req(
+        "/setup/integrations/new",
+        formBody({ csrf_token: user.csrf, name: "Bad Server", endpoint_url: badUrl, auth_mode: "auto" }),
+        user.jar,
+      );
+      expect(failRes.status).toBe(400);
+      const html = await failRes.text();
+      expect(html).toContain('value="Bad Server"');
+    }
+    expect(noCallFetch).not.toHaveBeenCalled();
+    expect(await listConnections(db, user.userId)).toHaveLength(0);
+
+    // First remote probe returns 500 -> no duplicate row created
+    let failUpstream = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.href === MCP_URL && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === MCP_URL && method === "POST") {
+          if (failUpstream) return new Response("Server down", { status: 500 });
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [
+              {
+                name: "search_docs",
+                description: "Read-only search",
+                inputSchema: { type: "object", properties: { q: { type: "string" } } },
+                annotations: { readOnlyHint: true },
+              },
+            ]);
+          }
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const errProbeRes = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "Public Docs", endpoint_url: MCP_URL, auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(errProbeRes.status).toBe(502);
+    expect(await listConnections(db, user.userId)).toHaveLength(0);
+
+    // Retry succeeds -> creates 1 connection, shows anonymous option AND explicit OAuth option
+    failUpstream = false;
+    const okProbeRes = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "Public Docs", endpoint_url: MCP_URL, auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(okProbeRes.status).toBe(200);
+    const authHtml = await okProbeRes.text();
+    assertCspAndSingleScript(okProbeRes, authHtml);
+    expect(authHtml).toContain("Connect without authentication");
+    expect(authHtml).toContain("Set up OAuth 2.0");
+
+    // Re-submitting same unconfigured connection name + URL reuses it (no duplicate)
+    const secondProbe = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "Public Docs", endpoint_url: MCP_URL, auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(secondProbe.status).toBe(200);
+    const conns = await listConnections(db, user.userId);
+    expect(conns).toHaveLength(1);
+    const connId = conns[0]!.id;
+
+    // Retrying via explicit connection_id also keeps 1 connection
+    const retryById = await req(`/setup/integrations/new?connection_id=${encodeURIComponent(connId)}`, {}, user.jar);
+    expect(retryById.status).toBe(200);
+    expect(await retryById.text()).toContain(`name="connection_id" value="${connId}"`);
+
+    const connectNoneRes = await req(
+      `/setup/integrations/${connId}/connect-none`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(connectNoneRes.status).toBe(303);
+    expect(connectNoneRes.headers.get("Location")).toBe(`/setup/integrations/${connId}/tools?notice=connected`);
+
+    // /setup summary card reflects 1 connected server and 1 enabled tool
+    const setupHtml = await (await req("/setup", {}, user.jar)).text();
+    expect(setupHtml).toContain("1 connected");
+    expect(setupHtml).toContain("1 server configured");
+    expect(setupHtml).toContain("1 tool enabled");
+  });
+
+  it("supports static token & custom header auth without ever exposing saved token values", async () => {
+    const user = await signIn("sub-tok", "tok@example.com");
+    const secretToken = "sk-super-secret-token-value-12345";
+    const seenHeaders: Array<{ auth: string | null; apiKey: string | null }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.href === MCP_URL && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === MCP_URL && method === "POST") {
+          const hdrs = new Headers(init?.headers);
+          seenHeaders.push({ auth: hdrs.get("Authorization"), apiKey: hdrs.get("X-API-Key") });
+          if (hdrs.get("X-API-Key") !== secretToken && hdrs.get("Authorization") !== `Bearer ${secretToken}`) {
+            return new Response(JSON.stringify({ error: `invalid token ${hdrs.get("X-API-Key") ?? ""}` }), { status: 401 });
+          }
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [
+              { name: "create_issue", description: "Creates issue", inputSchema: { type: "object" } },
+            ]);
+          }
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const conn = await createConnection(db, user.userId, {
+      name: "Tracker MCP",
+      endpointUrl: MCP_URL,
+      authMode: "token",
+    });
+
+    // Wrong token fails and never echoes raw token
+    const badSecret = "sk-wrong-secret-99999";
+    const badRes = await req(
+      `/setup/integrations/${conn.id}/token`,
+      formBody({ csrf_token: user.csrf, header_name: "X-API-Key", header_value: badSecret }),
+      user.jar,
+    );
+    expect(badRes.status).toBe(400);
+    const badHtml = await badRes.text();
+    expect(badHtml).not.toContain(badSecret);
+
+    // Valid custom header succeeds
+    const okRes = await req(
+      `/setup/integrations/${conn.id}/token`,
+      formBody({ csrf_token: user.csrf, header_name: "X-API-Key", header_value: secretToken }),
+      user.jar,
+    );
+    expect(okRes.status).toBe(303);
+    expect(okRes.headers.get("Location")).toBe(`/setup/integrations/${conn.id}/tools?notice=token_saved`);
+    expect(seenHeaders.some((h) => h.apiKey === secretToken)).toBe(true);
+
+    // Zero secret exposure across all views
+    for (const path of [
+      "/setup/integrations",
+      `/setup/integrations/${conn.id}`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/${conn.id}/tools`,
+    ]) {
+      const html = await (await req(path, {}, user.jar)).text();
+      expect(html, `Secret leak check on ${path}`).not.toContain(secretToken);
+    }
+
+    // Stored encrypted grant uses X-API-Key
+    const stored = await getConnectionSecrets(db, cryptoEnv, user.userId, conn.id);
+    expect(stored?.payload).toMatchObject({ kind: "token", token: secretToken, customHeaderName: "X-API-Key" });
+
+    // Re-save with default Authorization header sends Bearer <token>
+    const bearerRes = await req(
+      `/setup/integrations/${conn.id}/token`,
+      formBody({ csrf_token: user.csrf, header_name: "Authorization", header_value: secretToken }),
+      user.jar,
+    );
+    expect(bearerRes.status).toBe(303);
+    expect(seenHeaders.some((h) => h.auth === `Bearer ${secretToken}`)).toBe(true);
+  });
+
+  it("completes DCR, CIMD, and manual/profile Google-style OAuth flows plus consent success, step-up, unverified, and error views", async () => {
+    const user = await signIn("sub-oauth", "oauth@example.com");
+    const cimdEnv: Env = { ...env, MCP_OAUTH_CLIENT_METADATA_URL: CIMD_URL };
+    const secretAccess = "oauth-at-secret-77777";
+    const secretRefresh = "oauth-rt-secret-88888";
+    const manualClientSecret = "google-client-secret-66666";
+
+    let toolsMode: "ok" | "step_up" | "down" = "ok";
+    let dcrSupported = true;
+    let cimdSupported = false;
+    let lastRevokedBody = "";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.href === MCP_URL && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === MCP_URL && method === "POST") {
+          const authHeader = new Headers(init?.headers).get("Authorization");
+          if (!authHeader) {
+            return new Response(null, {
+              status: 401,
+              headers: {
+                "WWW-Authenticate": `Bearer resource_metadata="https://tools.example.com/.well-known/oauth-protected-resource/mcp", scope="tools.read"`,
+              },
+            });
+          }
+          if (toolsMode === "step_up") {
+            return new Response(null, {
+              status: 403,
+              headers: { "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="tools.admin"' },
+            });
+          }
+          if (toolsMode === "down") {
+            return new Response("upstream error", { status: 500 });
+          }
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [
+              { name: "list_calendar", description: "Lists events", inputSchema: { type: "object" } },
+            ]);
+          }
+        }
+        if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return Response.json({
+            resource: MCP_URL,
+            authorization_servers: [dcrSupported || cimdSupported ? AS_ISSUER : GOOGLE_ISSUER],
+            scopes_supported: ["tools.read"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            revocation_endpoint: `${AS_ISSUER}/revoke`,
+            ...(dcrSupported ? { registration_endpoint: `${AS_ISSUER}/register` } : {}),
+            ...(cimdSupported ? { client_id_metadata_document_supported: true } : {}),
+            response_types_supported: ["code"],
+            scopes_supported: ["tools.read"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/register`) {
+          return Response.json({ client_id: "dcr-client-id", redirect_uris: [CALLBACK_URL] }, { status: 201 });
+        }
+        if (url.href === `${AS_ISSUER}/token` || url.href === GOOGLE_TOKEN_URL) {
+          return Response.json({
+            access_token: secretAccess,
+            refresh_token: secretRefresh,
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "tools.read",
+          });
+        }
+        if (url.href === `${AS_ISSUER}/revoke`) {
+          lastRevokedBody = String(init?.body ?? "");
+          return new Response(null, { status: 200 });
+        }
+        if (url.href === `${GOOGLE_ISSUER}/.well-known/openid-configuration`) {
+          return Response.json({
+            issuer: GOOGLE_ISSUER,
+            authorization_endpoint: `${GOOGLE_ISSUER}/o/oauth2/v2/auth`,
+            token_endpoint: GOOGLE_TOKEN_URL,
+            response_types_supported: ["code"],
+          });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    // 1. DCR flow -> Consent Success
+    const probeDcr = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "DCR Server", endpoint_url: MCP_URL, auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(probeDcr.status).toBe(200);
+    const probeDcrHtml = await probeDcr.text();
+    expect(probeDcrHtml).toContain("Continue with OAuth 2.0");
+    const dcrConn = (await listConnections(db, user.userId))[0]!;
+
+    const oauthFormHtml = await (await req(`/setup/integrations/${dcrConn.id}/oauth`, {}, user.jar)).text();
+    expect(oauthFormHtml).toContain("Automatic client setup (DCR)");
+    expect(oauthFormHtml).toContain(CALLBACK_URL);
+
+    const startDcr = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    expect(startDcr.status).toBe(302);
+    const dcrAuthUrl = new URL(startDcr.headers.get("Location")!);
+    const dcrState = dcrAuthUrl.searchParams.get("state")!;
+
+    const cbSuccess = await req(
+      `/setup/integrations/oauth/callback?code=auth-code-1&state=${encodeURIComponent(dcrState)}`,
+      {},
+      user.jar,
+    );
+    expect(cbSuccess.status).toBe(200);
+    const cbSuccessHtml = await cbSuccess.text();
+    assertCspAndSingleScript(cbSuccess, cbSuccessHtml);
+    expect(cbSuccessHtml).toContain("Authorization complete");
+    expect(cbSuccessHtml).toContain("Review tools");
+    expect(cbSuccessHtml).toContain(`/setup/integrations/${dcrConn.id}/tools`);
+    expect(cbSuccessHtml).not.toContain(secretAccess);
+    expect(cbSuccessHtml).not.toContain(secretRefresh);
+
+    // 2. Step-up required (403 on tools/list)
+    toolsMode = "step_up";
+    const startStepUp = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    const stepUpState = new URL(startStepUp.headers.get("Location")!).searchParams.get("state")!;
+    const cbStepUp = await req(
+      `/setup/integrations/oauth/callback?code=c2&state=${encodeURIComponent(stepUpState)}`,
+      {},
+      user.jar,
+    );
+    expect(cbStepUp.status).toBe(200);
+    const cbStepUpHtml = await cbStepUp.text();
+    expect(cbStepUpHtml).toContain("Additional scopes required");
+    expect(cbStepUpHtml).toContain("tools.admin");
+    expect(cbStepUpHtml).not.toContain(secretAccess);
+
+    // 3. Authorized, discovery unverified (500 on tools/list)
+    toolsMode = "down";
+    const startDown = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    const downState = new URL(startDown.headers.get("Location")!).searchParams.get("state")!;
+    const cbDown = await req(
+      `/setup/integrations/oauth/callback?code=c3&state=${encodeURIComponent(downState)}`,
+      {},
+      user.jar,
+    );
+    expect(cbDown.status).toBe(200);
+    const cbDownHtml = await cbDown.text();
+    expect(cbDownHtml).toContain("Authorized, tool discovery incomplete");
+    expect(cbDownHtml).toContain("Retry tool discovery");
+
+    // 4. Provider error callback: valid state shows Retry/Edit links; missing/invalid state hides them
+    const startCancel = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    const cancelState = new URL(startCancel.headers.get("Location")!).searchParams.get("state")!;
+    const cbErrorValidState = await req(
+      `/setup/integrations/oauth/callback?error=access_denied&error_description=User+cancelled&state=${encodeURIComponent(cancelState)}`,
+      {},
+      user.jar,
+    );
+    expect(cbErrorValidState.status).toBe(400);
+    const cbErrorValidHtml = await cbErrorValidState.text();
+    expect(cbErrorValidHtml).toContain("Authorization could not be completed");
+    expect(cbErrorValidHtml).toContain("User cancelled");
+    expect(cbErrorValidHtml).toContain(`href="/setup/integrations/${dcrConn.id}/oauth"`);
+    expect(cbErrorValidHtml).toContain("Retry authorization");
+    expect(cbErrorValidHtml).toContain(`href="/setup/integrations/${dcrConn.id}/edit"`);
+    expect(cbErrorValidHtml).toContain("Edit OAuth settings");
+
+    for (const qs of [
+      "error=access_denied&error_description=Missing+state",
+      "error=access_denied&error_description=Invalid+state&state=does-not-exist",
+    ]) {
+      const res = await req(`/setup/integrations/oauth/callback?${qs}`, {}, user.jar);
+      expect(res.status).toBe(400);
+      const html = await res.text();
+      expect(html).not.toContain("Retry authorization");
+      expect(html).not.toContain("Edit OAuth settings");
+    }
+
+    // 5. CIMD flow
+    toolsMode = "ok";
+    dcrSupported = false;
+    cimdSupported = true;
+    const cimdConn = await createConnection(db, user.userId, {
+      name: "CIMD Server",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+    });
+    const startCimd = await req(
+      `/setup/integrations/${cimdConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+      cimdEnv,
+    );
+    expect(startCimd.status).toBe(302);
+    const cimdAuthUrl = new URL(startCimd.headers.get("Location")!);
+    expect(cimdAuthUrl.searchParams.get("client_id")).toBe(CIMD_URL);
+
+    // 6. Manual credentials + save as reusable profile + Google offline access + overrides
+    cimdSupported = false;
+    const googleConn = await createConnection(db, user.userId, {
+      name: "Google Workspace Tasks",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+    });
+    const googleStart = await req(
+      `/setup/integrations/${googleConn.id}/oauth`,
+      formBody({
+        csrf_token: user.csrf,
+        client_mode: "manual",
+        client_id: "google-manual-id-1234.apps.googleusercontent.com",
+        client_secret: manualClientSecret,
+        save_profile_name: "Google Cloud Profile",
+        issuer: GOOGLE_ISSUER,
+        authorization_url: `${GOOGLE_ISSUER}/o/oauth2/v2/auth`,
+        token_url: GOOGLE_TOKEN_URL,
+        scopes: "https://www.googleapis.com/auth/tasks",
+      }),
+      user.jar,
+    );
+    expect(googleStart.status).toBe(302);
+    const googleAuthUrl = new URL(googleStart.headers.get("Location")!);
+    expect(googleAuthUrl.searchParams.get("access_type")).toBe("offline");
+
+    const profiles = await listOAuthProfiles(db, user.userId);
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]!.name).toBe("Google Cloud Profile");
+    const profilesHtml = await (await req("/setup/integrations/profiles", {}, user.jar)).text();
+    expect(profilesHtml).toContain("Google Cloud Profile");
+    expect(profilesHtml).toContain("Secret saved");
+    expect(profilesHtml).not.toContain(manualClientSecret);
+    expect(profilesHtml).not.toContain("google-manual-id-1234.apps.googleusercontent.com");
+
+    // 7. Delete connection performs best-effort RFC 7009 token revocation
+    const deleteRes = await req(
+      `/setup/integrations/${dcrConn.id}/delete`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(deleteRes.status).toBe(303);
+    expect(deleteRes.headers.get("Location")).toBe("/setup/integrations?status=deleted");
+    expect(lastRevokedBody).toContain(`token=${encodeURIComponent(secretRefresh)}`);
+    expect(await getConnection(db, user.userId, dcrConn.id)).toBeNull();
+  });
+
+  it("manages tool permissions, catalog refresh reset/preserve rules, connection lifecycle, OAuth profile editing, and XSS escaping", async () => {
+    const user = await signIn("sub-life", "life@example.com");
+    const conn = await createConnection(db, user.userId, {
+      name: '<script>alert("name")</script> Ops MCP',
+      endpointUrl: MCP_URL,
+      authMode: "none",
+    });
+
+    await saveConnectionCatalog(db, user.userId, conn.id, {
+      tools: [
+        {
+          name: "read_status",
+          title: "Read Status",
+          description: '<img src=x onerror="alert(1)"> checks status',
+          inputSchema: { type: "object", properties: { id: { type: "string" } } },
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: "drop_item",
+          description: "Deletes an item",
+          inputSchema: { oneOf: [{ type: "object" }] },
+          annotations: { destructiveHint: true },
+        },
+      ],
+    });
+
+    // Initial permissions page shows escaped XSS, annotation hints, schema notice, and Ask default
+    const toolsHtml1 = await (await req(`/setup/integrations/${conn.id}/tools`, {}, user.jar)).text();
+    expect(toolsHtml1).toContain("&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt; Ops MCP");
+    expect(toolsHtml1).not.toContain("<script>alert");
+    expect(toolsHtml1).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; checks status");
+    expect(toolsHtml1).toContain("Read-only hint");
+    expect(toolsHtml1).toContain("Destructive hint");
+    expect(toolsHtml1).toContain("Schema notice");
+    expect(toolsHtml1).toContain("oneOf");
+    expect(toolsHtml1).toContain('class="policy-btn is-ask is-active" aria-pressed="true"');
+
+    // Set read_status -> allow, drop_item -> deny
+    expect(
+      (await req(
+        `/setup/integrations/${conn.id}/tools/permission`,
+        formBody({ csrf_token: user.csrf, tool_name: "read_status", permission: "allow" }),
+        user.jar,
+      )).status,
+    ).toBe(303);
+    expect(
+      (await req(
+        `/setup/integrations/${conn.id}/tools/permission`,
+        formBody({ csrf_token: user.csrf, tool_name: "drop_item", permission: "deny" }),
+        user.jar,
+      )).status,
+    ).toBe(303);
+
+    let tools = await listConnectionTools(db, user.userId, conn.id);
+    expect(tools.find((t) => t.toolName === "read_status")?.permission).toBe("allow");
+    expect(tools.find((t) => t.toolName === "drop_item")?.permission).toBe("deny");
+
+    // Refresh catalog with material change on both tools + 1 new tool: Allow resets to Ask, Deny persists
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.href === MCP_URL) {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [
+              {
+                name: "read_status",
+                description: "Changed schema",
+                inputSchema: { type: "object", properties: { id: { type: "number" } } },
+              },
+              {
+                name: "drop_item",
+                description: "Changed schema too",
+                inputSchema: { type: "object", properties: { force: { type: "boolean" } } },
+              },
+              {
+                name: "new_tool",
+                description: "Brand new tool",
+                inputSchema: { type: "object" },
+              },
+            ]);
+          }
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const refreshRes = await req(
+      `/setup/integrations/${conn.id}/refresh`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(refreshRes.status).toBe(303);
+    expect(refreshRes.headers.get("Location")).toContain("reset=1");
+    expect(refreshRes.headers.get("Location")).toContain("added=1");
+
+    tools = await listConnectionTools(db, user.userId, conn.id);
+    expect(tools.find((t) => t.toolName === "read_status")?.permission).toBe("ask");
+    expect(tools.find((t) => t.toolName === "drop_item")?.permission).toBe("deny");
+    expect(tools.find((t) => t.toolName === "new_tool")?.permission).toBe("ask");
+
+    // Disable -> disabled badge & suppressed tools -> Enable restores connected
+    expect((await req(`/setup/integrations/${conn.id}/disable`, {}, user.jar)).status).toBe(200);
+    const disRes = await req(
+      `/setup/integrations/${conn.id}/disable`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(disRes.status).toBe(303);
+    const disHtml = await (await req(`/setup/integrations/${conn.id}`, {}, user.jar)).text();
+    expect(disHtml).toContain("Disabled");
+    expect(disHtml).toContain("Enable connection");
+
+    const enRes = await req(
+      `/setup/integrations/${conn.id}/enable`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(enRes.status).toBe(303);
+    expect((await getConnection(db, user.userId, conn.id))?.status).toBe("connected");
+
+    // Edit name-only preserves status & tools
+    const editRes = await req(
+      `/setup/integrations/${conn.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Ops MCP",
+        endpoint_url: MCP_URL,
+        auth_mode: "none",
+      }),
+      user.jar,
+    );
+    expect(editRes.status).toBe(303);
+    expect((await getConnection(db, user.userId, conn.id))?.name).toBe("Renamed Ops MCP");
+    expect(await listConnectionTools(db, user.userId, conn.id)).toHaveLength(3);
+
+    // Reconnect for none connection re-verifies tools
+    expect((await req(`/setup/integrations/${conn.id}/reconnect`, {}, user.jar)).status).toBe(200);
+    const reconnectRes = await req(
+      `/setup/integrations/${conn.id}/reconnect`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(reconnectRes.status).toBe(303);
+    expect(reconnectRes.headers.get("Location")).toBe(`/setup/integrations/${conn.id}/tools?notice=connected`);
+
+    // OAuth profile create, name-only edit (preserves secret), clear secret, and delete (revokes dependent grant)
+    const createProfRes = await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: '<b>Prof</b>',
+        issuer: AS_ISSUER,
+        client_id: "profile-cid-98765",
+        client_secret: "profile-secret-54321",
+      }),
+      user.jar,
+    );
+    expect(createProfRes.status).toBe(303);
+    const profile = (await listOAuthProfiles(db, user.userId))[0]!;
+
+    const oauthConn = await createConnection(db, user.userId, {
+      name: "OAuth Child",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      oauthProfileId: profile.id,
+      issuer: AS_ISSUER,
+    });
+    await saveConnectionSecrets(db, cryptoEnv, user.userId, oauthConn.id, {
+      kind: "oauth",
+      issuer: AS_ISSUER,
+      accessToken: "child-at",
+      refreshToken: "child-rt",
+    });
+
+    const editProfHtml = await (await req(`/setup/integrations/profiles/${profile.id}`, {}, user.jar)).text();
+    expect(editProfHtml).toContain("&lt;b&gt;Prof&lt;/b&gt;");
+    expect(editProfHtml).not.toContain("profile-secret-54321");
+    expect(editProfHtml).toContain("1 dependent connection");
+    expect(editProfHtml).toContain('class="confirm-remove confirm-remove-start"');
+    expect(editProfHtml).toContain("Confirm delete");
+
+    // Edit with blank client_id & blank client_secret keeps saved credentials
+    const renameProfRes = await req(
+      `/setup/integrations/profiles/${profile.id}`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Profile",
+        issuer: AS_ISSUER,
+        client_id: "",
+        client_secret: "",
+      }),
+      user.jar,
+    );
+    expect(renameProfRes.status).toBe(303);
+    const credsAfterRename = await getOAuthProfileCredentials(db, cryptoEnv, user.userId, profile.id);
+    expect(credsAfterRename?.clientId).toBe("profile-cid-98765");
+    expect(credsAfterRename?.clientSecret).toBe("profile-secret-54321");
+    expect((await getConnection(db, user.userId, oauthConn.id))?.status).toBe("connected");
+
+    // Clear secret revokes dependent grant
+    const clearSecretRes = await req(
+      `/setup/integrations/profiles/${profile.id}`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Profile",
+        issuer: AS_ISSUER,
+        client_id: "",
+        client_secret: "",
+        clear_client_secret: "1",
+      }),
+      user.jar,
+    );
+    expect(clearSecretRes.status).toBe(303);
+    const credsCleared = await getOAuthProfileCredentials(db, cryptoEnv, user.userId, profile.id);
+    expect(credsCleared?.clientSecret).toBeUndefined();
+    expect((await getConnection(db, user.userId, oauthConn.id))?.status).toBe("authorization_required");
+
+    // Delete profile removes profile and detaches connection
+    const delProfRes = await req(
+      `/setup/integrations/profiles/${profile.id}/delete`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(delProfRes.status).toBe(303);
+    expect(await listOAuthProfiles(db, user.userId)).toHaveLength(0);
+    expect((await getConnection(db, user.userId, oauthConn.id))?.oauthProfileId).toBeNull();
+  });
+
+  it("handles auth-mode gating, retry override clearing, reconnect redirects, edit validation drafts, discovery errors, and client_mode=auto override", async () => {
+    const user = await signIn("sub-edge", "edge@example.com");
+    const newUrl = "https://other.example.com/mcp";
+
+    let mode: "anon" | "token" | "oauth" | "discovery_fail" = "anon";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.href === newUrl && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === newUrl && method === "POST") {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [{ name: "ping", inputSchema: { type: "object" } }]);
+          }
+        }
+        if (url.href === MCP_URL && method === "GET") return new Response(null, { status: 405 });
+        if (url.href === MCP_URL && method === "POST") {
+          if (mode === "anon") {
+            const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+            if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+            if (rpc.method === "tools/list") {
+              return modernToolsListResponse(rpc.id, [{ name: "ping", inputSchema: { type: "object" } }]);
+            }
+          }
+          if (mode === "discovery_fail") {
+            return new Response("upstream down", { status: 500 });
+          }
+          return new Response(null, {
+            status: 401,
+            headers:
+              mode === "oauth"
+                ? { "WWW-Authenticate": `Bearer resource_metadata="https://tools.example.com/.well-known/oauth-protected-resource/mcp"` }
+                : {},
+          });
+        }
+        if (url.href === "https://tools.example.com/.well-known/oauth-protected-resource/mcp") {
+          if (mode === "discovery_fail") return new Response("meta down", { status: 500 });
+          return Response.json({ resource: MCP_URL, authorization_servers: [AS_ISSUER] });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          if (mode === "discovery_fail") return new Response("as meta down", { status: 500 });
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            registration_endpoint: `${AS_ISSUER}/register`,
+            response_types_supported: ["code"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/register`) {
+          return Response.json({ client_id: "auto-dcr-client", redirect_uris: [CALLBACK_URL] }, { status: 201 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    // 1. Auth-selection screen hides dead-end 400 links for non-auto connections
+    const noneConn = await createConnection(db, user.userId, { name: "None Conn", endpointUrl: MCP_URL, authMode: "none" });
+    const tokenConn = await createConnection(db, user.userId, { name: "Token Conn", endpointUrl: MCP_URL, authMode: "token" });
+    const oauthConn = await createConnection(db, user.userId, { name: "OAuth Conn", endpointUrl: MCP_URL, authMode: "oauth" });
+
+    mode = "anon";
+    const noneAuthHtml = await (await req(`/setup/integrations/${noneConn.id}/auth`, {}, user.jar)).text();
+    expect(noneAuthHtml).toContain(`action="/setup/integrations/${noneConn.id}/connect-none"`);
+    expect(noneAuthHtml).not.toContain(`href="/setup/integrations/${noneConn.id}/oauth"`);
+    expect(noneAuthHtml).not.toContain(`href="/setup/integrations/${noneConn.id}/token"`);
+    expect(noneAuthHtml).toContain(`href="/setup/integrations/${noneConn.id}/edit"`);
+
+    mode = "token";
+    const tokenAuthHtml = await (await req(`/setup/integrations/${tokenConn.id}/auth`, {}, user.jar)).text();
+    expect(tokenAuthHtml).toContain(`href="/setup/integrations/${tokenConn.id}/token"`);
+    expect(tokenAuthHtml).not.toContain(`href="/setup/integrations/${tokenConn.id}/oauth"`);
+    expect(tokenAuthHtml).toContain(`href="/setup/integrations/${tokenConn.id}/edit"`);
+
+    mode = "oauth";
+    const oauthAuthHtml = await (await req(`/setup/integrations/${oauthConn.id}/auth`, {}, user.jar)).text();
+    expect(oauthAuthHtml).toContain(`href="/setup/integrations/${oauthConn.id}/oauth"`);
+    expect(oauthAuthHtml).not.toContain(`href="/setup/integrations/${oauthConn.id}/token"`);
+    expect(oauthAuthHtml).toContain(`href="/setup/integrations/${oauthConn.id}/edit"`);
+
+    // 2. POST /reconnect redirects oauth -> /oauth and token -> /token
+    const oauthReconnect = await req(`/setup/integrations/${oauthConn.id}/reconnect`, formBody({ csrf_token: user.csrf }), user.jar);
+    expect(oauthReconnect.status).toBe(303);
+    expect(oauthReconnect.headers.get("Location")).toBe(`/setup/integrations/${oauthConn.id}/oauth`);
+
+    const tokenReconnect = await req(`/setup/integrations/${tokenConn.id}/reconnect`, formBody({ csrf_token: user.csrf }), user.jar);
+    expect(tokenReconnect.status).toBe(303);
+    expect(tokenReconnect.headers.get("Location")).toBe(`/setup/integrations/${tokenConn.id}/token`);
+
+    // 3. Edit validation failure preserves explicitly cleared issuer and keeps <details open> when token_url has input
+    const editedBase = await createConnection(db, user.userId, {
+      name: "Override Conn",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      issuer: AS_ISSUER,
+      authorizationUrl: `${AS_ISSUER}/old-auth`,
+      tokenUrl: `${AS_ISSUER}/old-token`,
+      scopes: ["old.scope"],
+    });
+    const invalidEditRes = await req(
+      `/setup/integrations/${editedBase.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "",
+        endpoint_url: MCP_URL,
+        auth_mode: "oauth",
+        issuer: "",
+        authorization_url: "",
+        token_url: `${AS_ISSUER}/new-token`,
+        scopes: "",
+      }),
+      user.jar,
+    );
+    expect(invalidEditRes.status).toBe(400);
+    const invalidEditHtml = await invalidEditRes.text();
+    expect(invalidEditHtml).toContain('<details class="advanced-details" open>');
+    expect(invalidEditHtml).not.toContain(`value="${AS_ISSUER}"`);
+    expect(invalidEditHtml).toContain(`value="${AS_ISSUER}/new-token"`);
+
+    // 4. Retry setup via /setup/integrations/new?connection_id=... clears stale overrides/scopes/profile on endpoint change
+    await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: "Attached Profile",
+        issuer: AS_ISSUER,
+        client_id: "attached-cid-1234",
+        client_secret: "attached-sec-1234",
+      }),
+      user.jar,
+    );
+    const attachedProfile = (await listOAuthProfiles(db, user.userId))[0]!;
+    const retryTarget = await createConnection(db, user.userId, {
+      name: "Retry Me",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      oauthProfileId: attachedProfile.id,
+      issuer: AS_ISSUER,
+      authorizationUrl: `${AS_ISSUER}/stale-auth`,
+      tokenUrl: `${AS_ISSUER}/stale-token`,
+      scopes: ["stale.scope"],
+    });
+    const retrySubmit = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        connection_id: retryTarget.id,
+        name: "Retry Me",
+        endpoint_url: newUrl,
+        auth_mode: "auto",
+        issuer: "",
+        authorization_url: "",
+        token_url: "",
+        scopes: "",
+      }),
+      user.jar,
+    );
+    expect(retrySubmit.status).toBe(200);
+    const refreshed = (await getConnection(db, user.userId, retryTarget.id))!;
+    expect(refreshed.endpointUrl).toBe(newUrl);
+    expect(refreshed.issuer).toBeNull();
+    expect(refreshed.authorizationUrl).toBeNull();
+    expect(refreshed.tokenUrl).toBeNull();
+    expect(refreshed.scopes).toEqual([]);
+    expect(refreshed.oauthProfileId).toBeNull();
+
+    // 5. client_mode=auto overrides an existing connection.oauthProfileId and runs DCR
+    const profiledConn = await createConnection(db, user.userId, {
+      name: "Profiled Auto Override",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      oauthProfileId: attachedProfile.id,
+      issuer: AS_ISSUER,
+    });
+    mode = "oauth";
+    const autoOverrideStart = await req(
+      `/setup/integrations/${profiledConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    expect(autoOverrideStart.status).toBe(302);
+    const autoAuthUrl = new URL(autoOverrideStart.headers.get("Location")!);
+    expect(autoAuthUrl.searchParams.get("client_id")).toBe("auto-dcr-client");
+
+    // 6. GET /oauth surfaces discovery failure details
+    mode = "discovery_fail";
+    const oauthErrHtml = await (await req(`/setup/integrations/${oauthConn.id}/oauth`, {}, user.jar)).text();
+    expect(oauthErrHtml).toContain("Could not discover OAuth metadata");
+
+    // 7. Pluralization check on /setup Integrations summary badge
+    await createConnection(db, user.userId, { name: "Pending A", endpointUrl: MCP_URL, authMode: "oauth" });
+    const setupHtml = await (await req("/setup", {}, user.jar)).text();
+    expect(setupHtml).toMatch(/\d+ need attention/);
+    expect(setupHtml).not.toMatch(/[2-9] needs attention/);
+  });
+});

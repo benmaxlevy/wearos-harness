@@ -1,6 +1,6 @@
 import { SHARED_STYLES } from "./styles";
 
-export type ActiveNavTab = "setup" | "history" | "none";
+export type ActiveNavTab = "setup" | "history" | "integrations" | "none";
 
 export type PageNavContext =
   | { signedIn: false }
@@ -53,6 +53,7 @@ function renderTopBar(nav: PageNavContext): string {
 
   const setupActive = nav.activeTab === "setup";
   const historyActive = nav.activeTab === "history";
+  const integrationsActive = nav.activeTab === "integrations";
   const titleAttr = nav.userTitle ? ` title="${escapeHtml(nav.userTitle)}"` : "";
 
   return `<header class="topbar">
@@ -62,6 +63,7 @@ function renderTopBar(nav: PageNavContext): string {
         <nav class="topnav" aria-label="Setup navigation">
           <a href="/setup" class="nav-link${setupActive ? " is-active" : ""}"${setupActive ? ' aria-current="page"' : ""}>Setup</a>
           <a href="/setup/history" class="nav-link${historyActive ? " is-active" : ""}"${historyActive ? ' aria-current="page"' : ""}>History</a>
+          <a href="/setup/integrations" class="nav-link${integrationsActive ? " is-active" : ""}"${integrationsActive ? ' aria-current="page"' : ""}>Integrations</a>
         </nav>
       </div>
       <div class="topbar-right">

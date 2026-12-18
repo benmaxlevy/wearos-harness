@@ -1,14 +1,24 @@
+import type { IntegrationSummaryCounts } from "../types/integrations";
 import type { SetupDeviceView, SetupPageViewModel } from "../types/setup";
-import { escapeHtml, formatTimestampHtml, renderPageShell, type PageNavContext } from "./layout";
+import {
+  escapeHtml,
+  formatTimestampHtml,
+  renderPageShell,
+  type ActiveNavTab,
+  type PageNavContext,
+} from "./layout";
 
-function renderStatusBadge(connected: boolean, wasPreviouslyConnected: boolean): string {
-  if (connected) {
-    return '<span class="badge badge-ok">Connected</span>';
+function renderIntegrationsSummaryBadge(summary: IntegrationSummaryCounts): string {
+  if (summary.total === 0) {
+    return '<span class="badge badge-muted">None configured</span>';
   }
-  if (wasPreviouslyConnected) {
-    return '<span class="badge badge-warn">Reconnect needed</span>';
+  if (summary.attention > 0) {
+    return `<span class="badge badge-warn">${summary.attention} ${summary.attention === 1 ? "needs" : "need"} attention</span>`;
   }
-  return '<span class="badge badge-muted">Not connected</span>';
+  if (summary.connected > 0) {
+    return `<span class="badge badge-ok">${summary.connected} connected</span>`;
+  }
+  return `<span class="badge badge-muted">${summary.disabled} disabled</span>`;
 }
 
 function renderDeviceBadge(device: SetupDeviceView): string {
@@ -83,7 +93,7 @@ function renderDevicesCard(devices: SetupDeviceView[], csrfToken: string): strin
 /** Builds the navbar user context from a signed-in `/setup` view model. */
 export function buildSetupNavContext(
   model: Extract<SetupPageViewModel, { signedIn: true }>,
-  activeTab: "setup" | "history" | "none",
+  activeTab: ActiveNavTab,
 ): PageNavContext {
   const userLabel = model.user.email ?? `Google (${model.user.maskedSub})`;
   const userTitle = model.user.email ?? model.user.maskedSub;
@@ -112,7 +122,7 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
         <div class="page-header">
           <div>
             <h1>Wear OS Capture Setup</h1>
-            <p class="subtitle">Connect your Google account and pair your Wear OS watch.</p>
+            <p class="subtitle">Sign in with Google, connect your MCP integrations, and pair your watch.</p>
           </div>
         </div>
         ${noticeHtml}
@@ -121,7 +131,7 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
           <p class="muted">Sign in with your Google account to manage integrations and watch pairing.</p>
           <ol class="step-list">
             <li><span class="step-num">1</span><span>Sign in with your authorized Google account</span></li>
-            <li><span class="step-num">2</span><span>Connect Google Tasks and Google Calendar</span></li>
+            <li><span class="step-num">2</span><span>Add remote MCP integrations and set tool permissions</span></li>
             <li><span class="step-num">3</span><span>Enter the pairing code shown on your watch</span></li>
           </ol>
           <a href="/setup/signin" class="btn btn-primary">Sign in with Google</a>
@@ -130,40 +140,45 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
     });
   }
 
-  const connectLabel = model.status.needsReconnect ? "Reconnect Google" : "Connect Google";
-  const connectedAtHtml = model.status.connectedAt
-    ? `<p class="meta">Last connected: ${formatTimestampHtml(model.status.connectedAt)}</p>`
-    : "";
+  const summary = model.integrationSummary;
+  const serverLabel = summary.total === 1 ? "1 server configured" : `${summary.total} servers configured`;
+  const toolsLabel =
+    summary.enabledTools === 1 ? "1 tool enabled" : `${summary.enabledTools} tools enabled`;
 
   const body = `
     <div class="page-header">
       <div>
         <h1>Wear OS Capture Setup</h1>
-        <p class="subtitle">Manage your Google account, Tasks/Calendar access, and linked watches.</p>
+        <p class="subtitle">Manage your integrations and linked Wear OS watches.</p>
       </div>
     </div>
     ${noticeHtml}
     <div class="setup-grid">
       <section class="card card-stack">
-        <div>
-          <h2>Google Connections</h2>
-          <p class="muted">Authorize access so voice captures can create tasks and events.</p>
+        <div class="card-header">
+          <h2>Integrations</h2>
+          ${renderIntegrationsSummaryBadge(summary)}
         </div>
-        <ul class="status-list">
-          <li>
-            <span>Google Tasks</span>
-            ${renderStatusBadge(model.status.tasksConnected, model.status.needsReconnect)}
-          </li>
-          <li>
-            <span>Google Calendar</span>
-            ${renderStatusBadge(model.status.calendarConnected, model.status.needsReconnect)}
-          </li>
-        </ul>
-        ${connectedAtHtml}
-        <form method="post" action="/setup/google/connect" class="action-form">
-          <input type="hidden" name="csrf_token" value="${escapeHtml(model.csrfToken)}" />
-          <button type="submit" class="btn btn-primary">${escapeHtml(connectLabel)}</button>
-        </form>
+        <p class="muted">Connect remote HTTPS MCP servers, manage OAuth profiles, and choose Deny, Ask, or Allow for each tool.</p>
+        <div class="summary-grid" role="list" aria-label="Integration status summary">
+          <div class="summary-stat" role="listitem">
+            <span class="summary-value">${summary.connected}</span>
+            <span class="summary-label">Connected</span>
+          </div>
+          <div class="summary-stat" role="listitem">
+            <span class="summary-value">${summary.attention}</span>
+            <span class="summary-label">Attention</span>
+          </div>
+          <div class="summary-stat" role="listitem">
+            <span class="summary-value">${summary.disabled}</span>
+            <span class="summary-label">Disabled</span>
+          </div>
+        </div>
+        <p class="meta">${escapeHtml(serverLabel)} · ${escapeHtml(toolsLabel)}</p>
+        <div class="button-row">
+          <a href="/setup/integrations" class="btn btn-primary">Manage integrations</a>
+          <a href="/setup/integrations/new" class="btn btn-secondary">+ Add server</a>
+        </div>
       </section>
       <section class="card card-stack">
         <div>

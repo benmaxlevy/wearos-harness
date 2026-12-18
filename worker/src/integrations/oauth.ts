@@ -805,7 +805,10 @@ export async function startConnectionOAuth(
   let oauthProfileId: string | undefined;
   let staticClientInformation: (OAuthClientInformation & { issuer: string }) | undefined;
 
-  const requestedProfileId = input.oauthProfileId?.trim() || connection.oauthProfileId || undefined;
+  const requestedProfileId =
+    input.oauthProfileId === null
+      ? undefined
+      : input.oauthProfileId?.trim() || connection.oauthProfileId || undefined;
   if (input.manualCredentials) {
     const clientId = input.manualCredentials.clientId.trim();
     const clientSecret = input.manualCredentials.clientSecret?.trim() || undefined;
@@ -1040,15 +1043,15 @@ export async function completeConnectionOAuthCallback(
   const state = input.state?.trim();
 
   if (input.error) {
-    if (state) {
-      await consumeMcpOAuthTransaction(db, env, {
-        userId,
-        sessionId,
-        state,
-        connectionId: input.connectionId,
-        nowIso,
-      }).catch(() => null);
-    }
+    const consumed = state
+      ? await consumeMcpOAuthTransaction(db, env, {
+          userId,
+          sessionId,
+          state,
+          connectionId: input.connectionId,
+          nowIso,
+        }).catch(() => null)
+      : null;
     return {
       status: "error",
       code: "oauth_denied",
@@ -1057,7 +1060,7 @@ export async function completeConnectionOAuthCallback(
         [],
         "Authorization was cancelled or denied",
       ),
-      connectionId: input.connectionId,
+      connectionId: consumed?.connectionId ?? input.connectionId,
     };
   }
 
