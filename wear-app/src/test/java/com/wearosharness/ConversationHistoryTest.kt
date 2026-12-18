@@ -68,4 +68,46 @@ class ConversationHistoryTest {
             assertTrue(controller.state.value is CaptureState.LinkRequired); assertTrue(store.isAuthPaused())
         } finally { server.shutdown() }
     }
+
+    @Test fun reopenedThreadMixedUndoAndOpenConversationUnauthorized() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            var nextId = 0
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "fu-${++nextId}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            controller.initialize()
+
+            server.enqueue(MockResponse().setBody("""{"conversation_id":"conv1","title":"Plan","updated_at":"now","turns":[{"client_capture_id":"t1","question":"Q1","answer":"A1","created_at":"now","actions":[]}]}"""))
+            controller.openConversation("conv1")
+            val rec = controller.beginRecording()!!; files.put("m")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","transcript":"Add reminder","answer":"Done.","actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"tk1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
+            val mixed = controller.submitRecording(rec.clientCaptureId, "m") as CaptureState.Answer
+            assertTrue(mixed.fromHistory); assertTrue(mixed.canUndo); assertEquals(2, mixed.historyTurns.size)
+
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","undone":true,"reverted_count":1}"""))
+            val undone = controller.submitUndo("cap_h_mix") as CaptureState.Answer
+            assertFalse(undone.canUndo); assertEquals("Undone", undone.actionSummary)
+            assertTrue(undone.historyTurns.first().actions.isEmpty())
+            // Follow-up cancel preserves undone state (does not resurrect Undo button or action badge)
+            controller.beginRecording(); controller.cancelRecording()
+            assertEquals(undone, controller.state.value)
+
+            // Submitting another follow-up must NOT resurrect the undone turn's green action badge
+            val fu = controller.beginRecording()!!; files.put("fu")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_fu","transcript":"Next?","answer":"All clear.","actions":[]}"""))
+            val nextTurn = controller.submitRecording(fu.clientCaptureId, "fu") as CaptureState.Answer
+            assertEquals(3, nextTurn.historyTurns.size)
+            assertTrue(nextTurn.historyTurns[1].actions.isEmpty())
+            assertNull(nextTurn.actionSummary)
+
+            // 401 on openConversation pauses auth and transitions to LinkRequired
+            server.enqueue(MockResponse().setResponseCode(401))
+            controller.openConversation("conv1")
+            assertTrue(controller.state.value is CaptureState.LinkRequired)
+            assertTrue(store.isAuthPaused())
+        } finally { server.shutdown() }
+    }
 }

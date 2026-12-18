@@ -32,7 +32,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -48,20 +53,21 @@ import kotlinx.coroutines.launch
 /** Figma dark palette tokens aligned to the 240x240 logical watch reference. */
 object WearPalette {
     val Background = Color.Black
-    val Surface = Color(0xFF282A2D)
-    val SurfaceAlt = Color(0xFF303030)
+    val Surface = Color(0xFF1B2029)
+    val SurfaceAlt = Color(0xFF232B36)
+    val SurfaceTrack = Color(0xFF232B36)
     val Primary = Color(0xFFA8C7FA)
     val OnPrimary = Color(0xFF102641)
     val UnreadDot = Color(0xFF8AB4F8)
-    val Success = Color(0xFF4ADE80)
-    val SuccessSurface = Color(0xFF14331F)
-    val Recording = Color(0xFFDC2626)
-    val Error = Color(0xFFF87171)
+    val Success = Color(0xFF57DD93)
+    val SuccessSurface = Color(0xFF1B2029)
+    val Recording = Color(0xFFEF5350)
+    val Error = Color(0xFFEF5350)
     val ErrorText = Color(0xFFFCA5A5)
-    val Warning = Color(0xFFFBBF24)
-    val TextPrimary = Color.White
-    val TextSecondary = Color(0xFF9CA3AF)
-    val TextMuted = Color(0xFFD1D5DB)
+    val Warning = Color(0xFFF5C66A)
+    val TextPrimary = Color(0xFFF3F5F8)
+    val TextSecondary = Color(0xFFA4ABB6)
+    val TextMuted = Color(0xFFA4ABB6)
 }
 
 private val WearMaterialColors = Colors(
@@ -143,22 +149,98 @@ fun WearPillButton(
     modifier: Modifier = Modifier,
     isPrimary: Boolean = false,
     enabled: Boolean = true,
+    icon: ImageVector? = null,
+    showUnreadDot: Boolean = false,
+    contentDescriptionOverride: String? = null,
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
     val fg = if (isPrimary) WearPalette.OnPrimary else WearPalette.TextPrimary
+    Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = modifier
+                .heightIn(min = 40.dp)
+                .then(
+                    if (contentDescriptionOverride != null) {
+                        Modifier.clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = contentDescriptionOverride
+                            if (enabled) {
+                                onClick {
+                                    onClick()
+                                    true
+                                }
+                            } else {
+                                disabled()
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (enabled) bg else WearPalette.SurfaceAlt)
+                .clickable(enabled = enabled, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (enabled) fg else WearPalette.TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Text(
+                    text = text,
+                    color = if (enabled) fg else WearPalette.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        if (showUnreadDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 6.dp)
+                    .size(8.dp)
+                    .background(WearPalette.UnreadDot, CircleShape)
+                    .then(
+                        if (contentDescriptionOverride == null) {
+                            Modifier.semantics { contentDescription = "Unread answer" }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            )
+        }
+    }
+}
+
+@Composable
+fun WearTextButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Box(
         modifier = modifier
             .heightIn(min = 40.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (enabled) bg else WearPalette.SurfaceAlt)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
-            color = if (enabled) fg else WearPalette.TextSecondary,
-            fontSize = 14.sp,
+            color = WearPalette.TextSecondary,
+            fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
         )
