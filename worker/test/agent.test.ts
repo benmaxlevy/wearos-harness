@@ -66,15 +66,33 @@ describe("capture agent", () => {
   it("creates in one call", async () => {
     const fetchMock = vi
       .fn()
-      .mockResolvedValue(
+      .mockResolvedValueOnce(
         reply(call("create_task", { title: "one", list_name: "x" })),
-      );
+      ).mockResolvedValueOnce(reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Created", display_subtitle: "", answer: "Done" }) }));
     vi.stubGlobal("fetch", fetchMock);
     vi.mocked(tasks.createTask).mockResolvedValue(mutation);
     const result = await runCaptureAgent(env, "u", input);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(result.actions).toEqual([mutation.action]);
     expect(result.undoEntries).toEqual([mutation.undoEntry]);
+    expect(result.answer).toBe("Done");
+  });
+  it("answers general questions without Google tools", async () => {
+    const answer = "A long answer. ".repeat(20);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply({ text: JSON.stringify({ status: "ok", transcript: "why?", display_summary: "Answer", display_subtitle: "", answer }) })));
+    const result = await runCaptureAgent(env, "u", input);
+    expect(result.answer).toBe(answer);
+    expect(result.actions).toEqual([]);
+    expect(result.undoEntries).toEqual([]);
+    expect(tasks.listTasks).not.toHaveBeenCalled();
+  });
+  it("answers an empty personal lookup", async () => {
+    vi.mocked(tasks.listTasks).mockResolvedValue([]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(reply(call("list_tasks", {}))).mockResolvedValueOnce(reply({ text: JSON.stringify({ status: "ok", transcript: "tasks?", display_summary: "No tasks", display_subtitle: "", answer: "You have no tasks." }) })));
+    const result = await runCaptureAgent(env, "u", input);
+    expect(result.answer).toBe("You have no tasks.");
+    expect(result.actions).toEqual([]);
+    expect(tasks.listTasks).toHaveBeenCalledOnce();
   });
   it("looks up before updating", async () => {
     vi.stubGlobal(
@@ -149,7 +167,7 @@ describe("capture agent", () => {
     vi.stubGlobal("fetch", fetchMock);
     vi.mocked(tasks.listTasks).mockResolvedValue([]);
     vi.mocked(keep.searchNotes).mockResolvedValue([]);
-    await runCaptureAgent(env, "u", input);
+    await expect(runCaptureAgent(env, "u", input)).rejects.toThrow();
     expect(keep.searchNotes).toHaveBeenCalledTimes(3);
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });

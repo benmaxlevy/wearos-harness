@@ -105,6 +105,7 @@ export async function runCaptureAgent(
     /* cache is optional */
   }
   const contents: GeminiContent[] = [
+    ...(input.context ?? []),
     {
       role: "user",
       parts: [
@@ -195,12 +196,13 @@ export async function runCaptureAgent(
             typeof parsed.display_subtitle !== "string"
           )
             throw new Error();
-          return result(
+          if (parsed.answer !== undefined && typeof parsed.answer !== "string") throw new Error();
+          return { ...result(
             parsed.status as AgentStatus,
             parsed.display_summary,
             parsed.display_subtitle,
             parsed.transcript,
-          );
+          ), ...(typeof parsed.answer === "string" && parsed.answer.trim() ? { answer: parsed.answer } : {}) };
         } catch {
           throw new UpstreamError(502, "gemini");
         }
@@ -357,7 +359,9 @@ export async function runCaptureAgent(
           /* commentary is not a summary */
         }
       }
-      if (calls.every((c) => c.name.startsWith("create_")) || turn === 2)
+      if (turn === 2 && calls.some((c) => /^(list_|search_)/.test(c.name)))
+        throw new UpstreamError(502, "answer_unavailable");
+      if (turn === 2)
         return synthesize();
     }
     return synthesize();

@@ -221,3 +221,50 @@ it.each(["undo", "idem"])(
     );
   },
 );
+
+it("preserves full answers and bounded follow-up context across retries", async () => {
+  const answer = "Long answer. ".repeat(30);
+  vi.mocked(runCaptureAgent).mockResolvedValue({ status: "ok", transcript: "question", actions: [], undoEntries: [], display_summary: "Answer", display_subtitle: "", answer });
+  const first = await post();
+  expect((await first.json() as { answer: string }).answer).toBe(answer);
+  const nextId = "550e8400-e29b-41d4-a716-446655440001";
+  const next = { ...body, client_capture_id: nextId, previous_client_capture_id: id, transcript: "and tomorrow?" };
+  expect((await post(next, { "Idempotency-Key": nextId })).status).toBe(201);
+  expect(vi.mocked(runCaptureAgent).mock.calls[1]?.[2].context).toEqual([
+    { role: "user", parts: [{ text: "question" }] },
+    { role: "model", parts: [{ text: JSON.stringify({ answer, actions: [] }) }] },
+  ]);
+  expect((await post(next, { "Idempotency-Key": nextId })).status).toBe(200);
+  expect((await post({ ...next, previous_client_capture_id: undefined }, { "Idempotency-Key": nextId })).status).toBe(400);
+  expect(runCaptureAgent).toHaveBeenCalledTimes(2);
+});
+
+it("rejects unavailable or other-account follow-up context and supports multipart references", async () => {
+  await post();
+  const otherId = "550e8400-e29b-41d4-a716-446655440002";
+  const missing = "550e8400-e29b-41d4-a716-446655440003";
+  expect((await post({ ...body, client_capture_id: otherId, previous_client_capture_id: missing }, { "Idempotency-Key": otherId })).status).toBe(404);
+  const devices = mockDeviceAuth();
+  await devices.add("bob-token", "bob");
+  env.DB = devices.db;
+  expect((await post({ ...body, client_capture_id: otherId, previous_client_capture_id: id }, { Authorization: "Bearer bob-token", "Idempotency-Key": otherId })).status).toBe(404);
+  await devices.add("token", "alice");
+  const form = new FormData();
+  form.set("audio", new File(["a"], "a.m4a", { type: "audio/mp4" }));
+  form.set("recorded_at", body.recorded_at);
+  form.set("timezone", body.timezone);
+  form.set("client_capture_id", "550e8400-e29b-41d4-a716-446655440004");
+  form.set("previous_client_capture_id", id);
+  expect((await app.request("/v1/capture", { method: "POST", headers: { Authorization: "Bearer token", "Idempotency-Key": "550e8400-e29b-41d4-a716-446655440004" }, body: form }, env)).status).toBe(201);
+});
+
+it("limits a chain of follow-ups to four recent exchanges", async () => {
+  let previous = id;
+  expect((await post()).status).toBe(201);
+  for (let n = 1; n <= 5; n++) {
+    const next = `550e8400-e29b-41d4-a716-44665544001${n}`;
+    expect((await post({ ...body, client_capture_id: next, previous_client_capture_id: previous }, { "Idempotency-Key": next })).status).toBe(201);
+    previous = next;
+  }
+  expect(vi.mocked(runCaptureAgent).mock.calls[5]?.[2].context).toHaveLength(8);
+});

@@ -32,6 +32,6 @@ describe("tool declarations", () => {
   });
   it("includes context, guardrails, routing and response requirements", () => {
     const prompt = buildSystemPrompt("2026-01-01", "America/New_York", ["Work"]);
-    for (const value of ["2026-01-01", "America/New_York", "Work", "relative dates", "without a deadline", "Return a final JSON object with exactly these fields: status, transcript, display_summary, display_subtitle", "Calendar", "Tasks", "Keep", "list_tasks", "list_events", "search_notes", "target_not_found", "ambiguous_target", "independent", "status", "transcript", "display_summary", "display_subtitle", "48", "32", "empty_transcript"]) expect(prompt).toContain(value);
+    for (const value of ["2026-01-01", "America/New_York", "Work", "relative dates", "without a deadline", "Return a final JSON object with status, transcript, display_summary, display_subtitle, and optional answer", "Calendar", "Tasks", "Keep", "list_tasks", "list_events", "search_notes", "target_not_found", "ambiguous_target", "independent", "status", "transcript", "display_summary", "display_subtitle", "48", "32", "empty_transcript"]) expect(prompt).toContain(value);
   });
 });

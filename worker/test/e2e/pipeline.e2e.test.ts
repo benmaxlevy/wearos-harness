@@ -501,7 +501,7 @@ it("provisions OAuth, reports health and refreshes an expired token", async () =
   });
   expect(JSON.stringify(health)).not.toContain("refresh");
   vi.advanceTimersByTime(61_000);
-  parts.push([call("create_task", { title: "Task", list_name: "My Tasks" })]);
+  parts.push([call("create_task", { title: "Task", list_name: "My Tasks" })], [final]);
   expect((await capture()).status).toBe(201);
   expect(await env.PIPELINE_KV.get("oauth:google:access_token:user_a")).toBe(
     "refreshed",
@@ -535,7 +535,7 @@ it("creates across domains, caches per user and undoes in reverse order", async 
       start_iso: "2026-12-16T10:00:00Z",
     }),
     call("create_note", { title: "Note" }),
-  ]);
+  ], [final]);
   const first = await capture();
   expect(first.status).toBe(201);
   const result = (await first.json()) as CaptureResponse;
@@ -627,7 +627,7 @@ it("resumes a pending capture and a pending Undo only after explicit approval", 
   parts.push([
     call("create_task", { title: "Trash", scheduled_iso: "tomorrowT19:00:00" }),
     call("create_event", { summary: "Dinner", start_iso: "tomorrowT19:00:00", popup_reminder_minutes: 5 }),
-  ]);
+  ], [final]);
   const pending = await capture();
   expect(pending.status).toBe(409);
   const payload = await pending.json() as { error: string; approval: { id: string; allow_once: boolean } };
@@ -651,7 +651,7 @@ it("resumes a pending capture and a pending Undo only after explicit approval", 
   expect(complete.actions.map(action => action.backend)).toEqual(["mcp", "mcp"]);
   expect(mutations).toEqual(["task:create", "event:create"]);
   expect((await capture(key, id, headers)).status).toBe(200);
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
 
   approvalTool = "delete_event";
   const undo = (extra = {}) => app.request(`/v1/capture/${complete.capture_id}`, {
@@ -698,7 +698,7 @@ it("does not repeat an MCP write after a lost response", async () => {
 
 it("recovers capture result storage after a confirmed write without repeating it", async () => {
   await oauth("user_a");
-  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })]);
+  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })], [final]);
   const put = env.PIPELINE_KV.put.bind(env.PIPELINE_KV);
   let fail = true;
   vi.spyOn(env.PIPELINE_KV, "put").mockImplementation(async (key, value, options) => {
@@ -712,7 +712,7 @@ it("recovers capture result storage after a confirmed write without repeating it
     expect((await capture()).status).toBe(502);
     expect((await capture()).status).toBe(201);
     expect((await capture()).status).toBe(200);
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(2);
     expect(mutations).toEqual(["task:create"]);
   } finally {
     vi.mocked(env.PIPELINE_KV.put).mockRestore();

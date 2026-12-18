@@ -453,7 +453,7 @@ describe("WKR-015 watch pairing and device management", () => {
     });
     expect(captureRes.status).toBe(201);
     const captureBody = (await captureRes.json()) as CaptureResponse;
-    expect(captureBody.display_summary).toBe("Packing List");
+    expect(captureBody.display_summary).toBe("Saved: Packing List");
 
     const undoRes = await req(`/v1/capture/${captureBody.capture_id}`, {
       method: "DELETE",
@@ -465,7 +465,7 @@ describe("WKR-015 watch pairing and device management", () => {
       undone: true,
       reverted_count: 1,
     });
-    fetchMock.assertCalls(3);
+    fetchMock.assertCalls(4);
   });
 
   it("rejects expired codes and invalid polling secrets without issuing a credential", async () => {
@@ -753,7 +753,7 @@ describe("WKR-015 watch pairing and device management", () => {
       headers: { Authorization: `Bearer ${watch2.deviceToken}` },
     });
     expect(undoRes.status).toBe(200);
-    fetchMock.assertCalls(3);
+    fetchMock.assertCalls(4);
   });
 
   it("isolates devices and capture Undo across accounts and enforces auth/CSRF/HTML escaping", async () => {
@@ -858,7 +858,7 @@ describe("WKR-015 watch pairing and device management", () => {
       undone: true,
       reverted_count: 1,
     });
-    fetchMock.assertCalls(3);
+    fetchMock.assertCalls(4);
   });
 
   it("supports custom label overrides, X-Forwarded-For fallback, invalid payload 400s, and 503 without DB", async () => {

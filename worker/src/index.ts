@@ -37,11 +37,13 @@ const displayErrors = {
   google_request_rejected: "Google rejected the action",
   write_outcome_unknown: "Check Google before retrying",
   upstream_error: "Upstream error",
+  answer_unavailable: "Could not finish answer",
 };
 
 function errorResponse(error: unknown): ApiErrorResponse {
   const code = error instanceof GoogleActionError ? error.code
     : error instanceof UpstreamError && error.service === "google_oauth" ? "google_authorization_required"
+    : error instanceof UpstreamError && error.service === "answer_unavailable" ? "answer_unavailable"
     : "upstream_error";
   return { error: code, display_summary: displayErrors[code] };
 }
@@ -109,7 +111,7 @@ app.post("/v1/capture", async (c) => {
     return invalid();
   }
   if (!data || typeof data !== "object") return invalid();
-  const { recorded_at, timezone, client_capture_id } = data;
+  const { recorded_at, timezone, client_capture_id, previous_client_capture_id } = data;
   if (
     typeof recorded_at !== "string" ||
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(
@@ -122,6 +124,7 @@ app.post("/v1/capture", async (c) => {
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
       client_capture_id,
     ) ||
+    (previous_client_capture_id !== undefined && (typeof previous_client_capture_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(previous_client_capture_id) || previous_client_capture_id === client_capture_id)) ||
     c.req.header("Idempotency-Key") !== client_capture_id
   )
     return invalid();
@@ -171,7 +174,6 @@ app.post("/v1/capture", async (c) => {
   inFlight.add(key);
   try {
     const cached = await c.env.PIPELINE_KV.get<CaptureResponse>(key, "json");
-    if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
     if (!input) {
       const audio = data.audio as File;
       input = {
@@ -189,11 +191,20 @@ app.post("/v1/capture", async (c) => {
     const fingerprint = await sha256Hex(JSON.stringify([
       input.recordedAt, input.timezone, input.kind,
       input.kind === "text" ? input.transcript : await sha256Hex(input.buffer),
-      input.kind === "audio" ? input.mimeType : "",
+      input.kind === "audio" ? input.mimeType : "", ...(previous_client_capture_id ? [previous_client_capture_id] : []),
     ]));
     const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}` }));
     if (saved.fingerprint !== fingerprint) return invalid();
-    const agentInput = input;
+    if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
+    const context = await journal.memo("context", async () => {
+      if (!previous_client_capture_id) return [];
+      const completed = await c.env.PIPELINE_KV.get<CaptureResponse>(`idem:${userId}:${previous_client_capture_id}`, "json");
+      if (!completed || completed.error) return null;
+      const prior = await c.env.PIPELINE_KV.get<{ context: NonNullable<AgentInput["context"]> }>(`context:${userId}:${previous_client_capture_id}`, "json");
+      return prior?.context ?? null;
+    });
+    if (!context) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+    const agentInput = { ...input, context };
     const run = async () => {
       try {
         return await runCaptureAgent(c.env, userId, agentInput, journal);
@@ -245,11 +256,16 @@ app.post("/v1/capture", async (c) => {
       client_capture_id,
       transcript: result.transcript,
       actions: result.actions,
+      ...(result.answer ? { answer: result.answer } : {}),
       ...(failure && { error: failure.error }),
       display_summary: formatDisplaySummary(result.display_summary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
     await saveUndo(result.undoEntries);
+    if (!failure) {
+      const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
+      await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
+    }
     await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {

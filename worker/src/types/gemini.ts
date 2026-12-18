@@ -31,9 +31,10 @@ export type AgentFinalSummary = {
   transcript: string;
   display_summary: string;
   display_subtitle: string;
+  answer?: string;
 };
 export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }
   | { kind: "text"; transcript: string }
-) & { recordedAt: string; timezone: string };
+) & { recordedAt: string; timezone: string; context?: GeminiContent[] };
 export type AgentResult = AgentFinalSummary & { actions: CaptureAction[]; undoEntries: UndoEntry[]; failure?: unknown };

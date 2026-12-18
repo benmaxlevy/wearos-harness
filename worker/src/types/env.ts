@@ -34,6 +34,8 @@ export type ErrorCode =
   | "google_authorization_required"
   | "google_request_rejected"
   | "write_outcome_unknown"
+  | "answer_unavailable"
+  | "context_not_found"
   | "upstream_error"
   | "not_found";
 export type ApiErrorResponse = {
