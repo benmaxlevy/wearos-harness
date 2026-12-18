@@ -76,7 +76,8 @@ class ConversationHistoryTest {
             val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
             val files = InMemoryAudioFiles()
             val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
-            val controller = CaptureController(api, store, queue, this, uuidProvider = { "fu-mix" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            var nextId = 0
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "fu-${++nextId}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
             controller.initialize()
 
             server.enqueue(MockResponse().setBody("""{"conversation_id":"conv1","title":"Plan","updated_at":"now","turns":[{"client_capture_id":"t1","question":"Q1","answer":"A1","created_at":"now","actions":[]}]}"""))
@@ -89,9 +90,18 @@ class ConversationHistoryTest {
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","undone":true,"reverted_count":1}"""))
             val undone = controller.submitUndo("cap_h_mix") as CaptureState.Answer
             assertFalse(undone.canUndo); assertEquals("Undone", undone.actionSummary)
-            // Follow-up cancel preserves undone state (does not resurrect Undo button)
+            assertTrue(undone.historyTurns.first().actions.isEmpty())
+            // Follow-up cancel preserves undone state (does not resurrect Undo button or action badge)
             controller.beginRecording(); controller.cancelRecording()
             assertEquals(undone, controller.state.value)
+
+            // Submitting another follow-up must NOT resurrect the undone turn's green action badge
+            val fu = controller.beginRecording()!!; files.put("fu")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_fu","transcript":"Next?","answer":"All clear.","actions":[]}"""))
+            val nextTurn = controller.submitRecording(fu.clientCaptureId, "fu") as CaptureState.Answer
+            assertEquals(3, nextTurn.historyTurns.size)
+            assertTrue(nextTurn.historyTurns[1].actions.isEmpty())
+            assertNull(nextTurn.actionSummary)
 
             // 401 on openConversation pauses auth and transitions to LinkRequired
             server.enqueue(MockResponse().setResponseCode(401))

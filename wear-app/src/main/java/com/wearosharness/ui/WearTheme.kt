@@ -32,7 +32,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -150,22 +155,35 @@ fun WearPillButton(
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
     val fg = if (isPrimary) WearPalette.OnPrimary else WearPalette.TextPrimary
-    val outerModifier = if (contentDescriptionOverride != null) {
-        Modifier.semantics { contentDescription = contentDescriptionOverride }
-    } else {
-        Modifier
-    }
-    Box(modifier = outerModifier, contentAlignment = Alignment.Center) {
+    Box(contentAlignment = Alignment.Center) {
         Box(
             modifier = modifier
                 .heightIn(min = 40.dp)
+                .then(
+                    if (contentDescriptionOverride != null) {
+                        Modifier.clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = contentDescriptionOverride
+                            if (enabled) {
+                                onClick {
+                                    onClick()
+                                    true
+                                }
+                            } else {
+                                disabled()
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
                 .clip(RoundedCornerShape(999.dp))
                 .background(if (enabled) bg else WearPalette.SurfaceAlt)
                 .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             androidx.compose.foundation.layout.Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -193,7 +211,13 @@ fun WearPillButton(
                     .padding(top = 2.dp, end = 6.dp)
                     .size(8.dp)
                     .background(WearPalette.UnreadDot, CircleShape)
-                    .semantics { contentDescription = "Unread answer" },
+                    .then(
+                        if (contentDescriptionOverride == null) {
+                            Modifier.semantics { contentDescription = "Unread answer" }
+                        } else {
+                            Modifier
+                        },
+                    ),
             )
         }
     }
@@ -207,10 +231,10 @@ fun WearTextButton(
 ) {
     Box(
         modifier = modifier
-            .heightIn(min = 32.dp)
+            .heightIn(min = 40.dp)
             .clip(RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

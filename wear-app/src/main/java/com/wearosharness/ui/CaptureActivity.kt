@@ -58,10 +58,12 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,7 +71,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -392,8 +393,8 @@ private fun ReadyScreen(
     val scale = rememberWatchScale()
     WearScrollableColumn(
         horizontalPadding = (24 * scale).dp,
-        verticalPadding = (20 * scale).dp,
-        spacing = (6 * scale).dp,
+        verticalPadding = (16 * scale).dp,
+        spacing = (4 * scale).dp,
     ) {
         WearCircleButton(
             icon = Icons.Rounded.Mic,
@@ -426,7 +427,7 @@ private fun ReadyScreen(
             icon = Icons.Rounded.History,
             showUnreadDot = state.hasUnread,
             contentDescriptionOverride = if (state.hasUnread) "History, unread answers" else "History",
-            modifier = Modifier.width((124 * scale).dp),
+            modifier = Modifier.widthIn(min = (124 * scale).dp),
         )
         WearTextButton(
             text = "Relink",
@@ -442,10 +443,14 @@ private fun RecordingScreen(
     onCancel: () -> Unit,
 ) {
     val scale = rememberWatchScale()
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
     val transition = rememberInfiniteTransition(label = "mic_pulse")
     val pulseRadius by transition.animateFloat(
-        initialValue = 1.08f,
-        targetValue = 1.32f,
+        initialValue = 1.06f,
+        targetValue = 1.20f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 700),
             repeatMode = RepeatMode.Reverse,
@@ -469,13 +474,22 @@ private fun RecordingScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(WearPalette.Background)
-            .clickable(onClick = onStopAndSend)
-            .padding(horizontal = (18 * scale).dp, vertical = (14 * scale).dp),
+            .clickable(onClick = onStopAndSend),
         contentAlignment = Alignment.Center,
     ) {
         Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(focus)
+                .onRotaryScrollEvent { event ->
+                    scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
+                    true
+                }
+                .focusable()
+                .verticalScroll(scroll)
+                .padding(horizontal = (18 * scale).dp, vertical = (14 * scale).dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy((5 * scale).dp),
+            verticalArrangement = Arrangement.spacedBy((5 * scale).dp, Alignment.CenterVertically),
         ) {
             if (state.isFollowUp) {
                 Text(
@@ -487,7 +501,7 @@ private fun RecordingScreen(
             }
             Box(
                 modifier = Modifier
-                    .padding(vertical = (6 * scale).dp)
+                    .padding(vertical = (10 * scale).dp)
                     .size((64 * scale).dp)
                     .drawBehind {
                         drawCircle(
@@ -521,7 +535,7 @@ private fun RecordingScreen(
             WearPillButton(
                 text = "Cancel",
                 onClick = onCancel,
-                modifier = Modifier.width((104 * scale).dp),
+                modifier = Modifier.widthIn(min = (104 * scale).dp),
             )
         }
     }
@@ -545,8 +559,8 @@ private fun AnswerScreen(
                 .padding(
                     start = (32 * scale).dp,
                     end = (32 * scale).dp,
-                    top = (58 * scale).dp,
-                    bottom = (66 * scale).dp,
+                    top = (56 * scale).dp,
+                    bottom = (60 * scale).dp,
                 )
                 .focusRequester(focus)
                 .onRotaryScrollEvent { event ->
@@ -616,12 +630,14 @@ private fun AnswerScreen(
                     }
                 }
             } else {
+                val isMixed = state.actionSummary != null
                 val isShort = state.text.length < 100
                 Text(
                     text = state.text,
                     color = WearPalette.TextPrimary,
-                    fontSize = ((if (isShort) 19 else 16) * scale).sp,
-                    textAlign = if (isShort) TextAlign.Center else TextAlign.Start,
+                    fontSize = ((if (isMixed) 17 else if (isShort) 19 else 16) * scale).sp,
+                    lineHeight = ((if (isMixed) 20 else if (isShort) 23 else 20) * scale).sp,
+                    textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 state.actionSummary?.let {
@@ -629,15 +645,20 @@ private fun AnswerScreen(
                         text = if (it == "Undone") it else "✓  $it",
                         color = if (it == "Undone") WearPalette.TextSecondary else WearPalette.Success,
                         fontSize = (13 * scale).sp,
+                        lineHeight = (16 * scale).sp,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (6 * scale).dp),
+                        modifier = Modifier.padding(top = (4 * scale).dp),
                     )
                 }
             }
             if (state.canUndo) {
-                Spacer(Modifier.height((8 * scale).dp))
-                WearPillButton(text = "Undo", onClick = onUndo)
+                Spacer(Modifier.height((4 * scale).dp))
+                WearPillButton(
+                    text = "Undo",
+                    onClick = onUndo,
+                    modifier = Modifier.widthIn(min = (100 * scale).dp),
+                )
             }
         }
         if (scroll.maxValue > 0) {
@@ -658,41 +679,47 @@ private fun AnswerScreen(
                 )
             }
         }
-        Box(
+        Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .padding(top = (10 * scale).dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Spacer(Modifier.weight(1f))
             WearCircleButton(
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "Back",
                 onClick = onBack,
                 size = (44 * scale).dp,
                 backgroundColor = WearPalette.Surface,
-                modifier = Modifier.align(Alignment.Center),
             )
-            if (state.searchUsed) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset(x = (46 * scale).dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Language,
-                        contentDescription = "Web search used",
-                        modifier = Modifier.size((18 * scale).dp),
-                        tint = WearPalette.Primary,
-                    )
-                    state.searchSourceCount?.let {
-                        Text(
-                            text = "$it",
-                            color = WearPalette.Primary,
-                            fontSize = (13 * scale).sp,
-                            fontWeight = FontWeight.Medium,
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = (6 * scale).dp, end = (16 * scale).dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (state.searchUsed) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Language,
+                            contentDescription = "Web search used",
+                            modifier = Modifier.size((18 * scale).dp),
+                            tint = WearPalette.Primary,
                         )
+                        state.searchSourceCount?.let {
+                            Text(
+                                text = "$it",
+                                color = WearPalette.Primary,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -716,7 +743,8 @@ private fun HistoryHeader(title: String, onBack: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = (14 * scale).dp),
+            .background(WearPalette.Background)
+            .padding(top = (10 * scale).dp, bottom = (2 * scale).dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -724,8 +752,8 @@ private fun HistoryHeader(title: String, onBack: () -> Unit) {
             icon = Icons.AutoMirrored.Rounded.ArrowBack,
             contentDescription = "Back",
             onClick = onBack,
-            size = (36 * scale).dp,
-            iconSize = (20 * scale).dp,
+            size = (40 * scale).dp,
+            iconSize = (21 * scale).dp,
             backgroundColor = Color.Transparent,
         )
         Spacer(Modifier.width((2 * scale).dp))
@@ -754,16 +782,43 @@ private fun HistoryMessage(
 ) {
     BackHandler(onBack = onBack)
     val scale = rememberWatchScale()
-    Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WearPalette.Background),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (showHeaderBack) {
+            if (headerTitle != null) {
+                HistoryHeader(title = headerTitle, onBack = onBack)
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(WearPalette.Background)
+                        .padding(top = (10 * scale).dp, bottom = (2 * scale).dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    WearCircleButton(
+                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                        size = (40 * scale).dp,
+                        backgroundColor = WearPalette.Surface,
+                    )
+                }
+            }
+        }
         WearScrollableColumn(
+            modifier = Modifier.weight(1f).clipToBounds(),
             horizontalPadding = (24 * scale).dp,
-            verticalPadding = if (showHeaderBack) (50 * scale).dp else (24 * scale).dp,
-            spacing = (8 * scale).dp,
+            verticalPadding = if (showHeaderBack) (4 * scale).dp else (24 * scale).dp,
+            spacing = (4 * scale).dp,
         ) {
             if (icon != null) {
                 Box(
                     modifier = Modifier
-                        .size((42 * scale).dp)
+                        .size((40 * scale).dp)
                         .background(WearPalette.Surface, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -771,14 +826,14 @@ private fun HistoryMessage(
                         imageVector = icon,
                         contentDescription = null,
                         tint = iconTint,
-                        modifier = Modifier.size((22 * scale).dp),
+                        modifier = Modifier.size((20 * scale).dp),
                     )
                 }
             }
             Text(
                 text = message,
                 color = WearPalette.TextPrimary,
-                fontSize = (19 * scale).sp,
+                fontSize = (18 * scale).sp,
                 fontWeight = FontWeight.Medium,
                 textAlign = TextAlign.Center,
             )
@@ -790,27 +845,13 @@ private fun HistoryMessage(
                     textAlign = TextAlign.Center,
                 )
             }
-            Spacer(Modifier.height((2 * scale).dp))
+            Spacer(Modifier.height((4 * scale).dp))
             WearPillButton(
                 text = action,
                 onClick = onAction,
                 isPrimary = true,
                 icon = actionIcon,
             )
-        }
-        if (showHeaderBack) {
-            if (headerTitle != null) {
-                HistoryHeader(title = headerTitle, onBack = onBack)
-            } else {
-                WearCircleButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
-                    onClick = onBack,
-                    size = (40 * scale).dp,
-                    backgroundColor = WearPalette.Surface,
-                    modifier = Modifier.align(Alignment.TopCenter).padding(top = (10 * scale).dp),
-                )
-            }
         }
     }
 }
@@ -836,14 +877,17 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
+    Column(Modifier.fillMaxSize().background(WearPalette.Background)) {
+        HistoryHeader(title = "History", onBack = onBack)
         Column(
-            Modifier.fillMaxSize()
-                .padding(start = (24 * scale).dp, end = (24 * scale).dp, top = (56 * scale).dp, bottom = (18 * scale).dp)
+            Modifier.weight(1f)
+                .fillMaxWidth()
+                .clipToBounds()
                 .focusRequester(focus)
                 .onRotaryScrollEvent { scope.launch { scroll.scrollBy(it.verticalScrollPixels) }; true }
                 .focusable()
-                .verticalScroll(scroll),
+                .verticalScroll(scroll)
+                .padding(start = (24 * scale).dp, end = (24 * scale).dp, top = (4 * scale).dp, bottom = (44 * scale).dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -896,7 +940,6 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
                 enabled = !state.loadingMore,
             )
         }
-        HistoryHeader(title = "History", onBack = onBack)
     }
 }
 
@@ -985,7 +1028,7 @@ private fun ConfirmedScreen(
         WearPillButton(
             text = "Undo",
             onClick = onUndo,
-            modifier = Modifier.width((104 * scale).dp),
+            modifier = Modifier.widthIn(min = (104 * scale).dp),
         )
     }
 }
@@ -1102,7 +1145,7 @@ private fun ApprovalRequiredScreen(
         WearPillButton(
             text = "Deny",
             onClick = { onApprove("deny") },
-            modifier = Modifier.width((104 * scale).dp),
+            modifier = Modifier.widthIn(min = (104 * scale).dp),
         )
     }
 }
@@ -1114,7 +1157,7 @@ private fun ReconnectGoogleScreen(
     onRelink: () -> Unit,
 ) {
     val scale = rememberWatchScale()
-    WearScrollableColumn(horizontalPadding = (22 * scale).dp, verticalPadding = (20 * scale).dp, spacing = (6 * scale).dp) {
+    WearScrollableColumn(horizontalPadding = (22 * scale).dp, verticalPadding = (14 * scale).dp, spacing = (4 * scale).dp) {
         Box(
             modifier = Modifier
                 .size((42 * scale).dp)
@@ -1146,7 +1189,7 @@ private fun ReconnectGoogleScreen(
             text = "Retry",
             onClick = onRetry,
             isPrimary = true,
-            modifier = Modifier.width((124 * scale).dp),
+            modifier = Modifier.widthIn(min = (124 * scale).dp),
         )
         WearTextButton(
             text = "Relink",
@@ -1198,7 +1241,7 @@ private fun ErrorScreen(
             WearPillButton(
                 text = "Close",
                 onClick = onClose,
-                modifier = Modifier.width((104 * scale).dp),
+                modifier = Modifier.widthIn(min = (104 * scale).dp),
             )
         }
     }

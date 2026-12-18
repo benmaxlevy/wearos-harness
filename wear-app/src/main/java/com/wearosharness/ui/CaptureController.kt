@@ -633,8 +633,14 @@ class CaptureController(
         when (outcome) {
             is UndoApiOutcome.Success -> {
                 _state.value = if (outcome.undone) {
-                    val updated = previousAnswer?.takeIf { it.captureId == captureId }
-                        ?.copy(canUndo = false, actionSummary = "Undone")
+                    val updated = previousAnswer?.takeIf { it.captureId == captureId }?.let { prev ->
+                        val updatedTurns = if (prev.fromHistory && prev.historyTurns.isNotEmpty()) {
+                            listOf(prev.historyTurns.first().copy(actions = emptyList())) + prev.historyTurns.drop(1)
+                        } else {
+                            prev.historyTurns
+                        }
+                        prev.copy(canUndo = false, actionSummary = "Undone", historyTurns = updatedTurns)
+                    }
                     if (updated != null) {
                         previousAnswer = updated
                         updated
