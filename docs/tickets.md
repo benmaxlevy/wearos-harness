@@ -627,7 +627,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-023` — Generic HTTP MCP Authentication and OAuth Lifecycle
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-021`, `WKR-022`
 - Implement Auto-detect, None, Token/API key and OAuth. Use SDK authorization provider for discovery, metadata-document identification when supported, DCR fallback, static optional OAuth credentials, validated overrides, authorization redirect and callback, single-use state/PKCE, per-connection token refresh and reconnect. Use conservative outbound HTTPS policy for MCP endpoints, OAuth metadata, redirects and token URLs. Include the Google manually registered client/offline-access case and authenticated/anonymous listing distinction.
 - **Scope:** OAuth provider, transport/auth utilities, setup callback and connection probe routes, mocks and local runtime tests.
