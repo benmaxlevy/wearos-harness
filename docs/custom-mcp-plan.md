@@ -24,7 +24,7 @@ The authenticated `/setup` portal gains an Integrations area with a list of the 
 
 ### Tool permissions
 
-Each tool row has three mutually exclusive options, enforced by the Worker on every dispatch. Permissions are stored per user, connection and exact remote tool identity. New tools default to Ask unless a user explicitly sets Allow for a read tool (or any other tool). Server-provided annotations are informational. Default Ask applies to unknown and write tools; the owner may deliberately choose Allow for either through the dashboard.
+Each tool row has three mutually exclusive options, enforced by the Worker on every dispatch. Permissions are stored per user, connection and exact remote tool identity. Tools annotated as explicitly read-only (`readOnlyHint: true`) default to Allow; unknown and write tools default to Ask, and the owner may deliberately choose Allow, Ask, or Deny for any tool through the dashboard.
 
 | Policy | Agent catalog | Execution |
 | --- | --- | --- |

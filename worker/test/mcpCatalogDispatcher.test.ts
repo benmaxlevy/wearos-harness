@@ -1770,4 +1770,87 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(retryJson.mcp_actions).toEqual(firstJson.mcp_actions);
     expect(remoteCalls).toBe(1);
   });
+
+  it("auto-allows read-only tools immediately while requiring Ask approval for write and unknown tools", async () => {
+    const conn = await createConnection(db, userId, {
+      name: "Docs",
+      endpointUrl: "https://docs.example/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, userId, conn.id, {
+      tools: [
+        {
+          name: "read_doc",
+          inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: "write_doc",
+          inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          annotations: { readOnlyHint: false },
+        },
+        {
+          name: "mystery_doc",
+          inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+      ],
+    });
+    await setConnectionEnabled(db, userId, conn.id, true);
+
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const readBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "read_doc")!;
+    const writeBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "write_doc")!;
+    const unknownBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "mystery_doc")!;
+    expect(readBinding.permission).toBe("allow");
+    expect(writeBinding.permission).toBe("ask");
+    expect(unknownBinding.permission).toBe("ask");
+
+    let executedRead = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          executedRead++;
+          return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "doc-body" }] }));
+        }
+        throw new Error(`Unexpected RPC ${rpc.method}`);
+      }),
+    );
+
+    const readOutcome = await dispatchDynamicMcpTool({
+      env,
+      userId,
+      clientCaptureId: nextUuid(),
+      stepKey: "tool-0-0",
+      binding: readBinding,
+      args: { id: "d1" },
+    });
+    expect(readOutcome.summary.summary).toBe("doc-body");
+    expect(readOutcome.summary.isReadOnly).toBe(true);
+    expect(executedRead).toBe(1);
+
+    await expect(
+      dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: nextUuid(),
+        stepKey: "tool-0-0",
+        binding: writeBinding,
+        args: { id: "d1" },
+      }),
+    ).rejects.toBeInstanceOf(McpApprovalRequired);
+
+    await expect(
+      dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: nextUuid(),
+        stepKey: "tool-0-0",
+        binding: unknownBinding,
+        args: { id: "d1" },
+      }),
+    ).rejects.toBeInstanceOf(McpApprovalRequired);
+  });
 });

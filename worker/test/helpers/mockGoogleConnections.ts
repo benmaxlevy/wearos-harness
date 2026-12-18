@@ -1,3 +1,4 @@
+import { defaultToolPermission } from "../../src/integrations/helpers";
 import {
   createConnection,
   saveConnectionCatalog,
@@ -102,7 +103,7 @@ export async function seedGoogleMcpConnection(input: {
     const fallbackPermission = input.defaultPermission ?? "allow";
     for (const tool of allTools) {
       const perm = input.permissions?.[tool.name] ?? fallbackPermission;
-      if (perm !== "ask") {
+      if (perm !== defaultToolPermission(tool.annotations)) {
         await setToolPermission(db, userId, connection.id, tool.name, perm, input.nowIso);
       }
     }

@@ -850,7 +850,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       ],
     });
 
-    // Initial permissions page shows escaped XSS, annotation hints, schema notice, and Ask default
+    // Initial permissions page shows escaped XSS, annotation hints, schema notice, Allow for read-only, and Ask for write/unknown
     const toolsHtml1 = await (await req(`/setup/integrations/${conn.id}/tools`, {}, user.jar)).text();
     expect(toolsHtml1).toContain("&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt; Ops MCP");
     expect(toolsHtml1).not.toContain("<script>alert");
@@ -859,6 +859,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(toolsHtml1).toContain("Destructive hint");
     expect(toolsHtml1).toContain("Schema notice");
     expect(toolsHtml1).toContain("oneOf");
+    expect(toolsHtml1).toContain('class="policy-btn is-allow is-active" aria-pressed="true"');
     expect(toolsHtml1).toContain('class="policy-btn is-ask is-active" aria-pressed="true"');
 
     // Set read_status -> allow, drop_item -> deny

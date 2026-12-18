@@ -547,11 +547,11 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(notesDetailHtml).not.toContain(NOTES_BEARER_TOKEN);
   expect(lastNotesAuth).toBe(`Bearer ${NOTES_BEARER_TOKEN}`);
 
-  // All newly discovered tools default to Ask
+  // Read-only tools auto-allow; write and unknown tools default to Ask
   const notesTools = await listConnectionTools(db, linked.user_id, notesConnId);
   expect(notesTools.map((t) => [t.toolName, t.permission]).sort()).toEqual([
     ["delete_note_perm", "ask"],
-    ["read_note", "ask"],
+    ["read_note", "allow"],
     ["send_note", "ask"],
   ]);
 

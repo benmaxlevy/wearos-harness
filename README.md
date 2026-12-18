@@ -93,7 +93,7 @@ This applies migrations `0001_setup_auth.sql` through `0006_grant_rotation_linea
 3. Open **Integrations** (`/setup/integrations`) to add remote HTTPS Streamable HTTP MCP servers:
    - **Static token / API key:** Select **Token / API key**, enter `Authorization` (Bearer token) or a validated custom header. Saved values are encrypted and never displayed again.
    - **Generic OAuth (CIMD / DCR / manual / reusable profile):** Select **OAuth 2.0** (or **Auto-detect**). Providers requiring registered client credentials (including **Google Tasks MCP** `https://tasksmcp.googleapis.com/mcp/v1` and **Google Calendar MCP** `https://calendarmcp.googleapis.com/mcp/v1`) can reuse a per-user OAuth profile created at `/setup/integrations/profiles/new` with `<origin>/setup/integrations/oauth/callback` registered in that provider's console.
-   - **Tool permissions:** Newly discovered tools default to **Ask**. Configure each tool as **Deny** (hidden + rejected), **Ask** (per-invocation watch approval), or **Allow** (executes immediately, still honoring upstream server-side elicitation).
+   - **Tool permissions:** Newly discovered read-only tools (`readOnlyHint: true`) auto-allow (**Allow**); write and unknown tools default to **Ask**. Configure each tool as **Deny** (hidden + rejected), **Ask** (per-invocation watch approval), or **Allow** (executes immediately, still honoring upstream server-side elicitation).
 4. Optional fresh-start reset: rollout **never** silently deletes existing data. See [`docs/design-doc.md#74-optional-fresh-start-reset-manual-only`](docs/design-doc.md#74-optional-fresh-start-reset-manual-only) if you deliberately want to wipe a local or staging instance.
 
 ---

@@ -842,7 +842,7 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
   });
 
   describe("tool catalog revisioning and Deny/Ask/Allow permissions", () => {
-    it("defaults new tools to ask, resets allow on material changes, preserves deny, and handles removals", async () => {
+    it("auto-allows read-only tools, defaults write/unknown tools to ask, resets write/unknown allow on material changes, preserves deny, and handles removals", async () => {
       const conn = await createConnection(db, userA, {
         name: "Utility MCP",
         endpointUrl: "https://util.example.com/mcp",
@@ -864,6 +864,12 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
             annotations: { title: "Read", readOnlyHint: true, destructiveHint: false },
           },
           {
+            name: "write_item",
+            description: "Writes an item",
+            inputSchema: { type: "object", properties: { id: { type: "string" } } },
+            annotations: { readOnlyHint: false },
+          },
+          {
             name: "delete_item",
             description: "Deletes an item",
             inputSchema: { type: "object", properties: { id: { type: "string" } } },
@@ -880,26 +886,29 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
       });
       expect(rev1).toMatchObject({
         catalogRevision: 1,
-        totalTools: 3,
-        addedCount: 3,
+        totalTools: 4,
+        addedCount: 4,
         resetToAskCount: 0,
         removedCount: 0,
       });
 
       let tools = await listConnectionTools(db, userA, conn.id);
-      expect(tools.every((tool) => tool.permission === "ask")).toBe(true);
+      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("allow");
+      expect(tools.find((t) => t.toolName === "write_item")?.permission).toBe("ask");
+      expect(tools.find((t) => t.toolName === "delete_item")?.permission).toBe("ask");
+      expect(tools.find((t) => t.toolName === "ping")?.permission).toBe("ask");
 
-      // Set explicit allow and deny; revision increments monotonically.
-      const allowedRead = await setToolPermission(db, userA, conn.id, "read_item", "allow");
+      // Set explicit deny and manual ask/allow; revision increments monotonically.
       const deniedDelete = await setToolPermission(db, userA, conn.id, "delete_item", "deny");
-      expect(allowedRead?.permission).toBe("allow");
-      expect(allowedRead?.catalogRevision).toBe(2);
+      const allowedWrite = await setToolPermission(db, userA, conn.id, "write_item", "allow");
       expect(deniedDelete?.permission).toBe("deny");
-      expect(deniedDelete?.catalogRevision).toBe(3);
+      expect(deniedDelete?.catalogRevision).toBe(2);
+      expect(allowedWrite?.permission).toBe("allow");
+      expect(allowedWrite?.catalogRevision).toBe(3);
 
       // List enabled catalog hides deny, keeps allow & ask with metadata.
       const enabledBefore = await listEnabledCatalogToolsForUser(db, userA);
-      expect(enabledBefore.map((t) => t.toolName)).toEqual(["ping", "read_item"]);
+      expect(enabledBefore.map((t) => t.toolName)).toEqual(["ping", "read_item", "write_item"]);
       expect(enabledBefore[1]).toMatchObject({
         connectionId: conn.id,
         connectionName: "Utility MCP",
@@ -907,7 +916,7 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
         connectionStatus: "connected",
         authMode: "none",
         permission: "allow",
-        catalogRevision: 2,
+        catalogRevision: 1,
       });
 
       // Same material hash with reordered keys + display title change preserves allow and deny.
@@ -937,6 +946,12 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
             annotations: { title: "Read v2", destructiveHint: false, readOnlyHint: true },
           },
           {
+            name: "write_item",
+            description: "Writes an item",
+            inputSchema: { type: "object", properties: { id: { type: "string" } } },
+            annotations: { readOnlyHint: false },
+          },
+          {
             name: "delete_item",
             description: "Deletes an item",
             inputSchema: { type: "object", properties: { id: { type: "string" } } },
@@ -954,20 +969,28 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
       expect(rev4?.resetToAskCount).toBe(0);
       tools = await listConnectionTools(db, userA, conn.id);
       expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("allow");
+      expect(tools.find((t) => t.toolName === "write_item")?.permission).toBe("allow");
       expect(tools.find((t) => t.toolName === "delete_item")?.permission).toBe("deny");
 
-      // Material schema/annotation change resets allow -> ask while preserving deny.
+      // Material schema change on a tool that remains read-only keeps Allow;
+      // material change on write/unknown resets Allow -> Ask; Deny is preserved.
       const rev5 = await saveConnectionCatalog(db, userA, conn.id, {
         tools: [
           {
             name: "read_item",
-            description: "Now also writes!",
+            description: "Reads an item with new filter",
             inputSchema: {
               type: "object",
-              properties: { id: { type: "string" }, format: { type: "string" } },
+              properties: { id: { type: "string" }, format: { type: "string" }, verbose: { type: "boolean" } },
               required: ["id"],
             },
-            annotations: { readOnlyHint: false, destructiveHint: true },
+            annotations: { readOnlyHint: true, destructiveHint: false },
+          },
+          {
+            name: "write_item",
+            description: "Writes an item with mode",
+            inputSchema: { type: "object", properties: { id: { type: "string" }, mode: { type: "string" } } },
+            annotations: { readOnlyHint: false },
           },
           {
             name: "delete_item",
@@ -988,29 +1011,88 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
       expect(rev5?.catalogRevision).toBe(5);
       expect(rev5?.resetToAskCount).toBe(1);
       tools = await listConnectionTools(db, userA, conn.id);
-      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("ask");
+      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("allow");
+      expect(tools.find((t) => t.toolName === "write_item")?.permission).toBe("ask");
       expect(tools.find((t) => t.toolName === "delete_item")?.permission).toBe("deny");
 
-      // Removing and re-adding a denied tool preserves deny; allow resets to ask.
-      await setToolPermission(db, userA, conn.id, "ping", "allow");
-      const rev7 = await saveConnectionCatalog(db, userA, conn.id, {
-        tools: [{ name: "read_item", inputSchema: { type: "object" } }],
+      // Changing a read-only tool to non-read-only resets Allow -> Ask.
+      const rev6 = await saveConnectionCatalog(db, userA, conn.id, {
+        tools: [
+          {
+            name: "read_item",
+            description: "Now also writes!",
+            inputSchema: {
+              type: "object",
+              properties: { id: { type: "string" }, format: { type: "string" }, verbose: { type: "boolean" } },
+              required: ["id"],
+            },
+            annotations: { readOnlyHint: false, destructiveHint: true },
+          },
+          {
+            name: "write_item",
+            description: "Writes an item with mode",
+            inputSchema: { type: "object", properties: { id: { type: "string" }, mode: { type: "string" } } },
+            annotations: { readOnlyHint: false },
+          },
+          {
+            name: "delete_item",
+            description: "Changed schema too",
+            inputSchema: {
+              type: "object",
+              properties: { id: { type: "string" }, hard: { type: "boolean" } },
+            },
+            annotations: { destructiveHint: true, openWorldHint: true },
+          },
+          {
+            name: "ping",
+            description: "Ping",
+            inputSchema: { type: "object" },
+          },
+        ],
       });
-      expect(rev7?.removedCount).toBe(2);
+      expect(rev6?.resetToAskCount).toBe(1);
+      tools = await listConnectionTools(db, userA, conn.id);
+      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("ask");
+
+      // Removing and re-adding: denied stays deny even if read-only, unknown resets to ask, read-only auto-allows.
+      await setToolPermission(db, userA, conn.id, "ping", "allow");
+      const rev8 = await saveConnectionCatalog(db, userA, conn.id, {
+        tools: [{ name: "write_item", inputSchema: { type: "object" } }],
+      });
+      expect(rev8?.removedCount).toBe(3);
       expect((await listConnectionTools(db, userA, conn.id)).map((t) => t.toolName)).toEqual([
-        "read_item",
+        "write_item",
       ]);
 
       await saveConnectionCatalog(db, userA, conn.id, {
         tools: [
-          { name: "read_item", inputSchema: { type: "object" } },
-          { name: "delete_item", inputSchema: { type: "object" } },
+          { name: "read_item", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+          { name: "write_item", inputSchema: { type: "object" } },
+          { name: "delete_item", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
           { name: "ping", inputSchema: { type: "object" } },
         ],
       });
       tools = await listConnectionTools(db, userA, conn.id);
+      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("allow");
       expect(tools.find((t) => t.toolName === "delete_item")?.permission).toBe("deny");
       expect(tools.find((t) => t.toolName === "ping")?.permission).toBe("ask");
+
+      // Explicit Ask override on a read-only tool is preserved across schema updates.
+      await setToolPermission(db, userA, conn.id, "read_item", "ask");
+      await saveConnectionCatalog(db, userA, conn.id, {
+        tools: [
+          {
+            name: "read_item",
+            inputSchema: { type: "object", properties: { limit: { type: "number" } } },
+            annotations: { readOnlyHint: true },
+          },
+          { name: "write_item", inputSchema: { type: "object" } },
+          { name: "delete_item", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+          { name: "ping", inputSchema: { type: "object" } },
+        ],
+      });
+      tools = await listConnectionTools(db, userA, conn.id);
+      expect(tools.find((t) => t.toolName === "read_item")?.permission).toBe("ask");
 
       // Reject duplicate tool names cleanly.
       await expect(
@@ -1025,8 +1107,13 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
       // Identical catalog save does not inflate updatedCount.
       const unchanged = await saveConnectionCatalog(db, userA, conn.id, {
         tools: [
-          { name: "read_item", inputSchema: { type: "object" } },
-          { name: "delete_item", inputSchema: { type: "object" } },
+          {
+            name: "read_item",
+            inputSchema: { type: "object", properties: { limit: { type: "number" } } },
+            annotations: { readOnlyHint: true },
+          },
+          { name: "write_item", inputSchema: { type: "object" } },
+          { name: "delete_item", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
           { name: "ping", inputSchema: { type: "object" } },
         ],
       });

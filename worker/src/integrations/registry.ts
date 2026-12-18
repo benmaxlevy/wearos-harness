@@ -48,7 +48,9 @@ import {
   computeToolMaterialHash,
   connectionCasBindings,
   connectionSecretCasBindings,
+  defaultToolPermission,
   grantlessEnabledStatus,
+  isReadOnlyHint,
   maskClientId,
   normalizeEndpoint,
   normalizeIssuer,
@@ -57,6 +59,7 @@ import {
   normalizeRedirectUri,
   normalizeScopeString,
   normalizeScopes,
+  parseJsonObject,
   requireName,
   requireNonEmpty,
   resolveNowIso,
@@ -1486,7 +1489,7 @@ export async function consumeMcpOAuthTransaction(
   };
 }
 
-/** Saves a refreshed tool catalog with CAS revision guards; defaults new tools to Ask, resets Allow on material changes, and preserves Deny. */
+/** Saves a refreshed tool catalog with CAS revision guards; auto-allows read-only tools, defaults write/unknown tools to Ask, resets write/unknown Allow on material changes, and preserves Deny. */
 export async function saveConnectionCatalog(
   db: D1Database,
   userId: string,
@@ -1541,7 +1544,8 @@ export async function saveConnectionCatalog(
       const prev = existingByName.get(item.tool.name);
       const nextTitle = item.tool.title ?? null;
       const nextDescription = item.tool.description ?? null;
-      let nextPermission: McpToolPermission = "ask";
+      const defaultPermission = defaultToolPermission(item.tool.annotations);
+      let nextPermission: McpToolPermission = defaultPermission;
 
       if (!prev) {
         addedCount++;
@@ -1555,10 +1559,19 @@ export async function saveConnectionCatalog(
         if (prev.present_in_catalog === 0) addedCount++;
         else if (materialChanged || metadataChanged) updatedCount++;
 
-        if (prev.permission === "deny") nextPermission = "deny";
-        else if (materialChanged) {
-          if (prev.permission === "allow") resetToAskCount++;
-          nextPermission = "ask";
+        if (prev.permission === "deny") {
+          nextPermission = "deny";
+        } else if (prev.present_in_catalog === 0) {
+          nextPermission = defaultPermission;
+        } else if (materialChanged) {
+          if (defaultPermission === "allow") {
+            const prevAnnotations = prev.annotations_json ? parseJsonObject(prev.annotations_json) : null;
+            nextPermission =
+              prev.permission === "ask" && isReadOnlyHint(prevAnnotations) ? "ask" : "allow";
+          } else {
+            if (prev.permission === "allow") resetToAskCount++;
+            nextPermission = "ask";
+          }
         } else {
           nextPermission = prev.permission;
         }

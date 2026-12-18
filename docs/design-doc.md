@@ -142,7 +142,7 @@ Removed legacy routes: `/setup/google/connect`, `/setup/google/callback`, `/admi
 ### 3.4 Capture, Permission, Approval, Reconnect & Undo Contracts
 
 #### Tool Permissions (`mcp_connection_tools.permission`)
-New tools default to `ask`. Material changes to tool identity, schema, or behavior reset `allow` → `ask` and invalidate pending approvals; explicit `deny` is preserved across revisions.
+Explicitly read-only tools (`readOnlyHint: true`) default to `allow`; write and unknown tools default to `ask`. Material changes to write/unknown tools (or transitions away from read-only) reset `allow` → `ask` and invalidate pending approvals; explicit `deny` is preserved across revisions.
 
 | Policy | Exposed to Gemini | Runtime enforcement |
 | :--- | :--- | :--- |
@@ -316,7 +316,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
      * Google Tasks: `https://tasksmcp.googleapis.com/mcp/v1` (scope `https://www.googleapis.com/auth/tasks`)
      * Google Calendar: `https://calendarmcp.googleapis.com/mcp/v1` (scope `https://www.googleapis.com/auth/calendar.events`)
    * Choose **OAuth 2.0**, supply issuer/endpoints (`https://accounts.google.com`, `https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`) if metadata discovery is incomplete, select the saved OAuth profile, and complete consent. The Worker's `augmentGoogleAuthorizationUrl()` adds both `access_type=offline` and `prompt=consent` automatically when missing on Google authorization URLs.
-4. **Review tool permissions:** Newly discovered tools default to **Ask**. Explicitly choose **Allow** for read/write tools you want executed without a watch prompt, or **Deny** to hide and block them.
+4. **Review tool permissions:** Read-only tools (`readOnlyHint: true`) default to **Allow**; write and unknown tools default to **Ask**. Explicitly choose **Allow** for write/unknown tools you want executed without a watch prompt, **Ask** to require confirmation for a read-only tool, or **Deny** to hide and block any tool.
 5. **Non-Google MCP servers:**
    * **Static token / API key:** Enter the HTTPS endpoint, choose **Token / API key**, supply `Authorization` (Bearer) or a validated custom header.
    * **OAuth 2.0 (CIMD / DCR / manual):** Enter the HTTPS endpoint, choose **Auto-detect** or **OAuth 2.0**; the Worker prefers CIMD (`/oauth/client-metadata.json`), falls back to DCR when advertised, or prompts for manual/profile client credentials.

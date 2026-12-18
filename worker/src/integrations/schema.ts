@@ -11,7 +11,8 @@ import type {
   ToolSchemaDiagnosticReason,
 } from "../types/integrations";
 import type { McpToolCallOutcome } from "../types/mcpClient";
-import { canonicalizeValue } from "./helpers";
+import { canonicalizeValue, isReadOnlyHint } from "./helpers";
+export { isReadOnlyHint };
 
 export const MAX_DYNAMIC_TOOLS = 48;
 export const MAX_SCHEMA_DEPTH = 6;
@@ -84,10 +85,6 @@ function sanitizeInlineText(input: string, maxChars: number): string {
   const cleaned = input.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
-}
-
-export function isReadOnlyHint(annotations: Record<string, unknown> | null | undefined): boolean {
-  return annotations?.readOnlyHint === true;
 }
 
 /**

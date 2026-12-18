@@ -285,6 +285,18 @@ function extractBehaviorAnnotations(
   return behavioral;
 }
 
+/** Returns true only when MCP annotations explicitly mark the tool read-only (`readOnlyHint === true`). */
+export function isReadOnlyHint(annotations: Record<string, unknown> | null | undefined): boolean {
+  return annotations?.readOnlyHint === true;
+}
+
+/** Auto-allows explicitly read-only tools and defaults write/unknown tools to per-invocation Ask. */
+export function defaultToolPermission(
+  annotations: Record<string, unknown> | null | undefined,
+): McpToolPermission {
+  return isReadOnlyHint(annotations) ? "allow" : "ask";
+}
+
 /** Computes a deterministic hash over tool identity, normalized inputSchema, and behavioral annotations. */
 export async function computeToolMaterialHash(tool: CatalogToolInput): Promise<string> {
   return sha256Hex(
@@ -328,7 +340,7 @@ function parseScopesJson(raw: string): string[] {
   }
 }
 
-function parseJsonObject(raw: string): Record<string, unknown> {
+export function parseJsonObject(raw: string): Record<string, unknown> {
   const parsed = JSON.parse(raw) as unknown;
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
     ? (parsed as Record<string, unknown>)

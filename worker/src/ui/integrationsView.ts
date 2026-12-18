@@ -814,7 +814,7 @@ export function renderConsentOutcomeHtml(input: {
             <h1>Authorization complete</h1>
             <p class="subtitle">${escapeHtml(outcome.connection.name)} (<span class="mono">${escapeHtml(outcome.connection.endpointHost)}</span>) is connected.</p>
           </div>
-          <div class="notice notice-success" role="status">Verified OAuth grant saved · ${escapeHtml(toolLabel)}. New tools default to Ask until you change them.</div>
+          <div class="notice notice-success" role="status">Verified OAuth grant saved · ${escapeHtml(toolLabel)}. Read-only tools default to Allow; write and unknown tools default to Ask until you change them.</div>
           <div class="button-row">
             <a href="/setup/integrations/${encodedId}/tools" class="btn btn-primary">Review tools</a>
             <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Connection details</a>
@@ -1215,7 +1215,7 @@ export function renderToolPermissionsHtml(input: {
         </div>
       </div>
       ${renderNotice(input.notice)}
-      <div class="notice notice-info" role="note"><strong>Deny</strong> hides and blocks a tool. <strong>Ask</strong> (default for new tools) requires per-invocation watch approval. <strong>Allow</strong> executes immediately when authorized. Server annotations are informational only. Material schema changes reset Allow to Ask while preserving Deny.</div>
+      <div class="notice notice-info" role="note"><strong>Deny</strong> hides and blocks a tool. <strong>Ask</strong> (default for write/unknown tools) requires per-invocation watch approval. <strong>Allow</strong> (default for read-only tools) executes immediately when authorized. Material changes to write or unknown tools reset Allow to Ask while preserving Deny.</div>
       ${toolsHtml}
     `,
   });
