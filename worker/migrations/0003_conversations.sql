@@ -1,0 +1,5 @@
+CREATE TABLE conversations (conversation_id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, PRIMARY KEY(user_id, conversation_id));
+CREATE INDEX idx_conversations_owner_updated ON conversations(user_id, updated_at DESC, conversation_id DESC);
+CREATE TABLE conversation_turns (user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, client_capture_id TEXT NOT NULL, conversation_id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT, created_at TEXT NOT NULL, actions_json TEXT NOT NULL, search_used INTEGER, search_source_count INTEGER, fingerprint TEXT, response_json TEXT, PRIMARY KEY(user_id, client_capture_id), FOREIGN KEY(user_id, conversation_id) REFERENCES conversations(user_id, conversation_id) ON DELETE CASCADE);
+CREATE INDEX idx_turns_conversation ON conversation_turns(conversation_id, created_at, client_capture_id);
+CREATE TABLE deleted_conversation_captures (user_id TEXT NOT NULL, client_capture_id TEXT NOT NULL, PRIMARY KEY(user_id, client_capture_id));
