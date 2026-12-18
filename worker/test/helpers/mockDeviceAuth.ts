@@ -4,8 +4,13 @@ import type { DeviceAuthRow } from "../../src/types/pairing";
 export function mockDeviceAuth() {
   const devices = new Map<string, DeviceAuthRow>();
   const db = {
+    batch: async () => [],
     prepare(query: string) {
       if (query !== "SELECT user_id, revoked_at FROM devices WHERE token_hash = ?") {
+        if (/conversation_turns|deleted_conversation_captures/.test(query)) {
+          return { bind: () => ({ first: async () => null }) };
+        }
+        if (/conversations/.test(query)) return { bind: () => ({}) };
         throw new Error("Unexpected device auth query");
       }
       return {

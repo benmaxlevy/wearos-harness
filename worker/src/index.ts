@@ -1,3 +1,5 @@
+import { historyRoutes } from "./history-routes";
+import { getHistoryContext, getSavedHistoryResponse, isDeletedHistoryCapture, saveHistoryTurn } from "./history";
 import { Hono, type Context } from "hono";
 import type { Env, AppVariables, ApiErrorResponse } from "./types/env";
 import type { AgentInput } from "./types/gemini";
@@ -94,6 +96,7 @@ app.post("/setup/devices/link", handleSetupLinkDevice);
 app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);
 app.use("/v1/*", requireWatchAuth);
+app.route("/v1", historyRoutes);
 app.post("/v1/capture", async (c) => {
   const invalid = () =>
     c.json(
@@ -188,19 +191,37 @@ app.post("/v1/capture", async (c) => {
         timezone,
       };
     }
-    const journal = new Journal(c.env.PIPELINE_KV, `work:${key}`, decision);
-    if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
-    if (await journal.get("cancelled"))
-      return c.json({ error: "capture_cancelled", display_summary: "Capture cancelled by Undo" }, 409);
     const fingerprint = await sha256Hex(JSON.stringify([
       input.recordedAt, input.timezone, input.kind,
       input.kind === "text" ? input.transcript : await sha256Hex(input.buffer),
       input.kind === "audio" ? input.mimeType : "", ...(previous_client_capture_id ? [previous_client_capture_id] : []),
     ]));
+    if (c.env.DB) {
+      if (await isDeletedHistoryCapture(c.env.DB, userId, client_capture_id)) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+      const priorResponse = await getSavedHistoryResponse(c.env.DB, userId, client_capture_id);
+      if (priorResponse?.response_json) {
+        if (priorResponse.fingerprint !== fingerprint) return invalid();
+        return c.json(JSON.parse(priorResponse.response_json) as CaptureResponse, 200);
+      }
+    }
+    const journal = new Journal(c.env.PIPELINE_KV, `work:${key}`, decision);
+    if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
+    if (await journal.get("cancelled"))
+      return c.json({ error: "capture_cancelled", display_summary: "Capture cancelled by Undo" }, 409);
     const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}` }));
     if (saved.fingerprint !== fingerprint) return invalid();
     if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
+    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"] } | boolean>("search-nonreplayable");
+    if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
+    const durable = previous_client_capture_id && c.env.DB
+      ? await getHistoryContext(c.env.DB, userId, previous_client_capture_id, 4) : null;
+    if (previous_client_capture_id && c.env.DB && !durable && await isDeletedHistoryCapture(c.env.DB, userId, previous_client_capture_id))
+      return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
     const context = await journal.memo("context", async () => {
+      if (durable) return durable.turns.flatMap(turn => [
+        { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
+        { role: "model" as const, parts: [{ text: JSON.stringify({ answer: turn.answer?.slice(0, 4000), actions: turn.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] },
+      ]);
       if (!previous_client_capture_id) return [];
       const completed = await c.env.PIPELINE_KV.get<CaptureResponse>(`idem:${userId}:${previous_client_capture_id}`, "json");
       if (!completed || completed.error) return null;
@@ -208,8 +229,14 @@ app.post("/v1/capture", async (c) => {
       return prior?.context ?? null;
     });
     if (!context) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
-    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"] } | boolean>("search-nonreplayable");
-    if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
+    async function saveUndo(entries: UndoEntry[]) {
+      const snapshot = JSON.stringify(entries);
+      const version = await sha256Hex(snapshot);
+      await journal.memo(`undo-saved-${version}`, async () => {
+        await c.env.PIPELINE_KV.put(`undo:${userId}:${saved.id}`, snapshot, { expirationTtl: 86400 });
+        return true;
+      });
+    }
     const agentInput = { ...input, context };
     const run = async () => {
       try {
@@ -239,14 +266,6 @@ app.post("/v1/capture", async (c) => {
         { error: result.status, display_summary: "Multiple matches found" },
         409,
       );
-    async function saveUndo(entries: UndoEntry[]) {
-      const snapshot = JSON.stringify(entries);
-      const version = await sha256Hex(snapshot);
-      await journal.memo(`undo-saved-${version}`, async () => {
-        await c.env.PIPELINE_KV.put(`undo:${userId}:${saved.id}`, snapshot, { expirationTtl: 86400 });
-        return true;
-      });
-    }
     if (result.failure instanceof ApprovalRequired) {
       await journal.memo("partial", async () => {
         await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
@@ -257,20 +276,42 @@ app.post("/v1/capture", async (c) => {
       return c.json(approvalResponse(result.failure, { capture_id: saved.id, actions: result.actions }), 409);
     }
     const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
-    const response: CaptureResponse = {
+    const shouldSave = !failure && !!c.env.DB && (!!result.answer || !!durable);
+    const conversationId = shouldSave ? (durable?.conversation_id ?? client_capture_id) : undefined;
+    const persistedResponse: CaptureResponse = {
       capture_id: saved.id,
       client_capture_id,
+      ...(conversationId ? { conversation_id: conversationId } : {}),
       transcript: result.transcript,
       actions: result.actions,
       ...(result.answer ? { answer: result.answer } : {}),
-      ...(result.search_used ? { search_used: true, search_suggestions_html: result.search_suggestions_html, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
+      ...(result.search_used ? { search_used: true, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
       ...(failure && { error: failure.error }),
       display_summary: formatDisplaySummary(result.display_summary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
+    const response: CaptureResponse = {
+      ...persistedResponse,
+      ...(result.search_used && result.search_suggestions_html ? { search_suggestions_html: result.search_suggestions_html } : {}),
+    };
     await saveUndo(result.undoEntries);
     if (result.search_used) await journal.put("search-nonreplayable", { capture_id: saved.id, actions: result.actions });
-    if (!failure && !result.search_used) {
+    let threadDeleted = false;
+    if (shouldSave && c.env.DB) {
+      const storedId = await saveHistoryTurn(c.env.DB, {
+        userId, clientCaptureId: client_capture_id,
+        ...(durable && typeof previous_client_capture_id === "string" ? { previousClientCaptureId: previous_client_capture_id } : {}),
+        question: result.transcript, answer: result.answer, createdAt: new Date().toISOString(), actions: result.actions,
+        searchUsed: result.search_used, searchSourceCount: result.search_source_count,
+        fingerprint, responseJson: JSON.stringify(persistedResponse),
+      });
+      if (durable && !storedId) {
+        if (!result.actions.length) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+        delete response.conversation_id;
+        threadDeleted = true;
+      }
+    }
+    if (!failure && !threadDeleted && !result.search_used) {
       const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
       await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
     }

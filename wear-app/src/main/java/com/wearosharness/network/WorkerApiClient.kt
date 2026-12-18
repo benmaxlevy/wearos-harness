@@ -6,6 +6,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -33,7 +34,20 @@ data class CaptureResponseDto(
     val displaySubtitle: String,
     val answer: String? = null,
     val searchUsed: Boolean = false,
+    val searchSourceCount: Int? = null,
+    val conversationId: String? = null,
 )
+
+data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
+data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null)
+data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
+sealed interface HistoryResult<out T> {
+    data class Success<T>(val value: T) : HistoryResult<T>
+    data object Unauthorized : HistoryResult<Nothing>
+    data object NotFound : HistoryResult<Nothing>
+    data object Unavailable : HistoryResult<Nothing>
+}
+data class ConversationPage(val conversations: List<ConversationSummary>, val nextCursor: String?)
 
 data class ApprovalPromptDto(
     val id: String,
@@ -123,6 +137,47 @@ class WorkerApiClient(
 
     val setupPageUrl: String
         get() = "$normalizedBaseUrl/setup"
+
+    suspend fun listConversations(token: String, cursor: String? = null): HistoryResult<ConversationPage> = withContext(Dispatchers.IO) {
+        val url = "$normalizedBaseUrl/v1/conversations".toHttpUrl().newBuilder().addQueryParameter("limit", "20")
+            .apply { if (cursor != null) addQueryParameter("cursor", cursor) }.build()
+        historyRequest(token, url.toString()) { json ->
+            val rows = json.getJSONArray("conversations")
+            val conversations = (0 until rows.length()).map { i ->
+                val row = rows.getJSONObject(i)
+                ConversationSummary(row.getString("conversation_id"), row.getString("title"), row.getString("updated_at"))
+            }
+            ConversationPage(conversations, if (json.isNull("next_cursor")) null else json.getString("next_cursor"))
+        }
+    }
+
+    suspend fun getConversation(token: String, id: String): HistoryResult<ConversationDetail> = withContext(Dispatchers.IO) {
+        val url = "$normalizedBaseUrl/v1/conversations".toHttpUrl().newBuilder().addPathSegment(id).build()
+        historyRequest(token, url.toString()) { json ->
+            val turns = json.getJSONArray("turns")
+            ConversationDetail(json.getString("conversation_id"), json.getString("title"), (0 until turns.length()).map { i ->
+                val turn = turns.getJSONObject(i)
+                ConversationTurn(turn.getString("client_capture_id"), turn.getString("question"),
+                    if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
+                    parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn))
+            })
+        }
+    }
+
+    private fun <T> historyRequest(token: String, url: String, parse: (JSONObject) -> T): HistoryResult<T> {
+        val request = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                when (response.code) {
+                    200 -> try { HistoryResult.Success(parse(JSONObject(response.body?.string().orEmpty()))) }
+                           catch (_: JSONException) { HistoryResult.Unavailable }
+                    401 -> HistoryResult.Unauthorized
+                    404 -> HistoryResult.NotFound
+                    else -> HistoryResult.Unavailable
+                }
+            }
+        } catch (_: IOException) { HistoryResult.Unavailable }
+    }
 
     suspend fun startPairing(label: String = DEFAULT_DEVICE_LABEL): PairingStartResult =
         withContext(Dispatchers.IO) {
@@ -427,6 +482,12 @@ class WorkerApiClient(
         )
     }
 
+    private fun sourceCount(json: JSONObject): Int? {
+        if (!json.optBoolean("search_used", false)) return null
+        val value = json.opt("search_source_count")
+        return (value as? Int)?.takeIf { it >= 0 }
+    }
+
     private fun parseCaptureSuccess(json: JSONObject?): CaptureApiOutcome {
         if (json == null) return CaptureApiOutcome.RetryableError("Malformed capture response")
         val captureId = json.optString("capture_id", "")
@@ -450,6 +511,8 @@ class WorkerApiClient(
                 displaySubtitle = displaySubtitle,
                 answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
                 searchUsed = json.optBoolean("search_used", false),
+                searchSourceCount = sourceCount(json),
+                conversationId = json.optString("conversation_id", "").takeIf { it.isNotBlank() },
             ),
         )
     }

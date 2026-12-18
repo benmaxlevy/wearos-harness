@@ -1,0 +1,48 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createMockD1 } from './helpers/mockD1';
+import { Hono } from 'hono';
+import { historyRoutes } from '../src/history-routes';
+import type { AppVariables, Env } from '../src/types/env';
+import { deleteConversation, getConversation, getHistoryContext, listConversations, saveHistoryTurn } from '../src/history';
+
+describe('durable history D1', () => {
+  let db: D1Database;
+  let dispose: () => Promise<void>;
+  beforeAll(async () => {
+    ({db,dispose} = await createMockD1());
+    for (const id of ['one','two']) await db.prepare(`INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES(?,?,?,?)`).bind(id,id,'2026-01-01','2026-01-01').run();
+  });
+  afterAll(async () => { await dispose?.(); });
+  it('isolates equal IDs across owners, supports retry, bounded context, pagination and deletion', async () => {
+    const turn = {clientCaptureId:'same',question:'First question',answer:'First answer',searchUsed:true,searchSourceCount:2,createdAt:'2026-01-01T00:00:00.000Z',actions:[]};
+    expect(await Promise.all([saveHistoryTurn(db,{...turn,userId:'one'}),saveHistoryTurn(db,{...turn,userId:'one'}),saveHistoryTurn(db,{...turn,userId:'two'})])).toEqual(['same','same','same']);
+    for (let i=1;i<=3;i++) await saveHistoryTurn(db,{...turn,userId:'one',clientCaptureId:`turn${i}`,previousClientCaptureId:i===1?'same':`turn${i-1}`,createdAt:`2026-01-0${i+1}T00:00:00.000Z`});
+    expect((await getConversation(db,'one','same'))?.turns).toHaveLength(4);
+    expect((await getConversation(db,'two','same'))?.turns).toHaveLength(1);
+    expect((await getConversation(db,'two','same'))?.turns[0]).toMatchObject({search_used:true,search_source_count:2});
+    expect((await getHistoryContext(db,'one','turn3',2))?.turns.map(t=>t.client_capture_id)).toEqual(['turn2','turn3']);
+    await saveHistoryTurn(db,{...turn,userId:'one',clientCaptureId:'other',createdAt:'2026-02-01T00:00:00.000Z'});
+    const first = await listConversations(db,'one',1);
+    expect(first.map(c=>c.conversation_id)).toEqual(['other','same']);
+    expect((await listConversations(db,'one',1,first[0])).map(c=>c.conversation_id)).toEqual(['same']);
+    expect(await deleteConversation(db,'one','same','2026-03-01')).toBe(true);
+    expect(await getConversation(db,'one','same')).toBeNull();
+    expect(await getHistoryContext(db,'one','turn3')).toBeNull();
+    expect(await saveHistoryTurn(db,{...turn,userId:'one'})).toBeNull();
+    expect((await getConversation(db,'two','same'))?.turns).toHaveLength(1);
+    expect((await db.prepare('SELECT question FROM conversation_turns WHERE user_id=? AND conversation_id=?').bind('one','same').all()).results).toEqual([]);
+  });
+  it('validates pagination and serves only the authenticated owner', async () => {
+    const app = new Hono<{Bindings: Env; Variables: AppVariables}>();
+    app.use('*', async (c, next) => { c.set('userId', 'two'); await next(); });
+    app.route('/v1', historyRoutes);
+    const env = { DB: db } as Env;
+    const list = await app.request('/v1/conversations?limit=1', {}, env);
+    expect(list.status).toBe(200);
+    expect((await list.json() as {conversations: unknown[]}).conversations).toHaveLength(1);
+    expect((await app.request('/v1/conversations/other', {}, env)).status).toBe(404);
+    expect((await app.request('/v1/conversations?cursor=invalid', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/conversations?limit=0', {}, env)).status).toBe(400);
+  });
+
+});

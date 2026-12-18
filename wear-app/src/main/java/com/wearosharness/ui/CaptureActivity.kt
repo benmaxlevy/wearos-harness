@@ -48,6 +48,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.offset
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
@@ -175,6 +178,10 @@ class CaptureActivity : ComponentActivity() {
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
                     onAnswerBack = { controller.dismissAnswer() },
+                    onHistory = { lifecycleScope.launch { controller.openHistory() } },
+                    onHistoryBack = { controller.dismissHistory() },
+                    onHistoryMore = { lifecycleScope.launch { controller.openHistory(true) } },
+                    onConversation = { id -> lifecycleScope.launch { controller.openConversation(id) } },
                     onVibrate = ::vibratePattern,
                 )
             }
@@ -285,6 +292,10 @@ private fun CaptureScreenContent(
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
     onAnswerBack: () -> Unit,
+    onHistory: () -> Unit,
+    onHistoryBack: () -> Unit,
+    onHistoryMore: () -> Unit,
+    onConversation: (String) -> Unit,
     onVibrate: (LongArray) -> Unit,
 ) {
     when (state) {
@@ -297,7 +308,15 @@ private fun CaptureScreenContent(
             state = state,
             onStartRecording = onStartRecording,
             onRelinkWatch = onRelinkWatch,
+            onHistory = onHistory,
         )
+
+        is CaptureState.HistoryLoading -> { BackHandler(onBack = onHistoryBack); ProgressScreen("Loading...") }
+        is CaptureState.HistoryList -> HistoryScreen(state, onHistoryBack, onStartRecording, onConversation, onHistoryMore)
+        is CaptureState.HistoryUnavailable -> HistoryMessage("History unavailable", "Try again",
+            { state.conversationId?.let(onConversation) ?: onHistory() },
+            if (state.conversationId != null) onHistory else onHistoryBack)
+        is CaptureState.ConversationUnavailable -> HistoryMessage("Conversation unavailable", "Back to list", onHistory, onHistory)
 
         is CaptureState.Recording -> RecordingScreen(
             state = state,
@@ -350,6 +369,7 @@ private fun ReadyScreen(
     state: CaptureState.Ready,
     onStartRecording: () -> Unit,
     onRelinkWatch: () -> Unit,
+    onHistory: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -373,6 +393,9 @@ private fun ReadyScreen(
                 },
                 colors = ChipDefaults.primaryChipColors(),
             )
+            Box(Modifier.size(44.dp).background(Color(0xFF303030), CircleShape).clickable(onClick = onHistory), Alignment.Center) {
+                Icon(Icons.Rounded.History, contentDescription = "History", tint = Color.White)
+            }
             if (state.pendingCount > 0) {
                 Text(
                     text = "${state.pendingCount} queued offline",
@@ -466,17 +489,33 @@ private fun AnswerScreen(
             .background(Color(0xFF303030), CircleShape).clickable(onClick = onBack), Alignment.Center) {
             Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
         }
-        if (state.searchUsed) Icon(Icons.Rounded.Language, contentDescription = "Web search used",
-            modifier = Modifier.align(Alignment.TopCenter).padding(start = 100.dp, top = 18.dp).size(18.dp), tint = Color(0xFFA8C7FA))
+        if (state.searchUsed) Row(Modifier.align(Alignment.TopCenter).padding(start = 100.dp, top = 18.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Language, contentDescription = "Web search used", modifier = Modifier.size(18.dp), tint = Color(0xFFA8C7FA))
+            state.searchSourceCount?.let { Text(" $it", color = Color(0xFFA8C7FA), fontSize = 12.sp) }
+        }
         Column(Modifier.fillMaxSize().padding(start = 28.dp, end = 28.dp, top = 52.dp, bottom = 62.dp)
             .focusRequester(focus).onRotaryScrollEvent { event ->
                 scope.launch { scroll.scrollBy(event.verticalScrollPixels) }; true
             }.focusable().verticalScroll(scroll),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Text(state.text, color = Color.White, fontSize = if (state.text.length < 100) 19.sp else 16.sp,
-                textAlign = if (state.text.length < 100) TextAlign.Center else TextAlign.Start,
-                modifier = Modifier.fillMaxWidth())
-            state.actionSummary?.let { Text("✓ $it", color = Color(0xFF4ADE80), textAlign = TextAlign.Center) }
+            if (state.fromHistory && state.historyTurns.isNotEmpty()) {
+                state.historyTurns.forEachIndexed { index, turn ->
+                    Text(turn.question, color = Color(0xFFA8C7FA), fontSize = 14.sp, modifier = Modifier.fillMaxWidth())
+                    if (!turn.answer.isNullOrBlank()) Text(turn.answer, color = Color.White, fontSize = 16.sp, modifier = Modifier.fillMaxWidth())
+                    if (turn.actions.isNotEmpty()) Text("✓ " + turn.actions.joinToString { it.title }, color = Color(0xFF4ADE80), fontSize = 13.sp)
+                    if (turn.searchUsed && index > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Language, contentDescription = "Web search used", modifier = Modifier.size(14.dp), tint = Color(0xFFA8C7FA))
+                        turn.searchSourceCount?.let { Text(" $it", color = Color(0xFFA8C7FA), fontSize = 12.sp) }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            } else {
+                Text(state.text, color = Color.White, fontSize = if (state.text.length < 100) 19.sp else 16.sp,
+                    textAlign = if (state.text.length < 100) TextAlign.Center else TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth())
+                state.actionSummary?.let { Text("✓ $it", color = Color(0xFF4ADE80), textAlign = TextAlign.Center) }
+            }
             if (state.canUndo) CompactChip(onClick = onUndo, label = { Text("Undo") })
         }
         if (scroll.maxValue > 0) Box(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)
@@ -488,6 +527,66 @@ private fun AnswerScreen(
         }
     }
 }
+
+@Composable
+private fun HistoryMessage(message: String, action: String, onAction: () -> Unit, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    Box(Modifier.fillMaxSize().background(Color.Black).padding(22.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(message, color = Color.White, textAlign = TextAlign.Center)
+            CompactChip(onClick = onAction, label = { Text(action) })
+        }
+        Box(Modifier.align(Alignment.TopCenter).size(40.dp)
+            .background(Color(0xFF303030), CircleShape).clickable(onClick = onBack), Alignment.Center) {
+            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, onSpeak: () -> Unit,
+                          onConversation: (String) -> Unit, onMore: () -> Unit) {
+    BackHandler(onBack = onBack)
+    if (state.conversations.isEmpty() && state.nextCursor == null) {
+        HistoryMessage("No conversations yet", "Speak", onSpeak, onBack)
+        return
+    }
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Column(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 50.dp, bottom = 12.dp)
+            .focusRequester(focus).onRotaryScrollEvent { scope.launch { scroll.scrollBy(it.verticalScrollPixels) }; true }
+            .focusable().verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            state.conversations.forEach { item ->
+                Row(Modifier.fillMaxWidth().background(Color(0xFF282A2D), RoundedCornerShape(16.dp))
+                    .clickable { onConversation(item.id) }.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(item.title, color = Color.White, fontSize = 14.sp, maxLines = 2)
+                        Text(formatHistoryDate(item.updatedAt), color = Color.LightGray, fontSize = 11.sp)
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Open conversation", tint = Color.White)
+                }
+            }
+            if (state.nextCursor != null) CompactChip(onClick = onMore,
+                label = { Text(if (state.loadingMore) "Loading..." else if (state.pageError) "Try again" else "More") },
+                enabled = !state.loadingMore)
+        }
+        Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp).size(40.dp)
+            .background(Color(0xFF303030), CircleShape).clickable(onClick = onBack), Alignment.Center) {
+            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+        }
+    }
+}
+
+private fun formatHistoryDate(value: String): String = try {
+    val date = java.time.OffsetDateTime.parse(value).atZoneSameInstant(java.time.ZoneId.systemDefault())
+    val today = java.time.LocalDate.now()
+    if (date.toLocalDate() == today) date.format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))
+    else date.format(java.time.format.DateTimeFormatter.ofPattern("MMM d"))
+} catch (_: java.time.DateTimeException) { value }
 
 @Composable
 private fun ProgressScreen(label: String) {

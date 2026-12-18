@@ -10,6 +10,8 @@ import com.wearosharness.network.PairingPollResult
 import com.wearosharness.network.PairingStartResult
 import com.wearosharness.network.UndoApiOutcome
 import com.wearosharness.network.WorkerApiClient
+import com.wearosharness.network.HistoryResult
+import com.wearosharness.network.ConversationTurn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -58,6 +60,7 @@ class CaptureController(
     private var previousAnswer: CaptureState.Answer? = null
     private data class RetryCapture(val id: String, val path: String, val mime: String, val recordedAt: String, val timezone: String)
     private var reconnectCapture: RetryCapture? = null
+    private var historyGeneration = 0
 
     suspend fun initialize(): CaptureState {
         val credential = credentialStore.getCredential()
@@ -234,6 +237,7 @@ class CaptureController(
             return null
         }
 
+        historyGeneration++
         previousAnswer = _state.value as? CaptureState.Answer
         val recording = CaptureState.Recording(
             clientCaptureId = uuidProvider(),
@@ -447,11 +451,64 @@ class CaptureController(
         }
     }
 
-    fun dismissAnswer() {
+    suspend fun openHistory(loadMore: Boolean = false) {
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
+        val existing = if (loadMore) _state.value as? CaptureState.HistoryList else null
+        if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
+        val generation = ++historyGeneration
+        _state.value = existing?.copy(loadingMore = true, pageError = false) ?: CaptureState.HistoryLoading
+        val result = apiClient.listConversations(credential.deviceToken, existing?.nextCursor)
+        if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
+        when (result) {
+            is HistoryResult.Success -> _state.value = CaptureState.HistoryList(
+                (existing?.conversations.orEmpty() + result.value.conversations).distinctBy { it.id }, result.value.nextCursor)
+            HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
+            else -> _state.value = existing?.copy(loadingMore = false, pageError = true) ?: CaptureState.HistoryUnavailable()
+        }
+    }
+
+    suspend fun openConversation(id: String) {
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
+        val generation = ++historyGeneration
+        _state.value = CaptureState.HistoryLoading
+        val result = apiClient.getConversation(credential.deviceToken, id)
+        if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
+        when (result) {
+            is HistoryResult.Success -> {
+                val turns = result.value.turns.asReversed()
+                val latest = turns.firstOrNull()
+                _state.value = if (latest == null) CaptureState.ConversationUnavailable else CaptureState.Answer(
+                    clientCaptureId = latest.clientCaptureId, captureId = "", text = latest.answer ?: "",
+                    searchUsed = latest.searchUsed, actionSummary = latest.actions.takeIf { it.isNotEmpty() }?.joinToString { it.title },
+                    canUndo = false, fromHistory = true, historyTurns = turns, searchSourceCount = latest.searchSourceCount, conversationId = result.value.id)
+            }
+            HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
+            HistoryResult.NotFound -> _state.value = CaptureState.ConversationUnavailable
+            HistoryResult.Unavailable -> _state.value = CaptureState.HistoryUnavailable(id)
+        }
+    }
+
+    private suspend fun historyUnauthorized(userId: String) {
+        queueManager.handleAuthFailureForUser(userId)
+        if (autoStartPairingOnUnauthorized) startPairingInBackground("Watch link revoked. Link again.")
+        else transitionToLinkRequired("Watch link revoked. Link again.")
+    }
+
+    fun dismissHistory() {
+        historyGeneration++
         previousAnswer = null
         val credential = credentialStore.getCredential()
-        if (credential != null) _state.value = CaptureState.Ready(credential.label, credential.userId)
-        else transitionToLinkRequired()
+        if (credential == null || credentialStore.isAuthPaused()) transitionToLinkRequired()
+        else _state.value = CaptureState.Ready(credential.label, credential.userId)
+    }
+
+    fun dismissAnswer() {
+        if ((_state.value as? CaptureState.Answer)?.fromHistory == true) {
+            previousAnswer = null
+            scope.launch { openHistory() }
+        } else dismissHistory()
     }
 
     fun requestRelink() {
@@ -473,11 +530,14 @@ class CaptureController(
                 reconnectCapture = null
                 queueManager.markUploaded(clientCaptureId, audioFilePath)
                 val response = outcome.response
-                _state.value = if (!response.answer.isNullOrBlank()) {
-                    CaptureState.Answer(clientCaptureId, response.captureId, response.answer,
+                _state.value = if (!response.answer.isNullOrBlank() || (previousAnswer?.fromHistory == true && response.actions.isNotEmpty())) {
+                    CaptureState.Answer(clientCaptureId, response.captureId, response.answer.orEmpty(),
                         response.searchUsed, response.displaySummary.takeIf { response.actions.isNotEmpty() },
                         response.actions.any { it.op in listOf("create", "update", "delete") },
-                        previousAnswer?.fromHistory ?: false)
+                        previousAnswer?.fromHistory ?: false,
+                        if (previousAnswer?.fromHistory == true) listOf(ConversationTurn(clientCaptureId, response.transcript,
+                            response.answer, recordedAtIso, response.actions, response.searchUsed, response.searchSourceCount)) + previousAnswer!!.historyTurns
+                        else emptyList(), response.searchSourceCount, response.conversationId ?: previousAnswer?.conversationId)
                 } else CaptureState.Confirmed(response.captureId, response.displaySummary, response.displaySubtitle)
             }
 
@@ -585,6 +645,7 @@ class CaptureController(
     }
 
     private fun transitionToLinkRequired(errorMessage: String? = null) {
+        historyGeneration++
         previousAnswer = null
         reconnectCapture = null
         _state.value = CaptureState.LinkRequired(
