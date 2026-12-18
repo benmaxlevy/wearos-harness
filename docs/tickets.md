@@ -459,7 +459,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-017` — Answer Questions and Maintain Conversation Context
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-012`, `WKR-015`
 - Extend the Gemini prompt and result types in `worker/src/tools.ts`, `worker/src/agent.ts`, and `worker/src/types/` to answer informational requests directly and use the existing read-only tools for personal-data questions. General questions work without a Tasks/Calendar Google grant. Default to one or two concise sentences and provide longer responses when the question calls for them. Return readable plain text with paragraph breaks as appropriate.
 - Extend `POST /v1/capture` for both JSON and multipart requests. Add optional `answer` text to successful responses, independent of `actions`, and an optional `previous_client_capture_id` to requests for spoken follow-ups. Keep the existing response fields and use a concise `display_summary` for older watch clients. Read-only answers have no undo entries; mixed requests retain Undo for their actual mutations.
@@ -476,31 +476,31 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-018` — Optional Google Search Grounding
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-017`
 - Add `GEMINI_SEARCH_ENABLED = "false"` to `worker/wrangler.toml`, the environment type and setup documentation. Only enable the tool for an explicit `true` setting, so existing and free-tier deployments continue to answer with model knowledge and existing personal-data tools.
 - Verify search grounding and custom function calling together with the configured Gemini model and its `generateContent` endpoint. Preserve the server-side tool context across turns where required. Gemini chooses whether a search is useful.
-- Return an optional `search_used` boolean derived from actual grounding metadata for the answer. Enabling search alone does not set the indicator. Handle unavailable search or quota failures without duplicating writes or reporting ungrounded information as searched.
-- Keep the main answer view compact, as shown in the [long grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-177) and [short grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40). Display a small blue globe beside Back for actual search use. Google requires its associated search suggestions to accompany grounded results and restricts storing grounded content, while permitting limited storage of answer text for user-visible chat history. Resolve the compact suggestion display and ensure the capture journal, cached responses, conversation context, delayed delivery, and saved history comply before enabling this integration in a deployment. The web history may provide a fuller presentation of search attribution where permitted. [Grounding documentation](https://aistudio.google.com/docs/google-search) · [Grounding terms](https://aistudio.google.com/docs/terms#grounding-with-google-search) · [Pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
+- Return an optional `search_used` boolean derived from actual grounding metadata for the answer, together with an optional integer `search_source_count` representing distinct web source URLs returned by Gemini. Show the globe alone if the provider supplies no source count. Enabling search alone does not set the indicator. Handle unavailable search or quota failures without duplicating writes or reporting ungrounded information as searched. Discard raw source URLs and grounding payloads after the live response; retain only permitted answer text, search-use indication, and count in shared history.
+- Keep the main answer view compact, as shown in the [long grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-177) and [short grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40). Display a small blue globe beside Back, followed by the optional source count (for example, 6). Google requires its associated search suggestions to accompany grounded results and restricts storing grounded content, while permitting limited storage of answer text for user-visible chat history. Resolve the compact live suggestion display and ensure the capture journal, cached responses, conversation context, delayed delivery, and saved history comply before enabling this integration in a deployment. The web history may provide the search-use indicator and count. [Grounding documentation](https://aistudio.google.com/docs/google-search) · [Grounding terms](https://aistudio.google.com/docs/terms#grounding-with-google-search) · [Pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
 
 #### Acceptance Criteria
 
 - [ ] Missing or disabled configuration sends no search tool; both knowledge questions and existing action flows succeed in that mode.
-- [ ] Enabled configuration permits grounded questions, and `search_used` accurately indicates actual search use. The flag remains absent or false for ordinary answers.
+- [ ] Enabled configuration permits grounded questions, and `search_used` accurately indicates actual search use. `search_source_count` counts distinct reported web sources; missing source metadata omits the count. Ordinary answers omit the count and keep the flag absent or false.
 - [ ] Function calling, mixed requests, retries, and quota/error handling are covered by mocked tests. Verify real search compatibility separately on a paid project when available.
 - [ ] The grounded-result display and temporary data handling satisfy Google's requirements before the optional feature is enabled.
 
 ### `WEAR-002` — Answer Screen and Spoken Follow-ups
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-017` (search display depends on `WKR-018`)
 - **Design references:** [Short answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-96), [follow-up recording](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-107), [contextual answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-122), [mixed answer and action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-209), and [grounded answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40).
-- Parse optional `answer` and `search_used` in `WorkerApiClient`; route successful answers from `CaptureController` to an answer state. Accept responses from older Workers. Show Undo on a mixed answer/action result when its capture has reversible mutations. Preserve the existing four-second confirmation for action-only requests.
+- Parse optional `answer`, `search_used`, and `search_source_count` in `WorkerApiClient`; route successful answers from `CaptureController` to an answer state. Accept responses from older Workers. Show Undo on a mixed answer/action result when its capture has reversible mutations. Preserve the existing four-second confirmation for action-only requests.
 - Match the Figma answer layout with a black background, a circular Back control centered at the top, a fixed blue microphone button centered at the bottom, and an independently scrollable answer area between them. Center short answers and left-align longer ones, with approximately 19sp and 16sp text respectively at the 240dp reference size, using responsive circular safe areas. Show a scroll indicator when content overflows, support touch and rotary scrolling, and keep the microphone accessible while scrolling. Give the answer a single completion haptic and keep it visible until dismissed.
 - Back returns a new answer to the main screen and a reopened saved conversation to its list. The main ready screen owns the History icon. For a mixed result, show the answer, green action confirmation, Undo for eligible mutations, and the microphone. Keep controls legible and reachable on the round display with larger accessibility text sizes.
 - Pressing the microphone begins a new recording while retaining the current conversation reference. Return to the previous answer if the new recording is cancelled. Replace the displayed answer when the follow-up succeeds, with scrolling reset to the top. Preserve the session across successive follow-ups while the answer flow is active, including through approval and retry where applicable. Closing the answer flow or launching a fresh capture starts over; relinking clears the active conversation. `WEAR-004` adds access to earlier saved conversations.
 - The follow-up recording screen shows the Follow-up label, red microphone, elapsed time, Tap to send, and Cancel. While the request runs, show the processing spinner and Working text. Use the same answer layout for the next successful answer.
-- Show a subtle blue globe to the right of Back only for answers that actually used web search, with an accessible description. Final suggestion placement for grounded answers follows `WKR-018`; the primary answer text follows the Figma design.
+- Show a subtle blue globe to the right of Back only for answers that actually used web search, with an accessible description and the optional source count next to it (e.g. globe 6). If the count is unavailable, render the globe alone. Final suggestion placement for grounded answers follows `WKR-018`; the primary answer text follows the Figma design.
 
 #### Acceptance Criteria
 
@@ -512,7 +512,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WEAR-003` — Deliver Answers from Queued Captures
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WEAR-004`
 - **Design references:** [Saved offline](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-223) and [main screen with unread answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-231).
 - Update `CaptureQueueManager`, `UploadCaptureWorker`, and the Room persistence layer so an answer received after a background upload is available for the original account in conversation history on the next watch launch. Reuse server-backed history for the answer and retain references for unread results locally where needed. Persist the follow-up reference with queued recordings and approval retries, and preserve existing pending captures through a database migration if needed.
@@ -528,9 +528,9 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-019` — Shared Conversation History and Resume API
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-017`
-- Add conversation and turn storage in D1, owned by the linked account's internal `userId`. Store question transcripts, answer text, timestamps, actual search-use indication, and any action confirmation belonging to the exchange. Group turns into conversations using the follow-up reference. The plan includes question-and-answer conversations and actions within them.
+- Add conversation and turn storage in D1, owned by the linked account's internal `userId`. Store question transcripts, answer text, timestamps, actual search-use indication, optional reported source count, and any action confirmation belonging to the exchange. Group turns into conversations using the follow-up reference. The plan includes question-and-answer conversations and actions within them.
 - Persist each completed conversational capture once by `client_capture_id`, including background uploads, and return its conversation reference alongside the capture response. A retry or resumed approval must reuse the same recorded turn. Derive a short conversation title from the initial question.
 - Add authenticated, paginated `GET /v1/conversations` and `GET /v1/conversations/:conversation_id` endpoints for the watch. Reuse the same account-scoped history queries in the web portal. Return newest conversations first, with title, timestamp, and ordered turns. Use the existing device authentication and browser session boundaries respectively.
 - Allow `POST /v1/capture` to resume a saved conversation through its previous turn reference even after the short-lived capture journal expires. Build a bounded recent context per request, preserve independent conversation ordering and idempotency, and keep the existing 24-hour Undo window. A history read or resume must never replay a prior mutation.
@@ -545,7 +545,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WKR-020` — Web Conversation History
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-019`
 - Add a History link to the signed-in Worker setup portal and a responsive `/setup/history` page. Reuse the existing session cookie scoped to `/setup` and resolve ownership on the server.
 - Present a newest-first list of conversational threads with short titles and dates. Opening a thread shows all user questions and assistant answers in order, with action confirmations where relevant and search attribution consistent with `WKR-018`. Support pagination on the list and deletion of a selected conversation with confirmation and the existing CSRF protection.
@@ -558,7 +558,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WEAR-004` — Watch Conversation History and Resume
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WEAR-002`, `WKR-019`
 - **Design references:** [Main screen](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-69), [conversation list](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-133), [reopened thread](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-162), [empty history](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-289), [history unavailable](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-302), and [deleted conversation](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-316).
 - Add a history icon to the main ready screen. Preserve immediate recording on a normal linked-watch launch. Cancelling that recording or dismissing a response exposes the ready screen and history control. A saved conversation returns to the history list through Back.
@@ -575,7 +575,7 @@ Use the existing voice recording interaction for general questions, personal-dat
 
 ### `WEAR-005` — Refresh Main Capture and System Screens to Match Figma
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WEAR-003` (includes `WEAR-002` and `WEAR-004`)
 - **Design references:** [Ready](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-69), [Recording](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-81), [Processing](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-91), [Task confirmation](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-192), [Approval](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-244), [Reconnect Google](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-261), and [Pairing](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-273).
 - Establish consistent reusable Wear Compose colors, type, spacing, and controls based on the Figma dark palette. Use black backgrounds, pale blue primary controls, dark secondary pills, green success, red recording and errors, and amber attention states. Respect the round display and accessible touch targets; scale from the logical reference for the actual watch display.
