@@ -388,6 +388,27 @@ it("answers general questions for a fresh user with zero integrations and minima
   expect(requests[0]?.tools).toBeUndefined();
 });
 
+it("persists and replays an action-only capture from durable history after the KV response expires", async () => {
+  await connectGoogle(userA());
+  parts.push(
+    [call("create_task", { title: "Buy milk" })],
+    [{ text: JSON.stringify({ status: "ok", transcript: "Buy milk", display_summary: "Task created", display_subtitle: "" }) }],
+  );
+  const first = await capture();
+  expect(first.status).toBe(201);
+  const original = await first.json() as CaptureResponse;
+  expect(original.actions).toHaveLength(1);
+  await env.PIPELINE_KV.delete(`idem:${userA()}:${id}`);
+
+  const retry = await capture();
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual(original);
+  expect(requests).toHaveLength(2);
+  const history = await app.request(`/v1/conversations/${id}`, { headers: { Authorization: `Bearer ${key}` } }, env);
+  expect(history.status).toBe(200);
+  expect(await history.json()).toMatchObject({ turns: [{ actions: [{ title: "Buy milk" }] }] });
+});
+
 it("moves a Calendar event preserving untouched fields, then restores its snapshot on Undo", async () => {
   await connectGoogle(userA());
   parts.push(
@@ -801,7 +822,7 @@ it("recovers capture result storage after a confirmed write without repeating it
   });
   try {
     expect((await capture()).status).toBe(502);
-    expect((await capture()).status).toBe(201);
+    expect((await capture()).status).toBe(200);
     expect((await capture()).status).toBe(200);
     expect(requests).toHaveLength(2);
     expect(mutations).toEqual(["task:create"]);

@@ -456,7 +456,7 @@ describe("WKR-015 watch pairing and device management", () => {
       headers: { Authorization: `Bearer ${linked.device_token}` },
     });
     expect(undoRes.status).toBe(200);
-    expect((await undoRes.json()) as UndoResponse).toEqual({
+    expect((await undoRes.json()) as UndoResponse).toMatchObject({
       capture_id: captureBody.capture_id,
       undone: true,
       reverted_count: 1,
@@ -847,7 +847,7 @@ describe("WKR-015 watch pairing and device management", () => {
       headers: { Authorization: `Bearer ${aliceWatch.deviceToken}` },
     });
     expect(aliceUndo.status).toBe(200);
-    expect((await aliceUndo.json()) as UndoResponse).toEqual({
+    expect((await aliceUndo.json()) as UndoResponse).toMatchObject({
       capture_id: captureBody.capture_id,
       undone: true,
       reverted_count: 1,

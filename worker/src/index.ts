@@ -57,7 +57,7 @@ import {
 } from "./integrations/routes";
 import { McpApprovalRequired, McpExecutionError } from "./integrations/dispatcher";
 import { runCaptureAgent } from "./agent";
-import { executeUndo } from "./undo";
+import { executeUndo, getUndoProgress } from "./undo";
 import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
 import type { UndoEntry } from "./types/sinks";
 import type { ApprovalDecision } from "./types/mcp";
@@ -315,7 +315,8 @@ app.post("/v1/capture", async (c) => {
       const priorResponse = await getSavedHistoryResponse(c.env.DB, userId, client_capture_id);
       if (priorResponse?.response_json) {
         if (priorResponse.fingerprint !== fingerprint) return invalid();
-        return c.json(JSON.parse(priorResponse.response_json) as CaptureResponse, 200);
+        const prior = JSON.parse(priorResponse.response_json) as CaptureResponse;
+        return c.json(prior, prior.error ? failureStatus(prior.error) : 200);
       }
     }
     const journal = new Journal(c.env.PIPELINE_KV, `work:${key}`, decision);
@@ -339,7 +340,7 @@ app.post("/v1/capture", async (c) => {
     const context = await journal.memo("context", async () => {
       if (durable) return durable.turns.flatMap(turn => [
         { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
-        { role: "model" as const, parts: [{ text: JSON.stringify({ answer: turn.answer?.slice(0, 4000), actions: turn.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] },
+        { role: "model" as const, parts: [{ text: JSON.stringify({ answer: turn.answer?.slice(0, 2000), actions: turn.actions.slice(0, 8).map(a => ({ domain: String(a.domain).slice(0, 40), op: String(a.op).slice(0, 24), title: a.title.slice(0, 160), provider: a.provider?.slice(0, 80) })), integrations: turn.mcp_actions?.slice(0, 6).map(a => ({ provider: a.connectionName.slice(0, 80), tool: a.toolName.slice(0, 100), result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed" })) }) }] },
       ]);
       if (!previous_client_capture_id) return [];
       const completed = await c.env.PIPELINE_KV.get<CaptureResponse>(`idem:${userId}:${previous_client_capture_id}`, "json");
@@ -386,23 +387,36 @@ app.post("/v1/capture", async (c) => {
         409,
       );
     if (result.failure instanceof ApprovalRequired || result.failure instanceof McpApprovalRequired) {
+      const irreversibleCount = result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
       await journal.memo("partial", async () => {
         await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
         return true;
       });
       await saveUndo(result.undoEntries);
+      await c.env.PIPELINE_KV.put(`undo-meta:${userId}:${saved.id}`, JSON.stringify({ irreversible_count: irreversibleCount }), { expirationTtl: 86400 });
       await rememberApproval(journal, result.failure);
       return c.json(
         approvalResponse(result.failure, {
           capture_id: saved.id,
           actions: result.actions,
           ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+          undo_available: result.undoEntries.length ? (irreversibleCount ? "partial" : "available") : "unavailable",
+          irreversible_count: irreversibleCount,
         }),
         409,
       );
     }
     const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
-    const shouldSave = !failure && !!c.env.DB && (!!result.answer || !!durable);
+    const confirmedActionCount = result.actions.length + (result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0);
+    const unknownOutcome = failure?.error === "write_outcome_unknown";
+    const failedIntegration = result.mcpActions?.some((action) => action.isError) ?? false;
+    const outcome = unknownOutcome ? "unknown" : failure || failedIntegration ? (confirmedActionCount ? "partial" : "failed")
+      : confirmedActionCount ? "completed" : result.answer ? "answer" : "no_changes";
+    const displaySummary = unknownOutcome ? "Outcome unknown; check the integration before retrying"
+      : (failure || failedIntegration) && confirmedActionCount ? "Some changes completed"
+      : failure ? failure.display_summary : failedIntegration ? "Integration error" : result.display_summary;
+    const awaitingAuthorization = failure?.error === "connection_authorization_required" || failure?.error === "google_authorization_required";
+    const shouldSave = !awaitingAuthorization && !!c.env.DB && (!!result.answer || !!durable || !!result.actions.length || !!result.mcpActions?.length);
     const conversationId = shouldSave ? (durable?.conversation_id ?? client_capture_id) : undefined;
     const persistedResponse: CaptureResponse = {
       capture_id: saved.id,
@@ -411,6 +425,12 @@ app.post("/v1/capture", async (c) => {
       transcript: result.transcript,
       actions: result.actions,
       ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+      undo_available: result.undoEntries.length
+        ? (result.mcpActions?.some((action) => !action.isReadOnly && !action.isError) ? "partial" : "available")
+        : "unavailable",
+      irreversible_count: result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0,
+      confirmed_action_count: confirmedActionCount,
+      outcome,
       ...(result.answer ? { answer: result.answer } : {}),
       ...(result.search_used ? { search_used: true, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
       ...(failure && {
@@ -420,7 +440,7 @@ app.post("/v1/capture", async (c) => {
         ...(failure.connection_name ? { connection_name: failure.connection_name } : {}),
         ...(failure.tool_name ? { tool_name: failure.tool_name } : {}),
       }),
-      display_summary: formatDisplaySummary(result.display_summary),
+      display_summary: formatDisplaySummary(displaySummary),
       display_subtitle: formatDisplaySubtitle(result.display_subtitle),
     };
     const response: CaptureResponse = {
@@ -428,6 +448,15 @@ app.post("/v1/capture", async (c) => {
       ...(result.search_used && result.search_suggestions_html ? { search_suggestions_html: result.search_suggestions_html } : {}),
     };
     await saveUndo(result.undoEntries);
+    const irreversibleCount = result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
+    await c.env.PIPELINE_KV.put(`undo-meta:${userId}:${saved.id}`, JSON.stringify({ irreversible_count: irreversibleCount }), { expirationTtl: 86400 });
+    if (awaitingAuthorization) {
+      await journal.memo("partial", async () => {
+        await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
+        return true;
+      });
+      return c.json(response, 403);
+    }
     if (result.search_used) {
       await journal.put("search-nonreplayable", {
         capture_id: saved.id,
@@ -451,7 +480,7 @@ app.post("/v1/capture", async (c) => {
       }
     }
     if (!failure && !threadDeleted && !result.search_used) {
-      const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 4000), actions: result.actions.map(a => ({ domain: a.domain, op: a.op, title: a.title })) }) }] }].slice(-8);
+      const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 2000), actions: result.actions.slice(0, 8).map(a => ({ domain: a.domain, op: a.op, title: a.title.slice(0, 160), provider: a.provider?.slice(0, 80) })), integrations: result.mcpActions?.slice(0, 6).map(a => ({ provider: a.connectionName.slice(0, 80), tool: a.toolName.slice(0, 100), result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed" })) }) }] }].slice(-8);
       await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
     }
     if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
@@ -473,16 +502,26 @@ app.delete("/v1/capture/:capture_id", async (c) => {
   if (locks.some(lock => inFlight.has(lock)))
     return c.json({ error: "upstream_error", display_summary: "Undo in progress" }, 502);
   for (const lock of locks) inFlight.add(lock);
+  let revertedBefore = 0;
   try {
+    revertedBefore = (await getUndoProgress(c.env, userId, captureId))?.total_reverted_count ?? 0;
     if (pending) await new Journal(c.env.PIPELINE_KV, `work:${pending}`).memo("cancelled", async () => true);
     const result = await executeUndo(c.env, userId, captureId, journal);
     return result
       ? c.json(result, 200)
       : c.json({ error: "not_found", display_summary: "Item not found" }, 404);
   } catch (error) {
-    if (!(error instanceof ApprovalRequired || error instanceof McpApprovalRequired)) throw error;
-    await rememberApproval(journal, error);
-    return c.json(approvalResponse(error, { capture_id: captureId, undone: false }), 409);
+    const progress = await getUndoProgress(c.env, userId, captureId);
+    const fields = { ...progress, capture_id: captureId, undone: false, reverted_count: Math.max(0, (progress?.total_reverted_count ?? 0) - revertedBefore) };
+    if (error instanceof ApprovalRequired || error instanceof McpApprovalRequired) {
+      await rememberApproval(journal, error);
+      return c.json(approvalResponse(error, fields), 409);
+    }
+    if (error instanceof McpExecutionError || error instanceof GoogleActionError || error instanceof UpstreamError) {
+      const failure = errorResponse(error);
+      return c.json({ ...failure, ...fields }, failureStatus(failure.error));
+    }
+    throw error;
   } finally {
     for (const lock of locks) inFlight.delete(lock);
   }

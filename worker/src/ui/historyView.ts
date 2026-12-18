@@ -94,11 +94,17 @@ export function renderHistoryDetailHtml(input: {
               ${turn.actions
                 .map(
                   (action) =>
-                    `<li><span class="action-tag">${escapeHtml(action.domain)} · ${escapeHtml(action.op)}</span><span>${escapeHtml(action.detail || action.title)}</span></li>`,
+                    `<li><span class="action-tag">${escapeHtml(action.connection_name || action.provider || action.domain)} · ${escapeHtml(action.op)}</span><span>${escapeHtml(action.detail || action.title)}${action.reversible === false ? " · Cannot be undone" : ""}</span></li>`,
                 )
                 .join("")}
             </ul>
           </div>`
+        : "";
+      const mcpActionsHtml = turn.mcp_actions?.length
+        ? `<div class="actions-box"><h2>Integrations</h2><ul class="actions-list">${turn.mcp_actions.map((action) => {
+            const kind = action.isError ? "Failed" : action.isReadOnly ? "Read" : "Write confirmed";
+            return `<li><span class="action-tag">${escapeHtml(action.connectionName)} · ${escapeHtml(kind)}</span><span>${escapeHtml(action.toolName)}${action.summary ? ` · ${escapeHtml(action.summary)}` : ""}</span></li>`;
+          }).join("")}</ul></div>`
         : "";
 
       return `
@@ -114,6 +120,8 @@ export function renderHistoryDetailHtml(input: {
           ${answerHtml}
           ${searchHtml}
           ${actionsHtml}
+          ${mcpActionsHtml}
+          ${turn.error ? `<p class="search-pill">Outcome: ${escapeHtml(turn.error)}</p>` : ""}
         </article>`;
     })
     .join("");

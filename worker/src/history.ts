@@ -1,6 +1,49 @@
 import type { CaptureAction } from './types/capture';
 import { primaryD1 } from './db';
 import type { ConversationRow, TurnRow, HistoryTurn, SaveTurn } from './types/history';
+function historyTurn(r: TurnRow & { response_json?: string | null }): HistoryTurn {
+  let response: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = r.response_json ? JSON.parse(r.response_json) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) response = parsed as Record<string, unknown>;
+  } catch { /* malformed legacy response metadata is ignored */ }
+  let actions: CaptureAction[] = [];
+  try {
+    const parsed: unknown = JSON.parse(r.actions_json);
+    if (Array.isArray(parsed)) actions = parsed.filter((action) =>
+      action && typeof action === "object" && typeof action.domain === "string" &&
+      typeof action.op === "string" && typeof action.title === "string" &&
+      (action.detail === undefined || typeof action.detail === "string") &&
+      (action.provider === undefined || typeof action.provider === "string") &&
+      (action.connection_name === undefined || typeof action.connection_name === "string"),
+    ) as CaptureAction[];
+  } catch { /* malformed legacy action metadata is ignored */ }
+  const mcpActions = Array.isArray(response.mcp_actions) ? response.mcp_actions.filter((action) =>
+    action && typeof action === "object" && typeof action.connectionName === "string" &&
+    typeof action.toolName === "string" && typeof action.summary === "string" &&
+    typeof action.isReadOnly === "boolean" && typeof action.isError === "boolean",
+  ) as HistoryTurn["mcp_actions"] : undefined;
+  const undoAvailable = ["available", "partial", "unavailable"].includes(String(response.undo_available))
+    ? response.undo_available as HistoryTurn["undo_available"] : undefined;
+  return {
+    client_capture_id: r.client_capture_id,
+    question: r.question,
+    answer: r.answer,
+    created_at: r.created_at,
+    actions,
+    ...(mcpActions ? { mcp_actions: mcpActions } : {}),
+    ...(typeof response.capture_id === "string" ? { capture_id: response.capture_id } : {}),
+    ...(typeof response.error === "string" ? { error: response.error } : {}),
+    ...(["answer", "completed", "partial", "failed", "unknown", "no_changes"].includes(String(response.outcome)) ? { outcome: response.outcome as HistoryTurn["outcome"] } : {}),
+    ...(undoAvailable ? { undo_available: undoAvailable } : {}),
+    ...(typeof response.irreversible_count === "number" && Number.isFinite(response.irreversible_count) ? { irreversible_count: response.irreversible_count } : {}),
+    ...(typeof response.confirmed_action_count === "number" && Number.isFinite(response.confirmed_action_count) ? { confirmed_action_count: response.confirmed_action_count } : {}),
+    ...(typeof response.total_reverted_count === "number" && Number.isFinite(response.total_reverted_count) ? { total_reverted_count: response.total_reverted_count } : {}),
+    ...(typeof response.remaining_count === "number" && Number.isFinite(response.remaining_count) ? { remaining_count: response.remaining_count } : {}),
+    ...(r.search_used === null ? {} : { search_used: !!r.search_used }),
+    ...(r.search_source_count === null ? {} : { search_source_count: r.search_source_count }),
+  };
+}
 async function resolve(db:D1Database,userId:string,id:string) { return primaryD1(db).prepare(`SELECT c.conversation_id FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.user_id=? AND c.deleted_at IS NULL`).bind(userId,id,userId).first<{conversation_id:string}>(); }
 /** Tombstones prevent retries from resurrecting deleted conversations. */
 export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<string | null> {
@@ -21,8 +64,8 @@ export async function listConversations(db: D1Database, userId: string, limit: n
 export async function getConversation(db: D1Database, userId: string, id: string) {
   const c = await primaryD1(db).prepare(`SELECT conversation_id,title,updated_at FROM conversations WHERE user_id=? AND conversation_id=? AND deleted_at IS NULL`).bind(userId,id).first<ConversationRow>();
   if (!c) return null;
-  const rows = await primaryD1(db).prepare(`SELECT t.client_capture_id,t.question,t.answer,t.created_at,t.actions_json,t.search_used,t.search_source_count FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND c.user_id=? AND c.conversation_id=? AND c.deleted_at IS NULL ORDER BY t.created_at,t.client_capture_id`).bind(userId,userId,id).all<TurnRow>();
-  return {...c, turns: rows.results.map((r): HistoryTurn => ({client_capture_id:r.client_capture_id,question:r.question,answer:r.answer,created_at:r.created_at,actions:JSON.parse(r.actions_json) as CaptureAction[],...(r.search_used === null ? {} : {search_used:!!r.search_used}),...(r.search_source_count === null ? {} : {search_source_count:r.search_source_count})}))};
+  const rows = await primaryD1(db).prepare(`SELECT t.client_capture_id,t.question,t.answer,t.created_at,t.actions_json,t.search_used,t.search_source_count,t.response_json FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND c.user_id=? AND c.conversation_id=? AND c.deleted_at IS NULL ORDER BY t.created_at,t.client_capture_id`).bind(userId,userId,id).all<TurnRow & {response_json:string|null}>();
+  return {...c, turns: rows.results.map(historyTurn)};
 }
 export async function deleteConversation(db: D1Database, userId: string, id: string, nowIso: string) {
   const result = await db.batch([
@@ -35,8 +78,8 @@ export async function deleteConversation(db: D1Database, userId: string, id: str
 export async function getHistoryContext(db: D1Database, userId: string, previousId: string, limit=10) {
   const row = await primaryD1(db).prepare(`SELECT c.conversation_id,t.created_at FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL`).bind(userId,previousId).first<{conversation_id:string;created_at:string}>();
   if (!row) return null;
-  const rows = await primaryD1(db).prepare(`SELECT t.client_capture_id,t.question,t.answer,t.created_at,t.actions_json,t.search_used,t.search_source_count FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.conversation_id=? AND c.deleted_at IS NULL AND (t.created_at < ? OR (t.created_at=? AND t.client_capture_id<=?)) ORDER BY t.created_at DESC,t.client_capture_id DESC LIMIT ?`).bind(userId,row.conversation_id,row.created_at,row.created_at,previousId,limit).all<TurnRow>();
-  return {conversation_id:row.conversation_id, turns:rows.results.reverse().map((r):HistoryTurn => ({client_capture_id:r.client_capture_id,question:r.question,answer:r.answer,created_at:r.created_at,actions:JSON.parse(r.actions_json),...(r.search_used === null ? {} : {search_used:!!r.search_used}),...(r.search_source_count === null ? {} : {search_source_count:r.search_source_count})}))};
+  const rows = await primaryD1(db).prepare(`SELECT t.client_capture_id,t.question,t.answer,t.created_at,t.actions_json,t.search_used,t.search_source_count,t.response_json FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.conversation_id=? AND c.deleted_at IS NULL AND (t.created_at < ? OR (t.created_at=? AND t.client_capture_id<=?)) ORDER BY t.created_at DESC,t.client_capture_id DESC LIMIT ?`).bind(userId,row.conversation_id,row.created_at,row.created_at,previousId,limit).all<TurnRow & { response_json: string | null }>();
+  return {conversation_id:row.conversation_id, turns:rows.results.reverse().map(historyTurn)};
 }
 
 export async function isDeletedHistoryCapture(db: D1Database, userId: string, id: string): Promise<boolean> {

@@ -4,6 +4,7 @@ import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
 import { mockKv } from "./helpers/mockKv";
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
+import { McpExecutionError } from "../src/integrations/dispatcher";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
 const id = "550e8400-e29b-41d4-a716-446655440000";
@@ -102,6 +103,55 @@ it("creates bounded displays and caches per user with 24 hour snapshots", async 
   expect(await (await post()).json()).toEqual(result);
   expect((await post()).status).toBe(200);
   expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+});
+
+it("classifies generic reads, errors, and confirmed writes separately for Undo metadata", async () => {
+  const summary = {
+    invocationId: "inv-1", connectionId: "conn-1", connectionName: "Remote",
+    toolName: "lookup", isReadOnly: true, isError: false, summary: "Read completed",
+    truncated: false, undoAvailable: false as const,
+  };
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "hello", actions: [], undoEntries: [], mcpActions: [summary],
+    display_summary: "Read completed", display_subtitle: "",
+  });
+  const readResponse = await post(body, { "Idempotency-Key": id });
+  expect(await readResponse.json()).toMatchObject({ undo_available: "unavailable", mcp_actions: [{ isReadOnly: true, isError: false }] });
+  const readCaptureId = (await env.PIPELINE_KV.get<{ capture_id: string }>(`idem:alice:${id}`, "json"))!.capture_id;
+  expect(await env.PIPELINE_KV.get(`undo-meta:alice:${readCaptureId}`, "json")).toMatchObject({ irreversible_count: 0 });
+
+  const errorId = "550e8400-e29b-41d4-a716-446655440001";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "hello", actions: [], undoEntries: [],
+    mcpActions: [{ ...summary, invocationId: "inv-2", isReadOnly: false, isError: true, summary: "Remote rejected" }],
+    display_summary: "Remote rejected", display_subtitle: "",
+  });
+  expect(await (await post({ ...body, client_capture_id: errorId }, { "Idempotency-Key": errorId })).json()).toMatchObject({ undo_available: "unavailable", outcome: "failed", confirmed_action_count: 0, mcp_actions: [{ isError: true }] });
+
+  const writeId = "550e8400-e29b-41d4-a716-446655440002";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "hello", actions: [], undoEntries: [],
+    mcpActions: [{ ...summary, invocationId: "inv-3", isReadOnly: false, summary: "Remote write confirmed" }],
+    display_summary: "Remote write confirmed", display_subtitle: "",
+  });
+  const writeResponse = await post({ ...body, client_capture_id: writeId }, { "Idempotency-Key": writeId });
+  const writeResult = await writeResponse.json() as { capture_id: string; undo_available: string };
+  expect(writeResult.undo_available).toBe("unavailable");
+  expect(await env.PIPELINE_KV.get(`undo-meta:alice:${writeResult.capture_id}`, "json")).toMatchObject({ irreversible_count: 1 });
+});
+it("keeps a partial capture awaiting connection authorization resumable under its original ID", async () => {
+  const summary = { invocationId: "inv-1", connectionId: "conn-1", connectionName: "Remote", toolName: "write", isReadOnly: false, isError: false, summary: "Write confirmed", truncated: false, undoAvailable: false as const };
+  const result = { status: "ok" as const, transcript: "hello", actions: [], undoEntries: [], mcpActions: [summary], display_summary: "Done", display_subtitle: "" };
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({ ...result, failure: new McpExecutionError("connection_authorization_required", "Reconnect another server", { connectionId: "conn-2", connectionName: "Second" }) }).mockResolvedValueOnce(result);
+  const pending = await post();
+  expect(pending.status).toBe(403);
+  const pendingBody = await pending.json() as { capture_id: string };
+  expect(pendingBody).toMatchObject({ error: "connection_authorization_required", outcome: "partial", irreversible_count: 1 });
+  expect(await env.PIPELINE_KV.get(`idem:alice:${id}`)).toBeNull();
+  const resumed = await post();
+  expect(resumed.status).toBe(201);
+  expect(await resumed.json()).toMatchObject({ capture_id: pendingBody.capture_id, outcome: "completed", confirmed_action_count: 1 });
+  expect(runCaptureAgent).toHaveBeenCalledTimes(2);
 });
 it("validates audio size and MIME", async () => {
   const send = (size: number, type: string) => {

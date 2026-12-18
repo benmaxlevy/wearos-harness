@@ -91,7 +91,7 @@ function result(
   if (!task.id) throw new UpstreamError(502, "google_tasks");
   const detail = [task.scheduledDate, task.scheduledTime?.slice(0, 5), task.timeZone].filter(Boolean).join(" ");
   return {
-    action: { domain: "tasks", op, title: task.title ?? "", external_id: task.id, backend: "mcp", detail },
+    action: { domain: "tasks", op, title: task.title ?? "", external_id: task.id, backend: "mcp", detail, provider: "Google Tasks", connection_id: context.connectionId, connection_name: context.connectionName, reversible: true },
     undoEntry: {
       domain: "tasks",
       op,

@@ -83,7 +83,7 @@ it("reverts in reverse order, skips completed entries, and is idempotent", async
     order.push("calendar");
   });
   const put = vi.spyOn(env.PIPELINE_KV, "put");
-  expect(await executeUndo(env, "alice", "cap")).toEqual({
+  expect(await executeUndo(env, "alice", "cap")).toMatchObject({
     capture_id: "cap",
     undone: true,
     reverted_count: 2,
@@ -93,7 +93,7 @@ it("reverts in reverse order, skips completed entries, and is idempotent", async
   expect(put).toHaveBeenCalledWith("undo:alice:cap", expect.any(String), {
     expirationTtl: 86400,
   });
-  expect(await executeUndo(env, "alice", "cap")).toEqual({
+  expect(await executeUndo(env, "alice", "cap")).toMatchObject({
     capture_id: "cap",
     undone: true,
     reverted_count: 0,
@@ -106,7 +106,7 @@ it("persists successful reverts once after failure and skips them on retry", asy
   const put = vi.spyOn(env.PIPELINE_KV, "put");
   await expect(executeUndo(env, "alice", "cap")).rejects.toThrow("upstream");
   expect(put).toHaveBeenCalledTimes(1);
-  expect(await executeUndo(env, "alice", "cap")).toEqual({
+  expect(await executeUndo(env, "alice", "cap")).toMatchObject({
     capture_id: "cap",
     undone: true,
     reverted_count: 1,
@@ -155,6 +155,18 @@ it("fails explicitly on legacy Keep Undo records without calling any bridge", as
   await expect(executeUndo(env, "alice", "legacy-keep")).rejects.toMatchObject({
     code: "legacy_integration_removed",
   });
+});
+
+it("reports irreversible-only and mixed legacy/MCP Undo availability accurately", async () => {
+  await env.PIPELINE_KV.put("undo:alice:irreversible", "[]");
+  await env.PIPELINE_KV.put("undo-meta:alice:irreversible", JSON.stringify({ irreversible_count: 1 }));
+  await expect(executeUndo(env, "alice", "irreversible")).resolves.toMatchObject({ undone: false, undo_available: "unavailable", irreversible_count: 1, reverted_count: 0 });
+  const legacy = { domain: "keep", op: "create", external_id: "old", container_id: "", before_snapshot: null, undone: false };
+  await env.PIPELINE_KV.put("undo:alice:mixed-legacy", JSON.stringify([
+    legacy, ...entries,
+  ]));
+  await expect(executeUndo(env, "alice", "mixed-legacy")).resolves.toMatchObject({ undone: false, partial: true, irreversible_count: 1, reverted_count: 2, remaining_count: 0 });
+  await expect(executeUndo(env, "alice", "mixed-legacy")).resolves.toMatchObject({ undone: false, partial: true, irreversible_count: 1, reverted_count: 0, remaining_count: 0 });
 });
 
 it("persists refreshed grant lineage when Undo pauses for approval", async () => {

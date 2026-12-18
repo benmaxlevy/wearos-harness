@@ -18,7 +18,7 @@ function result(
 ): SinkMutationResult {
   if (!event.id) throw new UpstreamError(502, "google_calendar");
   return {
-    action: { domain: "calendar", op, title: event.summary ?? "", external_id: event.id, backend: "mcp",
+    action: { domain: "calendar", op, title: event.summary ?? "", external_id: event.id, backend: "mcp", provider: "Google Calendar", connection_id: context.connectionId, connection_name: context.connectionName, reversible: true,
       detail: event.start?.dateTime ?? event.start?.date ?? "" },
     undoEntry: {
       domain: "calendar",
