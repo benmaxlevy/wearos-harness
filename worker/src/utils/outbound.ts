@@ -372,16 +372,22 @@ function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || /timed?\s*out/i.test(error.message));
 }
 
-function wrapBoundedResponse(response: Response, maxResponseBytes: number): Response {
+function wrapBoundedResponse(
+  response: Response,
+  maxResponseBytes: number,
+  onPolicyError?: (error: OutboundPolicyError) => void,
+): Response {
   const contentLengthHeader = response.headers.get("content-length");
   if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
     const declaredLength = Number(contentLengthHeader.trim());
     if (declaredLength > maxResponseBytes) {
       void response.body?.cancel().catch(() => {});
-      throw new OutboundPolicyError(
+      const err = new OutboundPolicyError(
         "response_too_large",
         `Outbound response exceeded ${maxResponseBytes} bytes`,
       );
+      onPolicyError?.(err);
+      throw err;
     }
   }
   if (!response.body || response.status === 204 || response.status === 205 || response.status === 304) {
@@ -399,12 +405,12 @@ function wrapBoundedResponse(response: Response, maxResponseBytes: number): Resp
       bytesRead += value.byteLength;
       if (bytesRead > maxResponseBytes) {
         await sourceReader.cancel().catch(() => {});
-        controller.error(
-          new OutboundPolicyError(
-            "response_too_large",
-            `Outbound response exceeded ${maxResponseBytes} bytes`,
-          ),
+        const err = new OutboundPolicyError(
+          "response_too_large",
+          `Outbound response exceeded ${maxResponseBytes} bytes`,
         );
+        onPolicyError?.(err);
+        controller.error(err);
         return;
       }
       controller.enqueue(value);
@@ -471,7 +477,7 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
 
       if (!REDIRECT_STATUSES.has(response.status)) {
         return maxResponseBytes !== undefined && maxResponseBytes > 0
-          ? wrapBoundedResponse(response, maxResponseBytes)
+          ? wrapBoundedResponse(response, maxResponseBytes, options?.onPolicyError)
           : response;
       }
 

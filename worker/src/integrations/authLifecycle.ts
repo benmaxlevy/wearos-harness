@@ -159,11 +159,7 @@ async function attemptAnonymousList(input: {
       headers: input.headers,
       timeoutMs: input.timeoutMs,
       maxToolPages: input.maxToolPages,
-      outbound: {
-        ...input.outbound,
-        timeoutMs: input.timeoutMs,
-        baseFetch: safe.fetch,
-      },
+      safeFetch: safe.fetch,
     });
     const tools = await session.listTools(input.maxToolPages);
     return {
@@ -468,11 +464,7 @@ export async function configureStaticTokenConnection(
       headers,
       timeoutMs,
       maxToolPages: input.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES,
-      outbound: {
-        ...input.outbound,
-        timeoutMs,
-        baseFetch: safe.fetch,
-      },
+      safeFetch: safe.fetch,
     });
     tools = await session.listTools(input.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES);
     protocolVersion = session.protocolVersion ?? null;

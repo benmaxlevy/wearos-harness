@@ -3,6 +3,7 @@ import {
   auth,
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
+  exchangeAuthorization,
   extractWWWAuthenticateParams,
   isHttpsUrl,
   refreshAuthorization,
@@ -92,26 +93,67 @@ function readRevocationEndpoint(
     : undefined;
 }
 
+function isAsMetadataDiscoveryUrl(rawUrl: string): boolean {
+  try {
+    const { pathname } = new URL(rawUrl);
+    return (
+      pathname.includes("/.well-known/oauth-authorization-server") ||
+      pathname.endsWith("/.well-known/openid-configuration") ||
+      pathname.includes("/.well-known/openid-configuration/")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function createInstrumentedSafeFetch(
   options: OutboundPolicyOptions & { maxResponseBytes?: number; timeoutMs?: number },
 ): InstrumentedSafeFetch {
   let lastPolicyError: OutboundPolicyError | undefined;
   let lastAuthChallenge: CapturedAuthChallenge | undefined;
+  const discoveredRevocationByIssuer = new Map<string, string>();
 
   const inner = createSafeOutboundFetch({
     ...options,
     redirectMode: "reject",
     timeoutMs: options.timeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS,
     maxResponseBytes: options.maxResponseBytes ?? DEFAULT_MAX_METADATA_BYTES,
+    onPolicyError: (error) => {
+      lastPolicyError = error;
+    },
   });
 
   const wrapped: typeof fetch = async (input, init) => {
     try {
       const response = await inner(input, init);
+      const requestUrl = input instanceof Request ? input.url : String(input);
       if (response.status === 401 || response.status === 403) {
         const parsed = extractWWWAuthenticateParams(response);
         if (parsed.resourceMetadataUrl || parsed.scope || parsed.error || response.status === 401) {
           lastAuthChallenge = { ...parsed, status: response.status };
+        }
+      } else if (
+        response.ok &&
+        isAsMetadataDiscoveryUrl(requestUrl) &&
+        (response.headers.get("content-type")?.toLowerCase() ?? "").includes("json")
+      ) {
+        const rawJson = (await response.clone().json().catch(() => null)) as
+          | Record<string, unknown>
+          | null;
+        if (
+          rawJson &&
+          typeof rawJson.issuer === "string" &&
+          typeof rawJson.revocation_endpoint === "string" &&
+          rawJson.revocation_endpoint.trim()
+        ) {
+          try {
+            discoveredRevocationByIssuer.set(
+              normalizeIssuer(rawJson.issuer),
+              rawJson.revocation_endpoint.trim(),
+            );
+          } catch {
+            // Ignore unnormalizable issuer strings; SDK discovery validates issuer strictly.
+          }
         }
       }
       return response;
@@ -127,6 +169,13 @@ export function createInstrumentedSafeFetch(
     fetch: wrapped,
     getLastPolicyError: () => lastPolicyError,
     getLastAuthChallenge: () => lastAuthChallenge,
+    getLastDiscoveredRevocationEndpoint: (issuer: string) => {
+      try {
+        return discoveredRevocationByIssuer.get(normalizeIssuer(issuer));
+      } catch {
+        return undefined;
+      }
+    },
     clearLastPolicyError: () => {
       lastPolicyError = undefined;
     },
@@ -158,7 +207,7 @@ export function isGoogleOAuthEndpoint(
   for (const raw of [issuer, authorizationUrl]) {
     if (!raw) continue;
     try {
-      const host = new URL(raw).hostname.toLowerCase();
+      const host = new URL(raw).hostname.toLowerCase().replace(/\.+$/, "");
       if (
         host === GOOGLE_AUTH_HOST ||
         host.endsWith(".google.com") ||
@@ -177,7 +226,9 @@ export function resolveCimdUrl(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed || !isHttpsUrl(trimmed)) return undefined;
   try {
-    return validateOutboundUrlSync(trimmed).href;
+    const validated = validateOutboundUrlSync(trimmed);
+    if (validated.search || validated.hash) return undefined;
+    return validated.href;
   } catch {
     return undefined;
   }
@@ -505,8 +556,14 @@ export async function discoverOAuthInfoSafe(input: {
     });
     if (authorizationServerMetadata) {
       discoveredFromServer = true;
+      const rawRevocation =
+        readRevocationEndpoint(authorizationServerMetadata) ??
+        safe.getLastDiscoveredRevocationEndpoint(authorizationServerMetadata.issuer);
+      const withRevocation: AuthorizationServerMetadataWithRevocation = rawRevocation
+        ? { ...authorizationServerMetadata, revocation_endpoint: rawRevocation }
+        : authorizationServerMetadata;
       authorizationServerMetadata = await validateDiscoveredMetadataEndpoints(
-        authorizationServerMetadata,
+        withRevocation,
         input.outbound,
       );
     }
@@ -615,11 +672,7 @@ export async function discoverAndSaveCatalog(input: {
       headers: input.headers,
       timeoutMs: input.timeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS,
       maxToolPages: input.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES,
-      outbound: {
-        ...input.outbound,
-        timeoutMs: input.timeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS,
-        baseFetch: safe.fetch,
-      },
+      safeFetch: safe.fetch,
     });
     const tools = await session.listTools(input.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES);
     const catalog = await saveConnectionCatalog(input.db, input.userId, input.connectionId, {
@@ -1145,32 +1198,27 @@ export async function completeConnectionOAuthCallback(
     };
   }
 
-  const store: McpOAuthStateStore = {
-    discoveryState: txMeta.discoveryState,
-    codeVerifier: tx.codeVerifier,
-    clientInformation,
-  };
-  const provider = buildOAuthProvider({
-    redirectUrl: tx.redirectUri,
-    clientMetadata: buildOAuthClientMetadata(tx.redirectUri, txMeta.clientMode),
-    clientMetadataUrl: txMeta.clientMetadataUrl,
-    store,
-  });
-
   const safe = createInstrumentedSafeFetch({
     ...input.outbound,
     timeoutMs: input.timeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS,
     maxResponseBytes: input.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES,
   });
 
+  let exchanged;
   try {
-    await auth(provider, {
-      serverUrl: connection.endpointUrl,
-      authorizationCode: code,
-      iss: input.iss,
-      scope: tx.scopes || undefined,
-      fetchFn: safe.fetch,
-    });
+    exchanged = await exchangeAuthorization(
+      txMeta.discoveryState.authorizationServerUrl || tx.issuer,
+      {
+        metadata: txMeta.discoveryState.authorizationServerMetadata,
+        clientInformation,
+        authorizationCode: code,
+        iss: input.iss,
+        codeVerifier: tx.codeVerifier,
+        redirectUri: tx.redirectUri,
+        resource: txMeta.resource ?? txMeta.discoveryState.resourceMetadata?.resource,
+        fetchFn: safe.fetch,
+      },
+    );
   } catch (error) {
     const policyError = safe.getLastPolicyError();
     const activeError = policyError ?? error;
@@ -1187,14 +1235,13 @@ export async function completeConnectionOAuthCallback(
             : "token_exchange_failed",
       message: sanitizeSecretMessage(
         activeError instanceof Error ? activeError.message : "OAuth token exchange failed",
-        [clientInformation.client_secret, store.tokens?.access_token, store.tokens?.refresh_token],
+        [clientInformation.client_secret],
       ),
       connectionId: connection.id,
     };
   }
 
-  const exchanged = store.tokens;
-  if (!exchanged?.access_token) {
+  if (!exchanged.access_token) {
     return {
       status: "error",
       code: "token_exchange_failed",
@@ -1207,6 +1254,14 @@ export async function completeConnectionOAuthCallback(
     typeof exchanged.expires_in === "number" && Number.isFinite(exchanged.expires_in) && exchanged.expires_in > 0
       ? new Date(Date.parse(nowIso) + exchanged.expires_in * 1000).toISOString()
       : null;
+  const requestedScopes = splitScopes(tx.scopes);
+  const grantedScopes = splitScopes(exchanged.scope);
+  const nextConnectionScopes =
+    requestedScopes.length > 0
+      ? requestedScopes
+      : grantedScopes.length > 0
+        ? grantedScopes
+        : undefined;
 
   let savedConnection: McpConnectionView | null;
   try {
@@ -1233,8 +1288,9 @@ export async function completeConnectionOAuthCallback(
       authorizationUrl: txMeta.authorizationEndpoint ?? connection.authorizationUrl,
       tokenUrl: txMeta.tokenEndpoint ?? connection.tokenUrl,
       registrationEndpoint: txMeta.registrationEndpoint ?? connection.registrationEndpoint,
-      connectionScopes: splitScopes(tx.scopes),
+      ...(nextConnectionScopes ? { connectionScopes: nextConnectionScopes } : {}),
       expectedGrantId: connection.activeGrantId,
+      promoteAutoToOAuth: true,
       nowIso,
     });
   } catch (error) {
@@ -1531,7 +1587,16 @@ async function executeRefreshToken(
         { fetchFn: safe.fetch },
       );
       if (discovered) {
-        const validated = await validateDiscoveredMetadataEndpoints(discovered, options?.outbound);
+        const rawRevocation =
+          readRevocationEndpoint(discovered) ??
+          safe.getLastDiscoveredRevocationEndpoint(discovered.issuer);
+        const withRevocation: AuthorizationServerMetadataWithRevocation = rawRevocation
+          ? { ...discovered, revocation_endpoint: rawRevocation }
+          : discovered;
+        const validated = await validateDiscoveredMetadataEndpoints(
+          withRevocation,
+          options?.outbound,
+        );
         tokenEndpoint = validated.token_endpoint;
         revocationEndpoint = readRevocationEndpoint(validated) ?? revocationEndpoint;
         authMethods = Array.isArray(validated.token_endpoint_auth_methods_supported)

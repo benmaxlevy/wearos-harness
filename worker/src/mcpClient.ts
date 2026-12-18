@@ -324,10 +324,18 @@ export function createGoogleApprovalContinuation(
 
 function mapSdkError(error: unknown): McpClientError {
   if (error instanceof McpClientError) return error;
-  if (error instanceof OutboundPolicyError) {
-    if (error.code === "timeout") return new McpClientError("timeout", error.message);
-    if (error.code === "response_too_large") return new McpClientError("upstream_error", error.message);
-    return new McpClientError("invalid_endpoint", error.message);
+  const policyError =
+    error instanceof OutboundPolicyError
+      ? error
+      : error instanceof Error && error.cause instanceof OutboundPolicyError
+        ? error.cause
+        : undefined;
+  if (policyError) {
+    if (policyError.code === "timeout") return new McpClientError("timeout", policyError.message);
+    if (policyError.code === "response_too_large") {
+      return new McpClientError("response_too_large", policyError.message);
+    }
+    return new McpClientError("invalid_endpoint", policyError.message);
   }
   if (error instanceof UnauthorizedError) {
     return new McpClientError("authorization_required", error.message, 401);
@@ -437,10 +445,12 @@ export async function connectMcpClient(options: McpClientOptions): Promise<McpCl
     throw mapSdkError(error);
   }
 
-  const safeFetch = createSafeOutboundFetch({
-    ...options.outbound,
-    timeoutMs: options.outbound?.timeoutMs ?? timeoutMs,
-  });
+  const safeFetch =
+    options.safeFetch ??
+    createSafeOutboundFetch({
+      ...options.outbound,
+      timeoutMs: options.outbound?.timeoutMs ?? timeoutMs,
+    });
 
   const headers = new Headers(options.headers);
   if (options.bearerToken && !options.authProvider) {

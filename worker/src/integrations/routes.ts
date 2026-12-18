@@ -60,6 +60,16 @@ export function handleClientMetadataDocument(c: Context<App>): Response {
   return c.json(doc, 200);
 }
 
+function readSingleQueryParam(
+  c: Context<App>,
+  name: string,
+): { ok: true; value: string | undefined } | { ok: false } {
+  const values = c.req.queries(name);
+  if (!values || values.length === 0) return { ok: true, value: undefined };
+  if (values.length > 1) return { ok: false };
+  return { ok: true, value: values[0] };
+}
+
 /** Handles session-bound MCP integration OAuth callbacks at `GET /setup/integrations/oauth/callback`. */
 export async function handleIntegrationOAuthCallback(c: Context<App>): Promise<Response> {
   applySecurityHeaders(c);
@@ -74,17 +84,26 @@ export async function handleIntegrationOAuthCallback(c: Context<App>): Promise<R
   }
 
   const nav = buildSessionNav(session, "none");
+  const code = readSingleQueryParam(c, "code");
+  const state = readSingleQueryParam(c, "state");
+  const iss = readSingleQueryParam(c, "iss");
+  const error = readSingleQueryParam(c, "error");
+  const errorDescription = readSingleQueryParam(c, "error_description");
+  if (!code.ok || !state.ok || !iss.ok || !error.ok || !errorDescription.ok) {
+    return renderErrorHtml(c, 400, "Duplicate OAuth callback parameter.", nav);
+  }
+
   const result = await completeConnectionOAuthCallback(
     c.env.DB,
     c.env,
     session.user_id,
     session.id,
     {
-      code: c.req.query("code"),
-      state: c.req.query("state"),
-      iss: c.req.query("iss"),
-      error: c.req.query("error"),
-      errorDescription: c.req.query("error_description"),
+      code: code.value,
+      state: state.value,
+      iss: iss.value,
+      error: error.value,
+      errorDescription: errorDescription.value,
     },
   );
 

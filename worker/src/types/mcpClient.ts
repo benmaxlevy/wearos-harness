@@ -9,6 +9,7 @@ import type {
   StoredOAuthTokens,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
+import type { OutboundPolicyError } from "../utils/outbound";
 
 export type McpTransportKind = "streamable-http" | "stdio" | "sse";
 
@@ -46,6 +47,7 @@ export type OutboundPolicyOptions = {
   maxResponseBytes?: number;
   resolveHostIps?: OutboundDnsResolver;
   requireDnsResolution?: boolean;
+  onPolicyError?: (error: OutboundPolicyError) => void;
   baseFetch?: typeof fetch;
 };
 
@@ -54,6 +56,7 @@ export type McpClientErrorCode =
   | "legacy_sse_rejected"
   | "invalid_endpoint"
   | "timeout"
+  | "response_too_large"
   | "authorization_required"
   | "approval_unavailable"
   | "approval_denied"
@@ -135,6 +138,7 @@ export type McpClientOptions = {
   timeoutMs?: number;
   maxToolPages?: number;
   outbound?: OutboundPolicyOptions;
+  safeFetch?: typeof fetch;
   inputRequiredAutoFulfill?: boolean;
   elicitationHandler?: (prompt: McpFormElicitationPrompt) => Promise<McpElicitationDecision>;
 };

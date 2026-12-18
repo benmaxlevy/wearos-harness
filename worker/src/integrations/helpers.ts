@@ -404,10 +404,9 @@ export function toEnabledCatalogToolView(row: McpEnabledCatalogToolRow): McpEnab
   };
 }
 
-/** Shared SQL guard matching the exact validated connection snapshot for CAS batches. */
-export const CONNECTION_CAS_WHERE = `user_id = ?
+/** Shared SQL guard matching grant- and config-relevant columns so status-only updates do not abort rotations. */
+export const CONNECTION_SECRET_CAS_WHERE = `user_id = ?
   AND id = ?
-  AND updated_at = ?
   AND active_grant_id IS ?
   AND auth_mode = ?
   AND endpoint_url = ?
@@ -416,11 +415,10 @@ export const CONNECTION_CAS_WHERE = `user_id = ?
   AND scopes_json = ?
   AND custom_header_name IS ?`;
 
-export function connectionCasBindings(userId: string, row: McpConnectionRow): unknown[] {
+export function connectionSecretCasBindings(userId: string, row: McpConnectionRow): unknown[] {
   return [
     userId,
     row.id,
-    row.updated_at,
     row.active_grant_id,
     row.auth_mode,
     row.endpoint_url,
@@ -429,6 +427,14 @@ export function connectionCasBindings(userId: string, row: McpConnectionRow): un
     row.scopes_json,
     row.custom_header_name,
   ];
+}
+
+/** Shared SQL guard matching the exact validated connection snapshot (including updated_at) for CAS batches. */
+export const CONNECTION_CAS_WHERE = `${CONNECTION_SECRET_CAS_WHERE}
+  AND updated_at = ?`;
+
+export function connectionCasBindings(userId: string, row: McpConnectionRow): unknown[] {
+  return [...connectionSecretCasBindings(userId, row), row.updated_at];
 }
 
 /** Builds CAS-guarded statements that consume pending OAuth transactions and revoke active secrets for one connection. */

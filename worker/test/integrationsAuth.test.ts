@@ -17,6 +17,7 @@ import {
   getValidConnectionAuthHeaders,
   isGoogleOAuthEndpoint,
   refreshConnectionToken,
+  resolveCimdUrl,
   revokeConnectionOAuthToken,
   startConnectionOAuth,
 } from "../src/integrations/oauth";
@@ -26,6 +27,8 @@ import {
   getConnection,
   getConnectionSecrets,
   listConnectionTools,
+  markConnectionStatus,
+  revokeConnectionGrant,
   saveConnectionSecrets,
 } from "../src/integrations/registry";
 import type { Env } from "../src/types/env";
@@ -465,6 +468,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         expect(autoProbe.oauthAllowed).toBe(true);
         expect(autoProbe.tools.map((t) => t.name)).toEqual(["list_messages"]);
         expect(autoProbe.oauth?.issuer).toBe(GOOGLE_ISSUER);
+        expect(autoProbe.oauth?.revocationEndpoint).toBe("https://oauth2.googleapis.com/revoke");
       }
 
       const explicitOAuthProbe = await probeMcpConnection({
@@ -477,6 +481,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         expect(explicitOAuthProbe.anonymousListingSucceeded).toBe(true);
         expect(explicitOAuthProbe.oauth.issuer).toBe(GOOGLE_ISSUER);
         expect(explicitOAuthProbe.oauth.tokenUrl).toBe("https://oauth2.googleapis.com/token");
+        expect(explicitOAuthProbe.oauth.revocationEndpoint).toBe("https://oauth2.googleapis.com/revoke");
       }
     });
   });
@@ -777,6 +782,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
             issuer: GOOGLE_ISSUER,
             authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
             token_endpoint: "https://oauth2.googleapis.com/token",
+            revocation_endpoint: "https://oauth2.googleapis.com/revoke",
             jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
             subject_types_supported: ["public"],
             id_token_signing_alg_values_supported: ["RS256"],
@@ -812,6 +818,8 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
 
       expect(isGoogleOAuthEndpoint("https://notgoogle.com", "https://notgoogle.com/auth")).toBe(false);
       expect(isGoogleOAuthEndpoint(GOOGLE_ISSUER, null)).toBe(true);
+      expect(isGoogleOAuthEndpoint("https://accounts.google.com.", null)).toBe(true);
+      expect(isGoogleOAuthEndpoint(null, "https://gmailmcp.googleapis.com./mcp/v1")).toBe(true);
 
       const conn1 = await createConnection(db, userA, {
         name: "Gmail MCP",
@@ -862,7 +870,20 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       expect(conn1Secret?.payload.kind).toBe("oauth");
       if (conn1Secret?.payload.kind === "oauth") {
         expect(conn1Secret.payload.clientSecret).toBeUndefined();
+        expect(conn1Secret.payload.revocationEndpoint).toBe("https://oauth2.googleapis.com/revoke");
       }
+
+      // Discovered OIDC revocation_endpoint is used when revoking
+      const revokedUrls: string[] = [];
+      const revokeFetch = vi.fn(async (input: RequestInfo | URL) => {
+        revokedUrls.push(String(input));
+        return new Response(null, { status: 200 });
+      }) as unknown as typeof fetch;
+      const revRes = await revokeConnectionOAuthToken(db, cryptoEnv, userA, conn1.id, {
+        outbound: { baseFetch: revokeFetch },
+      });
+      expect(revRes).toEqual({ attempted: true, revoked: true });
+      expect(revokedUrls).toEqual(["https://oauth2.googleapis.com/revoke"]);
 
       // Reuse the same profile on a second same-issuer connection with independent scopes
       const conn2 = await createConnection(db, userA, {
@@ -1026,6 +1047,119 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       const after = await getConnection(db, userA, conn.id);
       expect(after?.status).toBe("connected");
       expect(after?.activeGrantId).toBe(originalGrantId);
+    });
+
+    it("surfaces invalid_client and invalid_grant directly with a single token POST and promotes auto connections to oauth", async () => {
+      let tokenError: "invalid_client" | "invalid_grant" | null = "invalid_client";
+      let tokenPosts = 0;
+      const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return Response.json({ resource: MCP_URL, authorization_servers: [AS_ISSUER] });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            registration_endpoint: `${AS_ISSUER}/register`,
+            response_types_supported: ["code"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/register`) {
+          return Response.json(
+            { client_id: "dcr-single", client_secret: "dcr-secret", redirect_uris: [REDIRECT_URI] },
+            { status: 201 },
+          );
+        }
+        if (url.href === `${AS_ISSUER}/token`) {
+          tokenPosts++;
+          if (tokenError) {
+            return Response.json({ error: tokenError, error_description: `${tokenError} detail` }, { status: 400 });
+          }
+          return Response.json({
+            access_token: "auto-at-1",
+            refresh_token: "auto-rt-1",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "tools:read tools:write",
+          });
+        }
+        if (url.href === MCP_URL) {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [{ name: "auto_tool", inputSchema: { type: "object" } }]);
+          }
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const conn = await createConnection(db, userA, {
+        name: "Auto -> OAuth",
+        endpointUrl: MCP_URL,
+        authMode: "auto",
+      });
+
+      const s1 = await startConnectionOAuth(db, env, userA, sessionA, {
+        connectionId: conn.id,
+        redirectUri: REDIRECT_URI,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(s1.status).toBe("redirect");
+      if (s1.status !== "redirect") return;
+      const errClient = await completeConnectionOAuthCallback(db, env, userA, sessionA, {
+        code: "bad-client-code",
+        state: new URL(s1.authorizationUrl).searchParams.get("state")!,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(errClient).toMatchObject({ status: "error", code: "invalid_client" });
+      expect(tokenPosts).toBe(1);
+
+      tokenError = "invalid_grant";
+      tokenPosts = 0;
+      const s2 = await startConnectionOAuth(db, env, userA, sessionA, {
+        connectionId: conn.id,
+        redirectUri: REDIRECT_URI,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(s2.status).toBe("redirect");
+      if (s2.status !== "redirect") return;
+      const errGrant = await completeConnectionOAuthCallback(db, env, userA, sessionA, {
+        code: "dead-code",
+        state: new URL(s2.authorizationUrl).searchParams.get("state")!,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(errGrant).toMatchObject({ status: "error", code: "invalid_grant" });
+      expect(tokenPosts).toBe(1);
+
+      // Completing OAuth on an auto connection promotes authMode to oauth and persists granted scope
+      tokenError = null;
+      const s3 = await startConnectionOAuth(db, env, userA, sessionA, {
+        connectionId: conn.id,
+        redirectUri: REDIRECT_URI,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(s3.status).toBe("redirect");
+      if (s3.status !== "redirect") return;
+      const ok = await completeConnectionOAuthCallback(db, env, userA, sessionA, {
+        code: "good-code",
+        state: new URL(s3.authorizationUrl).searchParams.get("state")!,
+        outbound: { baseFetch: mockFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(ok.status).toBe("connected");
+      const promoted = await getConnection(db, userA, conn.id);
+      expect(promoted?.authMode).toBe("oauth");
+      expect(promoted?.scopes).toEqual(["tools:read", "tools:write"]);
+
+      await revokeConnectionGrant(db, userA, conn.id);
+      expect((await getConnection(db, userA, conn.id))?.status).toBe("authorization_required");
     });
   });
 
@@ -1210,6 +1344,164 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       }
     });
 
+    it("persists rotated refresh_token even when another isolate marks authorization_required on the old grant first", async () => {
+      const conn = await createConnection(db, userA, {
+        name: "Race With Status Update",
+        endpointUrl: MCP_URL,
+        authMode: "oauth",
+        issuer: AS_ISSUER,
+      });
+      const seeded = await saveConnectionSecrets(db, cryptoEnv, userA, conn.id, {
+        kind: "oauth",
+        issuer: AS_ISSUER,
+        accessToken: "at-0",
+        refreshToken: "rt-0",
+        expiresAt: new Date(NOW_MS - 10_000).toISOString(),
+        clientId: "cid-race",
+        clientSecret: "sec-race",
+        tokenEndpoint: `${AS_ISSUER}/token`,
+        nowIso: NOW_ISO,
+      });
+      const grt0 = seeded!.activeGrantId!;
+
+      let releaseWinner!: () => void;
+      const winnerGate = new Promise<void>((resolve) => {
+        releaseWinner = resolve;
+      });
+      let markDone!: () => void;
+      const loserMarked = new Promise<void>((resolve) => {
+        markDone = resolve;
+      });
+
+      const fetchWinner = vi.fn(async () => {
+        // Isolate A wins at the AS, but waits until Isolate B calls markConnectionStatus on grt0
+        await winnerGate;
+        return Response.json({
+          access_token: "at-1-winner",
+          refresh_token: "rt-1-winner",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }) as unknown as typeof fetch;
+      const fetchLoser = vi.fn(async () => {
+        // Isolate B fails with invalid_grant and marks grt0 authorization_required
+        return Response.json({ error: "invalid_grant", error_description: "already used" }, { status: 400 });
+      }) as unknown as typeof fetch;
+
+      const isoA = refreshConnectionToken(db, env, userA, conn.id, {
+        expectedGrantId: grt0,
+        force: true,
+        bypassSingleflight: true,
+        outbound: { baseFetch: fetchWinner },
+        nowMs: NOW_MS + 1000,
+      });
+      const isoB = refreshConnectionToken(db, env, userA, conn.id, {
+        expectedGrantId: grt0,
+        force: true,
+        bypassSingleflight: true,
+        outbound: { baseFetch: fetchLoser },
+        nowMs: NOW_MS + 500,
+      }).finally(() => {
+        markDone();
+      });
+
+      await loserMarked;
+      // Confirm Isolate B actually downgraded status and bumped updated_at on grt0
+      const mid = await getConnection(db, userA, conn.id);
+      expect(mid?.status).toBe("authorization_required");
+      expect(mid?.activeGrantId).toBe(grt0);
+
+      releaseWinner();
+      const [resA, resB] = await Promise.all([isoA, isoB]);
+      expect(resB.kind).toBe("authorization_required");
+      expect(resA).toMatchObject({
+        kind: "headers",
+        headers: { Authorization: "Bearer at-1-winner" },
+      });
+
+      const finalConn = await getConnection(db, userA, conn.id);
+      expect(finalConn?.status).toBe("connected");
+      expect(finalConn?.lastError).toBeNull();
+      const finalSecret = await getConnectionSecrets(db, cryptoEnv, userA, conn.id);
+      expect(finalSecret?.payload).toMatchObject({
+        kind: "oauth",
+        accessToken: "at-1-winner",
+        refreshToken: "rt-1-winner",
+      });
+
+      // Also verify markConnectionStatus does not abort completeConnectionOAuthCallback after state consumption
+      const callbackConn = await createConnection(db, userA, {
+        name: "Callback Status Race",
+        endpointUrl: MCP_URL,
+        authMode: "oauth",
+        issuer: AS_ISSUER,
+      });
+      const seededCb = await saveConnectionSecrets(db, cryptoEnv, userA, callbackConn.id, {
+        kind: "oauth",
+        issuer: AS_ISSUER,
+        accessToken: "cb-old",
+        refreshToken: "cb-rt-old",
+        nowIso: NOW_ISO,
+      });
+      const cbFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return Response.json({ resource: MCP_URL, authorization_servers: [AS_ISSUER] });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            registration_endpoint: `${AS_ISSUER}/register`,
+            response_types_supported: ["code"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/register`) {
+          return Response.json({ client_id: "cb-cid", redirect_uris: [REDIRECT_URI] }, { status: 201 });
+        }
+        if (url.href === `${AS_ISSUER}/token`) {
+          await markConnectionStatus(db, userA, callbackConn.id, {
+            status: "authorization_required",
+            lastError: "concurrent stale failure",
+            expectedGrantId: seededCb!.activeGrantId,
+            nowIso: new Date(NOW_MS + 2000).toISOString(),
+          });
+          return Response.json({
+            access_token: "cb-new",
+            refresh_token: "cb-rt-new",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        }
+        if (url.href === MCP_URL) {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+          if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+          if (rpc.method === "tools/list") {
+            return modernToolsListResponse(rpc.id, [{ name: "cb_tool", inputSchema: { type: "object" } }]);
+          }
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const cbStart = await startConnectionOAuth(db, env, userA, sessionA, {
+        connectionId: callbackConn.id,
+        redirectUri: REDIRECT_URI,
+        outbound: { baseFetch: cbFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(cbStart.status).toBe("redirect");
+      if (cbStart.status !== "redirect") return;
+      const cbDone = await completeConnectionOAuthCallback(db, env, userA, sessionA, {
+        code: "cb-code",
+        state: new URL(cbStart.authorizationUrl).searchParams.get("state")!,
+        outbound: { baseFetch: cbFetch },
+        nowIso: NOW_ISO,
+      });
+      expect(cbDone.status).toBe("connected");
+      expect((await getConnection(db, userA, callbackConn.id))?.status).toBe("connected");
+    });
+
     it("preserves prior refresh_token when omitted on refresh and marks authorization_required on failure", async () => {
       let failRefresh = false;
       const mockFetch = vi.fn(async () => {
@@ -1338,6 +1630,24 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         env,
       );
       expect(badState.status).toBe(400);
+
+      for (const dupQuery of [
+        "code=a&code=b&state=s",
+        "code=a&state=s1&state=s2",
+        "code=a&state=s&iss=https://a.example.com&iss=https://b.example.com",
+        "error=access_denied&error=server_error&state=s",
+      ]) {
+        const dupRes = await app.request(
+          `https://harness.example.com/setup/integrations/oauth/callback?${dupQuery}`,
+          { headers: { Cookie: cookieA } },
+          env,
+        );
+        expect(dupRes.status).toBe(400);
+      }
+
+      expect(resolveCimdUrl(`${CIMD_URL}?foo=bar`)).toBeUndefined();
+      expect(resolveCimdUrl(`${CIMD_URL}#frag`)).toBeUndefined();
+      expect(resolveCimdUrl(CIMD_URL)).toBe(CIMD_URL);
     });
 
     it("fails closed on SSRF targets, private PRM/AS metadata, unsafe redirects, DNS rebinding, and credentials in URLs", async () => {
@@ -1431,6 +1741,46 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
           outbound: { baseFetch: privateTokenFetch },
         }),
       ).rejects.toMatchObject({ code: "blocked_ip_literal" });
+
+      // Streaming response exceeding maxResponseBytes (without Content-Length) surfaces response_too_large
+      const bigStreamFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "GET") return new Response(null, { status: 405 });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("a".repeat(64)));
+              controller.enqueue(new TextEncoder().encode("b".repeat(64)));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+      const tooBigProbe = await probeMcpConnection({
+        endpointUrl: MCP_URL,
+        maxMcpResponseBytes: 32,
+        outbound: { baseFetch: bigStreamFetch },
+      });
+      expect(tooBigProbe).toMatchObject({ kind: "error", code: "response_too_large" });
+
+      const bigMetaStreamFetch = vi.fn(async () => {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify({ pad: "x".repeat(80) })));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+      await expect(
+        discoverOAuthInfoSafe({
+          endpointUrl: MCP_URL,
+          maxMetadataBytes: 32,
+          outbound: { baseFetch: bigMetaStreamFetch },
+        }),
+      ).rejects.toMatchObject({ code: "response_too_large" });
     });
   });
 });

@@ -38,6 +38,7 @@ import type {
 import { decryptIntegrationJson, encryptIntegrationJson } from "./crypto";
 import {
   CONNECTION_CAS_WHERE,
+  CONNECTION_SECRET_CAS_WHERE,
   IntegrationRegistryError,
   assertProfileCompatible,
   buildConnectionRevocationStatements,
@@ -45,6 +46,7 @@ import {
   canonicalizeValue,
   computeToolMaterialHash,
   connectionCasBindings,
+  connectionSecretCasBindings,
   grantlessEnabledStatus,
   maskClientId,
   normalizeEndpoint,
@@ -919,7 +921,7 @@ export async function saveConnectionSecrets(
     grantId,
   });
 
-  const casBindings = connectionCasBindings(userId, existing);
+  const casBindings = connectionSecretCasBindings(userId, existing);
   const nextOAuthProfileId =
     input.kind === "oauth" && input.oauthProfileId !== undefined
       ? input.oauthProfileId?.trim() || null
@@ -952,6 +954,7 @@ export async function saveConnectionSecrets(
     input.kind === "oauth" && input.connectionScopes !== undefined
       ? JSON.stringify(normalizeScopes(input.connectionScopes))
       : existing.scopes_json;
+  const promoteAutoToOAuth = input.kind === "oauth" && input.promoteAutoToOAuth === true ? 1 : 0;
 
   const profileCheckSql =
     input.kind === "oauth" && nextOAuthProfileId
@@ -961,7 +964,7 @@ export async function saveConnectionSecrets(
     input.kind === "oauth" && nextOAuthProfileId
       ? [userId, nextOAuthProfileId, built.issuer]
       : [];
-  const guardSql = `EXISTS (SELECT 1 FROM mcp_connections WHERE ${CONNECTION_CAS_WHERE})${profileCheckSql}`;
+  const guardSql = `EXISTS (SELECT 1 FROM mcp_connections WHERE ${CONNECTION_SECRET_CAS_WHERE})${profileCheckSql}`;
   const guardBindings = [...casBindings, ...profileCheckBindings];
 
   const results = await db.batch([
@@ -999,6 +1002,7 @@ export async function saveConnectionSecrets(
       .prepare(
         `UPDATE mcp_connections
          SET active_grant_id = ?,
+             auth_mode = CASE WHEN ? = 1 AND auth_mode = 'auto' THEN 'oauth' ELSE auth_mode END,
              oauth_profile_id = ?,
              issuer = COALESCE(issuer, ?),
              authorization_url = ?,
@@ -1009,10 +1013,11 @@ export async function saveConnectionSecrets(
              status = CASE WHEN enabled = 1 THEN 'connected' ELSE 'disabled' END,
              last_error = NULL,
              updated_at = ?
-         WHERE ${CONNECTION_CAS_WHERE}${profileCheckSql}`,
+         WHERE ${CONNECTION_SECRET_CAS_WHERE}${profileCheckSql}`,
       )
       .bind(
         grantId,
+        promoteAutoToOAuth,
         nextOAuthProfileId,
         built.issuer,
         nextAuthorizationUrl,

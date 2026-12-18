@@ -405,6 +405,7 @@ export type SaveConnectionSecretsInput =
       registrationEndpoint?: string | null;
       connectionScopes?: string[];
       expectedGrantId?: string | null;
+      promoteAutoToOAuth?: boolean;
       nowIso?: string;
     };
 
@@ -767,6 +768,7 @@ export type InstrumentedSafeFetch = {
   fetch: typeof fetch;
   getLastPolicyError: () => OutboundPolicyError | undefined;
   getLastAuthChallenge: () => CapturedAuthChallenge | undefined;
+  getLastDiscoveredRevocationEndpoint: (issuer: string) => string | undefined;
   clearLastPolicyError: () => void;
 };
 
