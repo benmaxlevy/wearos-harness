@@ -953,7 +953,8 @@ export const SHARED_STYLES = `
   }
 
   .policy-group {
-    display: inline-flex;
+    display: inline-grid;
+    grid-template-columns: repeat(3, minmax(72px, 1fr));
     border: 1px solid var(--border-input);
     border-radius: 8px;
     overflow: hidden;
@@ -963,7 +964,7 @@ export const SHARED_STYLES = `
   .policy-form {
     margin: 0;
     display: flex;
-    flex: 1;
+    min-width: 0;
   }
   .policy-btn {
     border: none;
@@ -973,8 +974,10 @@ export const SHARED_STYLES = `
     font-family: inherit;
     font-size: 0.82rem;
     font-weight: 600;
-    padding: 8px 13px;
+    padding: 8px 16px;
     min-height: 36px;
+    white-space: nowrap;
+    overflow-wrap: normal;
     cursor: pointer;
     width: 100%;
     transition: background-color 0.15s ease, color 0.15s ease;
