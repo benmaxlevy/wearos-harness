@@ -81,7 +81,7 @@ function sanitizeSlug(input: string, maxLength: number, fallback: string): strin
   return slug || fallback;
 }
 
-function sanitizeInlineText(input: string, maxChars: number): string {
+export function sanitizeInlineText(input: string, maxChars: number): string {
   const cleaned = input.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
@@ -628,6 +628,7 @@ export async function buildDynamicToolCatalog(
     promptSummaries.push({
       functionName,
       connectionName: tool.connectionName,
+      description: sanitizeInlineText(tool.description ?? tool.title ?? tool.toolName, 100),
       endpointHost: tool.endpointHost,
       toolName: tool.toolName,
       permission: tool.permission,

@@ -8,11 +8,13 @@ import {
   getInvocationById,
 } from "../../src/integrations/journal";
 import {
+  listEnabledCatalogToolsForUser,
   listConnections,
   listConnectionTools,
   listOAuthProfiles,
   revokeConnectionGrant,
 } from "../../src/integrations/registry";
+import { buildDynamicToolCatalog } from "../../src/integrations/schema";
 import type { CaptureResponse } from "../../src/types/capture";
 import type { Env } from "../../src/types/env";
 import { createMockD1 } from "../helpers/mockD1";
@@ -299,9 +301,19 @@ beforeEach(() => {
         throw new Error(`Unexpected Notes MCP call: ${rpc.method} ${rpc.params?.name}`);
       }
       if (url === "https://generativelanguage.googleapis.com/v1beta/models/test-model:generateContent") {
-        geminiRequests.push((await req.json()) as GeminiReq);
-        const next = geminiQueue.shift();
+        const request = (await req.json()) as GeminiReq;
+        geminiRequests.push(request);
+        const next = geminiQueue[0];
         if (!next) throw new Error("Unexpected Gemini call");
+        const declarations = request.tools?.flatMap((tool) => tool.functionDeclarations ?? []) ?? [];
+        const pendingCalls = next.flatMap((part) => {
+          const fn = (part as { functionCall?: { name?: string } }).functionCall;
+          return fn?.name ? [fn.name] : [];
+        }).filter((name) => name !== "load_tools" && !declarations.some((declaration) => declaration.name === name));
+        if (declarations.some((declaration) => declaration.name === "load_tools") && pendingCalls.length) {
+          return geminiReply({ functionCall: { name: "load_tools", args: { tool_names: [...new Set(pendingCalls)] } } });
+        }
+        geminiQueue.shift();
         return geminiReply(...next);
       }
       throw new Error(`Unexpected live fetch blocked in test: ${req.method} ${url}`);
@@ -637,7 +649,11 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
       env,
     );
   const listDeclaredToolNames = async (captureId: string): Promise<string[]> => {
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, linked.user_id));
+    const selectedNames = catalog.declarations.map((declaration) => declaration.name);
     geminiQueue.push([
+      toolCall("load_tools", { tool_names: selectedNames }),
+    ], [
       finalJson({
         status: "ok",
         transcript: "List available tools",
@@ -648,7 +664,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     ]);
     const res = await postCapture(captureId, "List available tools");
     expect(res.status).toBe(201);
-    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
+    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools") ?? [];
   };
   const initialDeclared = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440103");
   const readFnName = initialDeclared.find((n) => n.includes("read_note"));
@@ -676,7 +692,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(listTaskListsFnName).toBeDefined();
   expect(declaredAfterPerm.every((n) => n.startsWith("mcp_"))).toBe(true);
 
-  geminiQueue.push([toolCall(deleteFnName!, { id: "n1" })]);
+  geminiQueue.push([toolCall("load_tools", { tool_names: [deleteFnName!] })], [toolCall("load_tools", { tool_names: [deleteFnName!] })], [toolCall(deleteFnName!, { id: "n1" })]);
   const deniedRes = await postCapture("550e8400-e29b-41d4-a716-446655440108", "Delete note n1");
   expect(deniedRes.status).toBe(403);
   expect(await deniedRes.json()).toMatchObject({ error: "tool_denied" });

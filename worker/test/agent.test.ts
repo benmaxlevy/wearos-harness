@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CaptureAgentJournal } from "../src/types/capture";
 import type { Env } from "../src/types/env";
-import { listEnabledCatalogToolsForUser } from "../src/integrations/registry";
+import { listEnabledCatalogToolsForUser, setToolPermission } from "../src/integrations/registry";
 import { buildDynamicToolCatalog } from "../src/integrations/schema";
 import { createMockD1 } from "./helpers/mockD1";
 import { ensureTestUser, seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoogleConnections";
@@ -22,6 +22,7 @@ const input = {
 const call = (name: string, args: Record<string, unknown>) => ({
   functionCall: { name, args },
 });
+const load = (...names: string[]) => call("load_tools", { tool_names: names });
 const reply = (...parts: unknown[]) =>
   new Response(
     JSON.stringify({ candidates: [{ content: { role: "model", parts } }] }),
@@ -130,11 +131,12 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("capture agent (pure dynamic MCP)", () => {
-  it("exposes all enabled Google Tasks MCP tools dynamically including list_task_lists", async () => {
+  it("starts with a compact loader and exposes only selected Google Tasks tools", async () => {
     const createFn = await toolFnName("create_task");
     const listListsFn = await toolFnName("list_task_lists");
     const { geminiBodies, mcpCalls } = createRoutingFetch(
       [
+        reply(load(createFn)),
         reply(call(createFn, { title: "one" })),
         reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Created", display_subtitle: "", answer: "Done" }) }),
       ],
@@ -142,14 +144,98 @@ describe("capture agent (pure dynamic MCP)", () => {
     );
 
     const result = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-${seq}` });
-    const toolNames: string[] = (geminiBodies[0]!.tools as { functionDeclarations: { name: string }[] }[])[0]!.functionDeclarations.map((d) => d.name);
-    expect(toolNames).toContain(listListsFn);
-    expect(toolNames).toContain(createFn);
-    expect(toolNames.every((name) => name.startsWith("mcp_"))).toBe(true);
+    const firstNames: string[] = (geminiBodies[0]!.tools as { functionDeclarations: { name: string }[] }[])[0]!.functionDeclarations.map((d) => d.name);
+    expect(firstNames).toEqual(["load_tools"]);
+    const exposedNames: string[] = (geminiBodies[1]!.tools as { functionDeclarations: { name: string }[] }[])[0]!.functionDeclarations.map((d) => d.name);
+    expect(exposedNames).toContain(createFn);
+    expect(exposedNames).not.toContain(listListsFn);
     expect(mcpCalls).toEqual([{ toolName: "create_task", args: { title: "one" } }]);
     expect(result.actions).toEqual([]);
     expect(result.mcpActions).toMatchObject([{ toolName: "create_task", isReadOnly: false, isError: false }]);
     expect(result.answer).toBe("Done");
+  });
+
+  it("loads additional tools in a later discovery turn and rejects direct unexposed calls", async () => {
+    const readFn = await toolFnName("list_tasks");
+    const createFn = await toolFnName("create_task");
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(readFn)),
+      reply(call(readFn, {})),
+      reply(load(createFn)),
+      reply(call(createFn, { title: "one" })),
+      reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Done", display_subtitle: "" }) }),
+    ]);
+    const result = await runCaptureAgent(env, userId, input);
+    expect(result.mcpActions).toHaveLength(2);
+    const names = (index: number) => (geminiBodies[index]!.tools as { functionDeclarations: { name: string }[] }[])[0]!.functionDeclarations.map(d => d.name);
+    expect(names(0)).toEqual(["load_tools"]);
+    expect(names(1)).toEqual([readFn, "load_tools"]);
+    expect(names(3)).toEqual(expect.arrayContaining([readFn, createFn]));
+    expect(mcpCalls.map(c => c.toolName)).toEqual(["list_tasks", "create_task"]);
+
+    const rejected = createRoutingFetch([reply(call(createFn, { title: "not requested" }))]);
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
+    expect(rejected.mcpCalls).toHaveLength(0);
+  });
+
+  it("replays discovery and completed invocations even after a tool is denied", async () => {
+    const createFn = await toolFnName("create_task");
+    const { journal } = makeMemoryJournal();
+    const req = { ...input, clientCaptureId: `cap-replay-${seq}` };
+    const first = createRoutingFetch([
+      reply(load(createFn)),
+      reply(call(createFn, { title: "one" })),
+      new Response("quota", { status: 429 }),
+    ]);
+    expect((await runCaptureAgent(env, userId, req, journal)).failure).toMatchObject({ status: 429 });
+    expect(first.mcpCalls).toHaveLength(1);
+    const tool = (await listEnabledCatalogToolsForUser(db, userId)).find(t => t.toolName === "create_task")!;
+    await setToolPermission(db, userId, tool.connectionId, tool.toolName, "deny");
+    const second = createRoutingFetch([
+      reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Done", display_subtitle: "" }) }),
+    ]);
+    const result = await runCaptureAgent(env, userId, req, journal);
+    expect(result.mcpActions).toHaveLength(1);
+    expect(second.mcpCalls).toHaveLength(0);
+    expect(second.geminiBodies).toHaveLength(1);
+    const request = second.geminiBodies[0] as { contents: Array<{ parts: unknown[] }> };
+    expect(request.contents[2]?.parts[0]).toMatchObject({ functionResponse: { name: "load_tools", response: { loaded: [createFn] } } });
+  });
+
+  it("resumes a pre-lazy-loading journal without regenerating the original call", async () => {
+    const createFn = await toolFnName("create_task");
+    const { journal, store } = makeMemoryJournal();
+    store.set("gemini-0", {
+      value: { candidates: [{ content: { role: "model", parts: [call(createFn, { title: "legacy" })] } }] },
+    });
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply({ text: JSON.stringify({ status: "ok", transcript: "legacy", display_summary: "Done", display_subtitle: "" }) }),
+    ]);
+    const result = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `legacy-${seq}` }, journal);
+    expect(result.mcpActions).toHaveLength(1);
+    expect(mcpCalls).toEqual([{ toolName: "create_task", args: { title: "legacy" } }]);
+    expect(geminiBodies).toHaveLength(1);
+  });
+
+  it("bounds unsuccessful discovery without recording an integration action", async () => {
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load("mcp_unknown")),
+      reply(load("mcp_unknown")),
+      reply(load("mcp_unknown")),
+    ]);
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
+    expect(geminiBodies).toHaveLength(3);
+    expect(mcpCalls).toHaveLength(0);
+  });
+
+  it("does not execute unavailable tools or allow mixed discovery and MCP calls", async () => {
+    const createFn = await toolFnName("create_task");
+    const invalid = createRoutingFetch([reply(load("mcp_unknown")), reply(call(createFn, { title: "one" }))]);
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
+    expect(invalid.mcpCalls).toHaveLength(0);
+    const mixed = createRoutingFetch([reply(load(createFn), call(createFn, { title: "one" }))]);
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
+    expect(mixed.mcpCalls).toHaveLength(0);
   });
 
   it("answers general questions with zero integrations and omits tools", async () => {
@@ -196,6 +282,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     const listTasksFn = await toolFnName("list_tasks");
     const updateTaskFn = await toolFnName("update_task");
     const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(listListsFn, listTasksFn, updateTaskFn)),
       reply(call(listListsFn, {})),
       reply(call(listTasksFn, { taskListId: "l1" })),
       reply(call(updateTaskFn, { taskListId: "l1", taskId: "t1", title: "renamed" })),
@@ -203,7 +290,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     ]);
 
     const result = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-multi-${seq}` });
-    expect(geminiBodies).toHaveLength(4);
+    expect(geminiBodies).toHaveLength(5);
     expect(mcpCalls.map((c) => c.toolName)).toEqual(["list_task_lists", "list_tasks", "update_task"]);
     expect(result.answer).toBe("Renamed the task.");
   });
@@ -211,11 +298,12 @@ describe("capture agent (pure dynamic MCP)", () => {
   it("uses up to five Gemini turns before returning answer_unavailable for read-only loops", async () => {
     const listTasksFn = await toolFnName("list_tasks");
     const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(listTasksFn)),
       reply(call(listTasksFn, {})),
     ]);
     const result = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-cap-${seq}` });
     expect(result.failure).toMatchObject({ service: "answer_unavailable", status: 502 });
-    expect(geminiBodies).toHaveLength(5);
+    expect(geminiBodies).toHaveLength(6);
     expect(mcpCalls).toHaveLength(5);
   });
 
@@ -252,6 +340,7 @@ describe("capture agent (pure dynamic MCP)", () => {
       }],
     };
     const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(createFn)),
       reply(call(createFn, { title: "one" })),
       new Response(JSON.stringify(grounded)),
     ]);
@@ -288,6 +377,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     const createFn = await toolFnName("create_task");
     const { journal } = makeMemoryJournal();
     const { mcpCalls } = createRoutingFetch([
+      reply(load(createFn)),
       reply(call(createFn, { title: "one" })),
       new Response("quota", { status: 429 }),
     ]);
@@ -313,6 +403,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     const listTasksFn = await toolFnName("list_tasks");
     const first = { functionCall: { name: listTasksFn, args: {}, id: "tool-1" }, thoughtSignature: "signature" };
     const { geminiBodies } = createRoutingFetch([
+      reply(load(listTasksFn)),
       reply(first),
       reply({ text: JSON.stringify({ status: "ok", transcript: "audio", display_summary: "done", display_subtitle: "" }) }),
     ]);
@@ -326,10 +417,10 @@ describe("capture agent (pure dynamic MCP)", () => {
     });
     const initial = geminiBodies[0] as { contents: { parts: { inlineData: unknown }[] }[] };
     expect(initial.contents[0]!.parts[0]!.inlineData).toEqual({ mimeType: "audio/m4a", data: "AQI=" });
-    const next = geminiBodies[1] as { contents: { role: string; parts: { functionResponse?: { id: string } }[] }[] };
-    expect(next.contents[1]!.parts[0]).toEqual(first);
-    expect(next.contents[2]!.parts[0]!.functionResponse?.id).toBe("tool-1");
-    expect(next.contents[2]!.role).toBe("user");
+    const next = geminiBodies[2] as { contents: { role: string; parts: { functionResponse?: { id: string } }[] }[] };
+    expect(next.contents[3]!.parts[0]).toEqual(first);
+    expect(next.contents[4]!.parts[0]!.functionResponse?.id).toBe("tool-1");
+    expect(next.contents[4]!.role).toBe("user");
   });
 
   it("rejects malformed Gemini responses", async () => {

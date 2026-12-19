@@ -13,6 +13,9 @@ import type {
   AgentStatus,
   GeminiContent,
   GeminiGenerateResponse,
+  GeminiFunctionDeclaration,
+  GeminiJournalTurn,
+  GeminiToolDiscovery,
   GeminiPart,
 } from "./types/gemini";
 import type { DynamicMcpExecutionSummary } from "./types/integrations";
@@ -23,6 +26,16 @@ import { fetchJson, UpstreamError } from "./utils/http";
 
 const AGENT_TIME_BUDGET_MS = 25_000;
 const MAX_AGENT_TURNS = 5;
+const MAX_DISCOVERY_TURNS = 2;
+const LOAD_TOOLS: GeminiFunctionDeclaration = {
+  name: "load_tools",
+  description: "Load selected integration tool schemas by their exact function names from the catalog. Select all tools needed for the request in one call when possible.",
+  parameters: {
+    type: "OBJECT",
+    properties: { tool_names: { type: "ARRAY", items: { type: "STRING" } } },
+    required: ["tool_names"],
+  },
+};
 
 type Call = Extract<GeminiPart, { functionCall: unknown }>["functionCall"];
 
@@ -105,6 +118,9 @@ export async function runCaptureAgent(
     );
   const searchEnabled = env.GEMINI_SEARCH_ENABLED === "true";
   let searched = false;
+  const loadedTools = new Set<string>();
+  let discoveryTurns = 0;
+  let executionTurns = 0;
   let sawServerSearch = false;
   let suggestions: string | undefined;
   const sources = new Set<string>();
@@ -112,10 +128,14 @@ export async function runCaptureAgent(
   const run = async (): Promise<AgentResult> => {
     if (journal && (await journal.get("search-nonreplayable")))
       throw new UpstreamError(409, "search_replay_unavailable");
-    for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+    for (let turn = 0; turn < MAX_AGENT_TURNS + MAX_DISCOVERY_TURNS; turn++) {
       if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
+      const exposed = allDeclarations.filter((declaration) => loadedTools.has(declaration.name));
+      const loaderAvailable =
+        exposed.length < allDeclarations.length && discoveryTurns < MAX_DISCOVERY_TURNS;
+      const declarations = [...exposed, ...(loaderAvailable ? [LOAD_TOOLS] : [])];
       const tools = [
-        ...(allDeclarations.length ? [{ functionDeclarations: allDeclarations }] : []),
+        ...(declarations.length ? [{ functionDeclarations: declarations }] : []),
         ...(searchEnabled ? [{ googleSearch: {} }] : []),
       ];
       const generate = () =>
@@ -151,7 +171,7 @@ export async function runCaptureAgent(
       // calls from a grounded turn so a retry cannot regenerate different writes.
       const previous =
         journal && !searched
-          ? await journal.get<{ value: GeminiGenerateResponse }>(`gemini-${turn}`)
+          ? await journal.get<GeminiJournalTurn>(`gemini-${turn}`)
           : null;
       const response = previous?.value ?? (await generate().catch((error) => {
         console.error("[capture-agent] Gemini request failed", {
@@ -200,9 +220,13 @@ export async function runCaptureAgent(
           suggestions = metadata.searchEntryPoint.renderedContent;
         }
       }
-      const saveTurn = async () => {
+      const saveTurn = async (discovery?: GeminiToolDiscovery) => {
         if (journal && !previous && !searched && candidate) {
-          await journal.put(`gemini-${turn}`, { value: { candidates: [candidate] } });
+          await journal.put(`gemini-${turn}`, {
+            lazyLoading: true,
+            value: { candidates: [candidate] },
+            ...(discovery ? { discovery } : {}),
+          } satisfies GeminiJournalTurn);
         }
       };
       const content = candidate?.content;
@@ -319,7 +343,67 @@ export async function runCaptureAgent(
         await saveTurn();
         return summary;
       }
+      const loaderCalls = calls.filter((call) => call.name === LOAD_TOOLS.name);
+      if (loaderCalls.length) {
+        if (
+          loaderCalls.length !== calls.length ||
+          discoveryTurns >= MAX_DISCOVERY_TURNS ||
+          (!previous && !loaderAvailable)
+        ) {
+          throw new UpstreamError(502, "gemini");
+        }
+        discoveryTurns++;
+        // Restore the original discovery result on retry, including tools that
+        // have since been denied or removed. Only current declarations are exposed.
+        let discovery = previous?.discovery;
+        if (!discovery) {
+          if (previous) throw new UpstreamError(502, "gemini");
+          const selected = new Set<string>();
+          const parts: GeminiPart[] = loaderCalls.map((call) => {
+            const requested = call.args.tool_names;
+            const validRequest =
+              Array.isArray(requested) &&
+              requested.length > 0 &&
+              requested.length <= 48 &&
+              requested.every((name) => typeof name === "string" && name.length <= 64);
+            const names: string[] = validRequest ? [...new Set<string>(requested)] : [];
+            const available = names.filter((name) => dynamicCatalog.byFunctionName.has(name));
+            available.forEach((name) => selected.add(name));
+            return {
+              functionResponse: {
+                name: call.name,
+                ...(call.id ? { id: call.id } : {}),
+                response: {
+                  loaded: available,
+                  ...(!validRequest || !available.length || available.length !== names.length
+                    ? { error: "Select available integration function names from the catalog" }
+                    : {}),
+                },
+              },
+            };
+          });
+          discovery = { toolNames: [...selected], parts };
+          await saveTurn(discovery);
+        }
+        for (const name of discovery.toolNames) loadedTools.add(name);
+        contents.push(content, { role: "user", parts: discovery.parts });
+        continue;
+      }
+      const exposedNames = new Set(exposed.map((declaration) => declaration.name));
       for (const call of calls) {
+        // Before lazy loading, every tool was exposed. Historical calls may
+        // replay their recorded invocation even if that tool is now unavailable.
+        const wasExposed = previous
+          ? !previous.lazyLoading || loadedTools.has(call.name)
+          : exposedNames.has(call.name);
+        if (!wasExposed) {
+          if (call.name.startsWith("mcp_") && !dynamicCatalog.byFunctionName.has(call.name)) {
+            throw new McpExecutionError("tool_denied", "This integration tool is disabled or no longer available", {
+              toolName: call.name,
+            });
+          }
+          throw new UpstreamError(502, "gemini");
+        }
         if (!dynamicCatalog.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
           console.error("[capture-agent] Gemini called unknown function", {
             captureId: fallbackCaptureId,
@@ -330,11 +414,16 @@ export async function runCaptureAgent(
           throw new UpstreamError(502, "gemini");
         }
       }
+      if (executionTurns >= MAX_AGENT_TURNS) throw new UpstreamError(502, "answer_unavailable");
+      executionTurns++;
+      if (previous && !previous.lazyLoading) {
+        for (const call of calls) loadedTools.add(call.name);
+      }
       await saveTurn();
       const values: unknown[] = [];
       for (const [index, command] of calls.entries()) {
         if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
-        const stepKey = `tool-${turn}-${index}`;
+        const stepKey = `tool-${executionTurns - 1}-${index}`;
         const dynamicBinding = dynamicCatalog.byFunctionName.get(command.name);
         if (!dynamicBinding) {
           const replayed = await replayExistingMcpInvocation(
@@ -387,12 +476,12 @@ export async function runCaptureAgent(
       }
       contents.push(content, { role: "user", parts });
       if (
-        turn === MAX_AGENT_TURNS - 1 &&
+        executionTurns === MAX_AGENT_TURNS &&
         calls.some((c) => dynamicCatalog.byFunctionName.get(c.name)?.isReadOnly === true) &&
         !mcpActions.some((m) => !m.isReadOnly)
       )
         throw new UpstreamError(502, "answer_unavailable");
-      if (turn === MAX_AGENT_TURNS - 1) {
+      if (executionTurns === MAX_AGENT_TURNS) {
         if (sawServerSearch) throw new UpstreamError(502, "search_attribution_unavailable");
         return synthesize();
       }

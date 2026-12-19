@@ -1111,7 +1111,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-032` — Lazy MCP Tool Loading
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-029`, `WKR-030`
 - **Scope:** `worker/src/agent.ts`, `worker/src/tools.ts`, `worker/src/integrations/schema.ts`, `worker/src/types/`, relevant Worker tests and shared test fixtures.
 - **Summary:** Give Gemini a compact, integration-agnostic tool catalog and expose full typed function declarations only after it selects tools with a local `load_tools` function.
@@ -1122,12 +1122,12 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   4. Allow at most two discovery turns in addition to the existing five execution/final turns, with the original 25-second deadline. Handle exhaustion without claiming success for discovery alone.
   5. Use existing Gemini turn journals and function-response IDs to reconstruct discovery and preserve invocation step keys across approval/retry. Support existing journals from before lazy loading; replay previously completed invocations safely while enforcing current permissions for new calls. Never record discovery as an MCP action or request approval for discovery.
 - **Acceptance Criteria:**
-  - [ ] With any arbitrary enabled MCP server, the first Gemini request contains only compact metadata and the loader declaration, with no remote function schemas. With no eligible tools, omit the loader.
-  - [ ] Requested declarations appear on the next turn; unrelated schemas never appear. Unknown, malformed, denied, or unavailable selections cannot execute MCP actions.
-  - [ ] General answers need one model request. Multi-tool selection batches in one discovery turn. Dependent lookups, mixed integrations, audio, and Search continue working.
-  - [ ] Retry and local/server approval replay reconstruct loaded tools without extra model calls or duplicate writes, including legacy in-progress captures and catalog changes.
-  - [ ] Discovery is bounded, no-op discovery cannot produce false success, and the deadline remains enforced.
-  - [ ] Worker typecheck and full mocked suite pass; tests assert initial request shape and selected schemas.
+  - [x] With any arbitrary enabled MCP server, the first Gemini request contains only compact metadata and the loader declaration, with no remote function schemas. With no eligible tools, omit the loader.
+  - [x] Requested declarations appear on the next turn; unrelated schemas never appear. Unknown, malformed, denied, or unavailable selections cannot execute MCP actions.
+  - [x] General answers need one model request. Multi-tool selection batches in one discovery turn. Dependent lookups, mixed integrations, audio, and Search continue working.
+  - [x] Retry and local/server approval replay reconstruct loaded tools without extra model calls or duplicate writes, including legacy in-progress captures and catalog changes.
+  - [x] Discovery is bounded, no-op discovery cannot produce false success, and the deadline remains enforced.
+  - [x] Worker typecheck and full mocked suite pass; tests assert initial request shape and selected schemas.
 
 ### `WKR-033` — Persist Gemini Input Token Usage per Capture
 

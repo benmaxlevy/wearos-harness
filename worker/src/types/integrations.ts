@@ -908,6 +908,7 @@ export type DynamicMcpToolBinding = {
 export type DynamicMcpPromptSummary = {
   functionName: string;
   connectionName: string;
+  description?: string;
   endpointHost: string;
   toolName: string;
   permission: Exclude<McpToolPermission, "deny">;

@@ -48,6 +48,10 @@ function nextUuid(): string {
   return `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`;
 }
 
+function geminiLoad(...names: string[]) {
+  return geminiReply({ functionCall: { name: "load_tools", args: { tool_names: names } } });
+}
+
 function geminiReply(...parts: unknown[]): Response {
   return new Response(
     JSON.stringify({ candidates: [{ content: { role: "model", parts } }] }),
@@ -606,14 +610,15 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           geminiCalls++;
-          if (geminiCalls === 1) {
+          if (geminiCalls === 1) return geminiLoad(fnA, fnB);
+          if (geminiCalls === 2) {
             return geminiReply(
               { functionCall: { name: fnA, args: { q: "alpha" } } },
               { functionCall: { name: fnB, args: { q: "beta" } } },
             );
           }
           const body = JSON.parse(String(init?.body));
-          const responses = body.contents[2].parts.map(
+          const responses = body.contents[4].parts.map(
             (p: { functionResponse: { response: { result: string } } }) => p.functionResponse.response.result,
           );
           expect(responses).toEqual(["from-A:alpha", "from-B:beta"]);
@@ -671,7 +676,8 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           geminiCalls++;
-          if (geminiCalls === 1 || geminiCalls === 3) {
+          if (geminiCalls === 1 || geminiCalls === 4) return geminiLoad(fnName);
+          if (geminiCalls === 2 || geminiCalls === 5) {
             return geminiReply({
               functionCall: { name: fnName, args: { label: "prod", apiKey: "sk-real-secret-999" } },
             });
@@ -777,9 +783,10 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     let remoteCalls = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
+          if (JSON.parse(String(init?.body)).contents.length === 1) return geminiLoad(fnName);
           return geminiReply({ functionCall: { name: fnName, args: { title: "Bug" } } });
         }
         remoteCalls++;
@@ -851,9 +858,10 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const capBad = nextUuid();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
+          if (JSON.parse(String(init?.body)).contents.length === 1) return geminiLoad(fnName);
           return geminiReply({ functionCall: { name: fnName, args: { title: 123, extra: true } } });
         }
         remoteCalls++;
@@ -1224,10 +1232,12 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           geminiCount++;
-          if (geminiCount === 1 || geminiCount === 3) {
+          if (geminiCount === 1 || geminiCount === 4) return geminiLoad(deleteFn);
+          if (geminiCount === 2 || geminiCount === 5) {
             return geminiReply({ functionCall: { name: deleteFn, args: { id: "doc-1" } } });
           }
-          if (geminiCount === 4) {
+          if (geminiCount === 6) return geminiLoad(wizardFn);
+          if (geminiCount === 7) {
             return geminiReply({ functionCall: { name: wizardFn, args: {} } });
           }
           return geminiFinal("Deleted", "Document deleted");
@@ -1330,7 +1340,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     // Unsupported non-approval elicitation fails clearly rather than inventing input.
     await setToolPermission(db, userId, conn.id, "wizard", "allow");
     const capWizard = nextUuid();
-    geminiCount = 3;
+    geminiCount = 5;
     const wizardRes = await postCapture("Run wizard", capWizard);
     expect(wizardRes.status).toBe(409);
     expect(((await wizardRes.json()) as { error: string }).error).toBe("approval_unavailable");
@@ -1395,13 +1405,14 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
           if (scenario === "knowledge") {
             return geminiFinal("Answer", "Paris is the capital of France.");
           }
+          if (JSON.parse(String(init?.body)).contents.length === 1) return geminiLoad(healthyFn, brokenFn);
           if (scenario === "mixed") {
             return geminiReply(
               { functionCall: { name: healthyFn, args: {} } },
               { functionCall: { name: brokenFn, args: {} } },
             );
           }
-          if (geminiCalls === 1) {
+          if (geminiCalls === 2) {
             return geminiReply(
               { functionCall: { name: healthyFn, args: {} } },
               { functionCall: { name: brokenFn, args: {} } },
@@ -1595,6 +1606,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           geminiCalls++;
+          if (geminiCalls === 1) return geminiLoad(fnName);
           return geminiReply({ functionCall: { name: fnName, args: { q: `try-${geminiCalls}` } } });
         }
         const rpc = JSON.parse(String(init?.body));
@@ -1609,7 +1621,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const res = await postCapture("Find docs forever", nextUuid());
     expect(res.status).toBe(502);
     expect(((await res.json()) as { error: string }).error).toBe("answer_unavailable");
-    expect(geminiCalls).toBe(5);
+    expect(geminiCalls).toBe(6);
   });
 
   it("updates grant_id across OAuth token refresh before server elicitation and eagerly cancels pending on credential replacement", async () => {
@@ -1646,7 +1658,8 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           const body = JSON.parse(String(init?.body));
-          if (body.contents.length === 1) {
+          if (body.contents.length === 1) return geminiLoad(fnName);
+          if (body.contents.length === 3) {
             return geminiReply({ functionCall: { name: fnName, args: { id: "doc-42" } } });
           }
           return geminiFinal("Shared", "Document shared");
@@ -1775,7 +1788,8 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         const url = String(input instanceof Request ? input.url : input);
         if (url.includes("generativelanguage.googleapis.com")) {
           const body = JSON.parse(String(init?.body));
-          if (body.contents.length === 1) {
+          if (body.contents.length === 1) return geminiLoad(fnName);
+          if (body.contents.length === 3) {
             return geminiReply({ functionCall: { name: fnName, args: { text: "Milk" } } });
           }
           return geminiFinal("Logged", "I logged Milk to Notes.");

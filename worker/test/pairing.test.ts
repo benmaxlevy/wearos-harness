@@ -297,6 +297,9 @@ describe("WKR-015 watch pairing and device management", () => {
         response: () => {
           geminiCalls += 1;
           if (geminiCalls === 1) {
+            return Response.json({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "load_tools", args: { tool_names: [createFn] } } }] } }] });
+          }
+          if (geminiCalls === 2) {
             return Response.json({
               candidates: [
                 {

@@ -194,8 +194,19 @@ beforeEach(async () => {
       method: "POST",
       url: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
       response: async (r) => {
-        requests.push((await r.json()) as { tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] });
-        return reply(...(parts.shift() ?? [final]));
+        const request = (await r.json()) as { tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] };
+        requests.push(request);
+        const next = parts[0] ?? [final];
+        const declarations = request.tools?.flatMap((tool) => tool.functionDeclarations ?? []) ?? [];
+        const pendingCalls = parts.flat().flatMap((part) => {
+          const fn = (part as { functionCall?: { name?: string } }).functionCall;
+          return fn?.name ? [fn.name] : [];
+        }).filter((name) => name !== "load_tools" && !declarations.some((declaration) => declaration.name === name));
+        if (declarations.some((declaration) => declaration.name === "load_tools") && pendingCalls.length) {
+          return reply({ functionCall: { name: "load_tools", args: { tool_names: [...new Set(pendingCalls)] } } });
+        }
+        parts.shift();
+        return reply(...next);
       },
     },
     mockMcp("tasks", (rpc, r) => {
@@ -288,7 +299,7 @@ it("persists and replays a dynamic MCP action capture from D1 history", async ()
   const retry = await capture();
   expect(retry.status).toBe(200);
   expect(await retry.json()).toEqual(original);
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
   const history = await app.request(`/v1/conversations/${id}`, { headers: { Authorization: `Bearer ${key}` } }, env);
   expect(history.status).toBe(200);
   expect(await history.json()).toMatchObject({ turns: [{ actions: [], mcp_actions: [{ toolName: "create_task" }] }] });
@@ -362,8 +373,9 @@ it("enforces Deny, local Ask, and Google server elicitation independently on dyn
   const declaredRes = await capture(key, "550e8400-e29b-41d4-a716-446655440011");
   expect(declaredRes.status).toBe(201);
   const declaredNames = requests[0]?.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
-  expect(declaredNames.some((n) => n.includes("delete_event"))).toBe(false);
-  expect(declaredNames).toContain(createEventFn);
+  expect(declaredNames).toEqual(["load_tools"]);
+  expect(JSON.stringify(requests[0])).toContain(createEventFn);
+  expect(JSON.stringify(requests[0])).not.toContain("delete_event");
 
   // 2. Ask pauses locally BEFORE hitting Google, then Allow once triggers Google server elicitation independently
   approvalTool = "create_event";
@@ -487,7 +499,7 @@ it("resumes a pending capture only after explicit approval and rejects foreign a
   expect(complete.mcp_actions).toHaveLength(2);
   expect(mutations).toEqual(["task:create", "event:create"]);
   expect((await capture(key, id, headers)).status).toBe(200);
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
 });
 
 it("reports denial without performing the write or asking Gemini to retry it", async () => {
@@ -500,7 +512,7 @@ it("reports denial without performing the write or asking Gemini to retry it", a
   expect(denied.status).toBe(403);
   expect(await denied.json()).toMatchObject({ error: "approval_denied" });
   expect((await capture()).status).toBe(403);
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   expect(mutations).toEqual([]);
 
   // After capture_state expires/is deleted, durable mcp_invocation_approvals still
@@ -522,7 +534,7 @@ it("does not repeat an MCP write after a lost response", async () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: "write_outcome_unknown" });
   }
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   expect(mutations).toEqual(["task:create"]);
 });
 
@@ -550,7 +562,7 @@ it("recovers capture result storage after a confirmed write without repeating it
     expect((await capture()).status).toBe(502);
     expect((await capture()).status).toBe(201);
     expect((await capture()).status).toBe(200);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
     expect(mutations).toEqual(["task:create"]);
   } finally {
     env.DB = originalDb;
@@ -570,13 +582,13 @@ it("replays the exact Calendar delete after lookup and Google approval", async (
   const data = (await pending.json()) as { approval: { id: string } };
   expect(data).toMatchObject({ error: "approval_required", approval: { tool: "delete_event" } });
   expect(mutations).toEqual([]);
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
   const resumed = await capture(key, id, {
     "X-Approval-Id": data.approval.id,
     "X-Approval-Decision": "allow_once",
   });
   expect(resumed.status).toBe(201);
-  expect(requests).toHaveLength(3);
+  expect(requests).toHaveLength(4);
   expect(mutations).toEqual(["event:delete"]);
   expect(approvalCalls[0]?.params.arguments).toEqual(approvalCalls[1]?.params.arguments);
 });
