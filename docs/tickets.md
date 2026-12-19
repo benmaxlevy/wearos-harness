@@ -1129,18 +1129,18 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   - [ ] Discovery is bounded, no-op discovery cannot produce false success, and the deadline remains enforced.
   - [ ] Worker typecheck and full mocked suite pass; tests assert initial request shape and selected schemas.
 
-### `WKR-033` — Persist Gemini Token Usage per Capture
+### `WKR-033` — Persist Gemini Input Token Usage per Capture
 
 - **Status:** `TODO`
 - **Depends on:** `WKR-032`
-- **Scope:** `worker/migrations/0008_gemini_token_usage.sql`, `worker/src/agent.ts`, `worker/src/types/gemini.ts`, relevant Worker tests and migration/reset fixtures.
-- **Summary:** Track actual Gemini prompt and total token counts per user and capture in D1.
+- **Scope:** `worker/migrations/0008_gemini_token_usage.sql`, `worker/src/agent.ts`, `worker/src/db.ts`, `worker/src/index.ts`, `worker/src/history.ts`, `worker/src/types/`, relevant Worker tests and migration fixtures.
+- **Summary:** Track actual Gemini input token counts per user and capture in D1.
 - **Implementation Details:**
-  1. Add a small durable table keyed by `(user_id, client_capture_id)`, with `user_id` referencing users, and integer `prompt_tokens` and `total_tokens` counters. Use an atomic additive upsert for each freshly received Gemini response with valid usage metadata. Store no request content or credentials.
-  2. Extend the existing Gemini response type for optional `usageMetadata.promptTokenCount` and `usageMetadata.totalTokenCount`. Accumulate actual reported counts across discovery, tool and final-answer turns, including responses issued before approvals or terminal errors. A freshly regenerated model response counts as another actual request; journal replay performs no increment.
-  3. Missing or invalid token fields must not invent usage. Keep unrelated captures and accounts isolated. Preserve normal capture behavior when metadata is absent.
+  1. Add a nullable integer `prompt_tokens` column to existing `capture_state` and `conversation_turns` tables. Accumulate usage atomically on the temporary capture row, then copy its count into the durable conversation turn when saved. Keep older records null. Use existing user/capture keys and existing capture lifecycle; no new table.
+  2. Extend the existing Gemini response type for optional `usageMetadata.promptTokenCount`. Accumulate actual reported counts across discovery, tool and final-answer turns, including responses issued before approvals or terminal errors. A freshly regenerated model response counts as another actual request; journal replay performs no increment.
+  3. Missing or invalid prompt token counts must not invent usage. Keep unrelated captures and accounts isolated. Preserve normal capture behavior when metadata is absent.
 - **Acceptance Criteria:**
-  - [ ] Migration applies to existing D1 data; prior captures remain readable. Usage survives temporary capture-state expiration and is removed with the owning user.
+  - [ ] Migration applies to existing D1 data; prior captures remain readable. Usage on saved conversation turns survives temporary capture-state expiration and is removed with the owning user. Unsaved captures retain usage for the existing capture-state lifetime.
   - [ ] Counts match the sum of reported usage across multiple real model responses, including discovery.
   - [ ] Cached Gemini responses, approval continuation, and cached capture responses do not double-count. Newly issued responses are counted.
   - [ ] Missing metadata is tolerated; counts are isolated by capture and user.
