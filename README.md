@@ -39,7 +39,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0007_capture_workflow.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0008_gemini_token_usage.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 

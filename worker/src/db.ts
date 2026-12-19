@@ -477,6 +477,22 @@ export async function getCaptureState(
     .first<CaptureStateRow>();
 }
 
+/** Atomically accumulates validated Gemini input usage on the existing capture row. */
+export async function addCapturePromptTokens(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  count: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(count) || count < 0) return;
+  await primaryD1(db)
+    .prepare(`UPDATE capture_state
+              SET prompt_tokens = COALESCE(prompt_tokens, 0) + ?
+              WHERE user_id = ? AND client_capture_id = ?`)
+    .bind(count, userId, clientCaptureId)
+    .run();
+}
+
 /** Marks a capture as grounded/non-replayable so retries cannot regenerate writes. */
 export async function markCaptureSearchNonreplayable(
   db: D1Database,

@@ -185,6 +185,10 @@ export async function runCaptureAgent(
         });
         throw error;
       }));
+      const promptTokens = response?.usageMetadata?.promptTokenCount;
+      if (!previous && typeof promptTokens === "number" && Number.isSafeInteger(promptTokens) && promptTokens >= 0) {
+        await journal?.addPromptTokens?.(promptTokens);
+      }
       const candidates = Array.isArray(response?.candidates) ? response.candidates : [];
       const candidate = candidates[0];
       const finishReason = candidate?.finishReason;

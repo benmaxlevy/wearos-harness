@@ -14,7 +14,13 @@ const id = "550e8400-e29b-41d4-a716-446655440000";
 const subtleDescriptor = Object.getOwnPropertyDescriptor(crypto.subtle, "timingSafeEqual");
 const json = (value: unknown) => Response.json(value);
 const call = (name: string, args: Record<string, unknown>) => ({ functionCall: { name, args } });
-const reply = (...parts: unknown[]) => json({ candidates: [{ content: { role: "model", parts } }] });
+const reply = (...parts: unknown[]) => {
+  const promptTokenCount = promptTokenCounts.shift();
+  return json({
+    candidates: [{ content: { role: "model", parts } }],
+    ...(promptTokenCount === undefined ? {} : { usageMetadata: { promptTokenCount } }),
+  });
+};
 const final = {
   text: JSON.stringify({
     status: "ok",
@@ -29,6 +35,7 @@ let disposeD1: () => Promise<void>;
 let env: Env;
 let key: string;
 let parts: unknown[][];
+let promptTokenCounts: unknown[];
 let requests: Array<{ tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] }>;
 let mutations: string[];
 let tokenRequests: string[];
@@ -167,6 +174,7 @@ beforeEach(async () => {
     INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
   };
   parts = [];
+  promptTokenCounts = [];
   requests = [];
   mutations = [];
   tokenRequests = [];
@@ -591,4 +599,64 @@ it("replays the exact Calendar delete after lookup and Google approval", async (
   expect(requests).toHaveLength(4);
   expect(mutations).toEqual(["event:delete"]);
   expect(approvalCalls[0]?.params.arguments).toEqual(approvalCalls[1]?.params.arguments);
+});
+
+
+it("tracks input tokens across discovery and approval replay in existing capture and history records", async () => {
+  const { fn } = await connectGoogle(userA(), {
+    calendarPermissions: { create_event: "ask" },
+  });
+  promptTokenCounts.push(100, 200, 300);
+  parts.push([call(fn("create_event"), { summary: "Dinner" })], [final]);
+  const usage = async (table: "capture_state" | "conversation_turns", userId = userA()) =>
+    (await db.prepare(`SELECT prompt_tokens FROM ${table} WHERE user_id = ? AND client_capture_id = ?`)
+      .bind(userId, id).first<{ prompt_tokens: number | null }>())?.prompt_tokens;
+
+  const pending = await capture();
+  expect(pending.status).toBe(409);
+  const { approval } = (await pending.json()) as { approval: { id: string } };
+  expect(await usage("capture_state")).toBe(300);
+  expect((await capture()).status).toBe(409);
+  expect(await usage("capture_state")).toBe(300);
+
+  const approved = await capture(key, id, {
+    "X-Approval-Id": approval.id,
+    "X-Approval-Decision": "allow_once",
+  });
+  expect(approved.status).toBe(201);
+  expect(await usage("capture_state")).toBe(600);
+  expect(await usage("conversation_turns")).toBe(600);
+  expect(requests).toHaveLength(3);
+  expect((await capture()).status).toBe(200);
+  expect(await usage("conversation_turns")).toBe(600);
+  expect(requests).toHaveLength(3);
+
+  const other = await provision(userB());
+  promptTokenCounts.push(7);
+  parts.push([{ text: JSON.stringify({ status: "ok", transcript: "Question", display_summary: "Answer", display_subtitle: "", answer: "An answer." }) }]);
+  expect((await capture(other)).status).toBe(201);
+  expect(await usage("conversation_turns", userB())).toBe(7);
+  expect(await usage("conversation_turns")).toBe(600);
+  await db.prepare("DELETE FROM capture_state WHERE user_id = ? AND client_capture_id = ?").bind(userA(), id).run();
+  expect(await usage("capture_state")).toBeUndefined();
+  expect(await usage("conversation_turns")).toBe(600);
+});
+
+it("counts newly generated input usage after a failed model response and ignores invalid or absent counts", async () => {
+  const answer = { text: JSON.stringify({ status: "ok", transcript: "Question", display_summary: "Answer", display_subtitle: "", answer: "An answer." }) };
+  promptTokenCounts.push(13);
+  parts.push([{ text: "invalid JSON" }]);
+  expect((await capture()).status).toBe(502);
+  promptTokenCounts.push("invalid");
+  parts.push([answer]);
+  expect((await capture()).status).toBe(201);
+  const usage = async (captureId: string) =>
+    (await db.prepare("SELECT prompt_tokens FROM conversation_turns WHERE user_id = ? AND client_capture_id = ?")
+      .bind(userA(), captureId).first<{ prompt_tokens: number | null }>())?.prompt_tokens;
+  expect(await usage(id)).toBe(13);
+
+  const freshId = "550e8400-e29b-41d4-a716-446655440020";
+  parts.push([answer]);
+  expect((await capture(key, freshId)).status).toBe(201);
+  expect(await usage(freshId)).toBeNull();
 });

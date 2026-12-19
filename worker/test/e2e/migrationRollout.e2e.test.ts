@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0007 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0008 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -340,6 +340,7 @@ it("applies migrations 0001 through 0007 in order with expected tables, indexes,
     "0005_mcp_execution_journal.sql",
     "0006_grant_rotation_lineage.sql",
     "0007_capture_workflow.sql",
+    "0008_gemini_token_usage.sql",
   ]);
 
   const tableRows = await db
@@ -368,6 +369,11 @@ it("applies migrations 0001 through 0007 in order with expected tables, indexes,
     "mcp_invocation_approvals",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
+  }
+
+  for (const table of ["capture_state", "conversation_turns"]) {
+    const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string; type: string; notnull: number }>();
+    expect(columns.results).toContainEqual(expect.objectContaining({ name: "prompt_tokens", type: "INTEGER", notnull: 0 }));
   }
 
   const indexRows = await db

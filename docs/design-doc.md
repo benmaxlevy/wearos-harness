@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–13 are implemented and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0007`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
+**Status:** Waves 1–13 are implemented and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0007`). Wave 15 adds lazy MCP tool loading and input-token tracking (migration `0008`), verified by the mocked Worker suite. Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0007`, no KV) · Room (`v4`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0008`, no KV) · Room (`v4`) · Gemini API
 
 ---
 
@@ -17,7 +17,7 @@ Default Wear OS voice assistants use lightweight models that struggle with compo
 ### Solution
 Decouple voice capture from AI reasoning and remote tool execution:
 1. **Wear OS App (`wear-app/`):** Thin client that records compressed mono AAC audio (`.m4a`) with the local `recorded_at` timestamp and IANA `timezone`, uploads it directly to the Worker over HTTPS, renders answers, follow-ups (including conversational `"undo that"` via **Reply**), shared conversation history, generic integration approvals, reconnect prompts, unknown write outcomes, and offline queues.
-2. **Cloudflare Worker (`worker/`):** Authenticates watches via primary-pinned D1 device token hashes, runs a bounded 5-turn Gemini loop with dynamic user-scoped MCP tools (including Google Tasks and Calendar MCP servers directly), enforces `Deny` / `Ask` / `Allow` permissions and server-side elicitation, persists atomic invocation claims, approval IDs, capture workflow leases/memos, and shared conversation history in D1.
+2. **Cloudflare Worker (`worker/`):** Authenticates watches via primary-pinned D1 device token hashes, runs a bounded Gemini loop with lazy-loaded, user-scoped MCP tools (including Google Tasks and Calendar MCP servers directly), enforces `Deny` / `Ask` / `Allow` permissions and server-side elicitation, persists atomic invocation claims, approval IDs, capture workflow leases/memos, and shared conversation history in D1.
 3. **Browser Setup Portal (`/setup`):** Uses Google OpenID Connect sign-in for identity only, lets users manage remote HTTPS Streamable HTTP MCP integrations (`/setup/integrations`) and reusable OAuth profiles (`/setup/integrations/profiles`), configure per-tool `Deny` / `Ask` / `Allow` permissions, review/delete shared conversation history (`/setup/history`), and link or revoke watches.
 
 ### Capabilities Matrix
@@ -44,8 +44,9 @@ Decouple voice capture from AI reasoning and remote tool execution:
    * **Offline:** Persists the `.m4a` and metadata in Room (`pending_captures`, v4) and enqueues `UploadCaptureWorker` (`NetworkType.CONNECTED`). Received delayed answers are recorded in `unread_answers` for the owning account.
 4. **Agentic Execution (Worker):**
    * Checks durable history (`conversation_turns`) and D1 `capture_state` using a SHA-256 request fingerprint, validates `X-Approval-Id` (`mcp_invocation_approvals`) and `previous_client_capture_id` (`conversation_turns`) before acquiring a cross-isolate D1 in-flight lease.
-   * Builds collision-free Gemini declarations directly from the authenticated user's enabled, non-denied MCP tools via `listEnabledCatalogToolsForUser()`.
-   * Runs at most **5 Gemini turns** within a 25s budget, executing tools sequentially so local `Ask` or upstream server elicitation can pause the request cleanly.
+   * Builds a compact catalog from the authenticated user's enabled, non-denied MCP tools via `listEnabledCatalogToolsForUser()`. Gemini requests full typed declarations for selected tools using the local `load_tools` function.
+   * Allows at most **5 execution/final turns plus 2 discovery turns** within a 25s budget. Tools execute sequentially so local `Ask` or upstream server elicitation can pause the request cleanly. Journaled discovery preserves selected tool names and replies during retries.
+   * Accumulates Gemini's reported input token counts on `capture_state.prompt_tokens` for fresh model responses, then copies the count to `conversation_turns.prompt_tokens` when saving history.
    * Atomically claims each invocation in D1 (`mcp_execution_invocations`) to prevent double-dispatch across isolates.
 5. **Result & Reply (Watch):** Displays answers and confirmations with prominent circular **Reply** mic buttons (no one-tap Undo and no auto-dismiss on confirmations, so users can say `"undo that"` as a follow-up), per-invocation approval prompts (`Allow once` / `Deny`), provider-specific reconnect prompts, `No integrations` guidance, or `Unknown outcome` warnings without auto-resending writes.
 
@@ -195,7 +196,7 @@ Google adapter server-side elicitation returns the same structure with `source: 
 #### Conversational Undo
 One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0007`)
+### 3.5 D1 Schema (`migrations/0001`–`0008`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -207,6 +208,7 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0005_mcp_execution_journal.sql` | `mcp_execution_invocations` (`UNIQUE(user_id, client_capture_id, step_key)`, unique partial `idx_mcp_exec_approval_id`, `idx_mcp_exec_user_conn_tool_status`, `idx_mcp_exec_user_capture`) |
 | `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
 | `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, `search_nonreplayable`, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
+| `0008_gemini_token_usage.sql` | Nullable `prompt_tokens` columns on `capture_state` and `conversation_turns` for input token counts |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -223,7 +225,8 @@ worker/
 │   ├── 0004_mcp_integrations.sql
 │   ├── 0005_mcp_execution_journal.sql
 │   ├── 0006_grant_rotation_lineage.sql
-│   └── 0007_capture_workflow.sql
+│   ├── 0007_capture_workflow.sql
+│   └── 0008_gemini_token_usage.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, time.ts
@@ -238,7 +241,7 @@ worker/
     ├── history-routes.ts      # /v1/conversations routes
     ├── mcpClient.ts           # @modelcontextprotocol/client@2.6.0 wrapper
     ├── tools.ts               # Generic MCP system prompt builder
-    ├── agent.ts               # Bounded 5-turn Gemini loop & pure dynamic MCP dispatch
+    ├── agent.ts               # Bounded Gemini loop, lazy tool loading & dynamic MCP dispatch
     └── index.ts               # Hono router
 ```
 
@@ -305,7 +308,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 
 ### 7.1 Local D1, Key Configuration & Worker Startup
 1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
-2. Apply migrations `0001`–`0007` locally (or add `--remote` for deployed D1):
+2. Apply migrations `0001`–`0008` locally (or add `--remote` for deployed D1):
    ```bash
    cd worker
    npx wrangler d1 migrations apply wearos-harness --local
@@ -331,8 +334,8 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 > **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
 1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
-2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0007` schema.
-3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0007` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0008` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0008` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
 4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
 ### 7.5 Pending Manual Live Checks

@@ -1131,7 +1131,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-033` — Persist Gemini Input Token Usage per Capture
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-032`
 - **Scope:** `worker/migrations/0008_gemini_token_usage.sql`, `worker/src/agent.ts`, `worker/src/db.ts`, `worker/src/index.ts`, `worker/src/history.ts`, `worker/src/types/`, relevant Worker tests and migration fixtures.
 - **Summary:** Track actual Gemini input token counts per user and capture in D1.
@@ -1140,8 +1140,10 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   2. Extend the existing Gemini response type for optional `usageMetadata.promptTokenCount`. Accumulate actual reported counts across discovery, tool and final-answer turns, including responses issued before approvals or terminal errors. A freshly regenerated model response counts as another actual request; journal replay performs no increment.
   3. Missing or invalid prompt token counts must not invent usage. Keep unrelated captures and accounts isolated. Preserve normal capture behavior when metadata is absent.
 - **Acceptance Criteria:**
-  - [ ] Migration applies to existing D1 data; prior captures remain readable. Usage on saved conversation turns survives temporary capture-state expiration and is removed with the owning user. Unsaved captures retain usage for the existing capture-state lifetime.
-  - [ ] Counts match the sum of reported usage across multiple real model responses, including discovery.
-  - [ ] Cached Gemini responses, approval continuation, and cached capture responses do not double-count. Newly issued responses are counted.
-  - [ ] Missing metadata is tolerated; counts are isolated by capture and user.
-  - [ ] Worker typecheck and full mocked suite pass.
+  - [x] Migration applies to existing D1 data; prior captures remain readable. Usage on saved conversation turns survives temporary capture-state expiration and is removed with the owning user. Unsaved captures retain usage for the existing capture-state lifetime.
+  - [x] Counts match the sum of reported usage across multiple real model responses, including discovery.
+  - [x] Cached Gemini responses, approval continuation, and cached capture responses do not double-count. Newly issued responses are counted.
+  - [x] Missing metadata is tolerated; counts are isolated by capture and user.
+  - [x] Worker typecheck and full mocked suite pass.
+
+- **Verification:** Worker typecheck and full mocked suite passed (191 tests). Migration 0008 applied to the local D1 database.

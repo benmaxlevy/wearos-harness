@@ -11,6 +11,7 @@ import {
 } from "./auth";
 import {
   claimCaptureState,
+  addCapturePromptTokens,
   getCaptureJournalStep,
   getCaptureState,
   markCaptureSearchNonreplayable,
@@ -491,6 +492,9 @@ app.post("/v1/capture", async (c) => {
           value,
           expiresAt: nextExpiry(),
         });
+      },
+      addPromptTokens: async (count: number) => {
+        await addCapturePromptTokens(db, userId, client_capture_id, count);
       },
     };
     const agentInput = { ...input, context, clientCaptureId: client_capture_id };

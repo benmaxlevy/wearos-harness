@@ -20,6 +20,7 @@ export type CaptureStateRow = {
   search_block_json: string | null;
   response_json: string | null;
   response_status: number | null;
+  prompt_tokens: number | null;
   in_flight_until: string | null;
   lease_token: string | null;
   created_at: string;
@@ -29,4 +30,5 @@ export type CaptureAgentJournal = {
   decision?: ApprovalDecision;
   get<T>(stepKey: string): Promise<T | null>;
   put(stepKey: string, value: unknown): Promise<void>;
+  addPromptTokens?(count: number): Promise<void>;
 };
