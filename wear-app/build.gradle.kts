@@ -32,6 +32,10 @@ android {
         versionName = "1.0"
 
         buildConfigField("String", "WORKER_BASE_URL", "\"$workerBaseUrl\"")
+
+        ndk {
+            abiFilters += "armeabi-v7a"
+        }
     }
 
     buildTypes {
@@ -61,6 +65,12 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
 }
 
 dependencies {
@@ -84,6 +94,7 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

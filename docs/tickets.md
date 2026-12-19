@@ -960,3 +960,145 @@ Use the existing voice recording interaction for general questions, personal-dat
   - [ ] Docs no longer instruct creating/binding `PIPELINE_KV`, deploying Google adapters, or using `DELETE /v1/capture/:capture_id`.
   - [ ] Full Worker (`npm run typecheck && npm test`) and Wear (`:wear-app:testDebugUnitTest :wear-app:assembleDebug`) checks pass on `fix/google-kv-cleanup`.
   - [ ] All Wave 13 tickets marked `DONE` (with separate note for manual live watch / Google MCP checks).
+
+---
+
+## Wave 14 — On-Device Neural VAD (ONNX Runtime + Silero VAD v5/v6)
+
+### `WEAR-013` — ONNX Runtime, Silero VAD Asset & `SileroVad` Wrapper
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Scope:**
+  - `wear-app/build.gradle.kts`
+  - `wear-app/proguard-rules.pro`
+  - `wear-app/src/main/assets/silero_vad.onnx` *(new)*
+  - `wear-app/src/main/java/com/wearosharness/audio/SileroVad.kt` *(new)*
+- **Summary:** Add `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` (watch-only `armeabi-v7a`, matching `SM_L705U`, 16 KB page-size aligned), bundle the official MIT-licensed Silero VAD `v6.3` ONNX model, and implement a reusable Kotlin `SileroVad` wrapper running single-threaded CPU inference over 512-sample (32 ms) 16 kHz PCM16 frames.
+- **Implementation Details:**
+  1. In `wear-app/build.gradle.kts`:
+     - Add `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` (16 KB page-size-aligned release on Maven Central). Stay strictly on Google + Maven Central (no JitPack).
+     - Restrict native ABIs to watch-only `armeabi-v7a` (`defaultConfig.ndk.abiFilters += "armeabi-v7a"`, matching Galaxy Watch Ultra `SM_L705U` `ro.product.cpu.abilist=armeabi-v7a,armeabi`). Do not bundle `arm64-v8a`, `x86_64`, or `x86`.
+     - Set `packaging.jniLibs.useLegacyPackaging = false` for 16 KB ELF alignment.
+  2. Add keep rules for `ai.onnxruntime.**` in `wear-app/proguard-rules.pro`.
+  3. Bundle the official MIT-licensed `silero_vad.onnx` (`v6.3`, `snakers4/silero-vad`, 2,204,103 bytes, opset 16) under `wear-app/src/main/assets/silero_vad.onnx`.
+  4. Implement `SileroVad(context: Context)`:
+     - Lazily initialize and cache a single `OrtEnvironment` + `OrtSession` loaded from assets off the main thread (`setIntraOpNumThreads(1)`, `setInterOpNumThreads(1)`).
+     - Implement the `v6.3` 16 kHz tensor contract:
+       - Frame hop: `FRAME_SAMPLES = 512` (32 ms at 16 kHz).
+       - Prepend trailing `CONTEXT_SAMPLES = 64` from the previous frame → `input` shape `[1, 576]` (`float32`, normalized `sample / 32768f`).
+       - Recurrent hidden state `state` shape `[2, 1, 128]` (`float32`), zeroed on `reset()`.
+       - Sample rate `sr` rank-0 scalar `[]` (`int64`, `16000L`).
+       - Read `output` (`[1, 1]` probability `p ∈ [0, 1]`) and feed `stateN` back into `state`.
+     - Expose `reset()`, `processFrame(pcm16: ShortArray): Float`, `isReady`, `isClosed`, and `close()`.
+     - Guard lifecycle/thread access so `reset()` / `processFrame()` / `close()` cannot race or leak native tensors.
+- **Acceptance Criteria:**
+  - [x] `wear-app/src/main/assets/silero_vad.onnx` is bundled (MIT `snakers4/silero-vad` `v6.3`, SHA-256 `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31`).
+  - [x] `onnxruntime-android:1.32.0` resolves from Maven Central with `abiFilters` restricted to `armeabi-v7a` only (no `arm64-v8a` / `x86_64` / `x86` `.so` files in the APK).
+  - [x] `packaging.jniLibs.useLegacyPackaging = false` is set and `proguard-rules.pro` keeps `ai.onnxruntime.**`.
+  - [x] `SileroVad` initializes lazily on a single CPU thread, reuses one `OrtSession` across recordings, resets context/state cleanly between clips, and closes native tensors defensively without leaks.
+  - [x] `:wear-app:assembleDebug` succeeds; `wear-app-debug.apk` is **~50 MB** (`lib/armeabi-v7a/libonnxruntime.so` 25.8 MB stored uncompressed due to `useLegacyPackaging = false`, plus 2.2 MB `assets/silero_vad.onnx`).
+
+### `WEAR-014` — Replace `MediaRecorder` with `AudioRecord` + `MediaCodec`/`MediaMuxer`
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Scope:**
+  - `wear-app/src/main/java/com/wearosharness/audio/AudioRecorder.kt`
+- **Summary:** Replace `MediaRecorder` with a single `AudioRecord` (16 kHz mono PCM16, `AudioSource.VOICE_RECOGNITION` with `MIC` fallback) streaming fixed 512-sample frames simultaneously into a `MediaCodec` (AAC-LC) + `MediaMuxer` `.m4a` encoder and an optional frame callback, preserving the exact Worker upload format (`audio/mp4`, 16 kHz, mono, 32 kbps, max 60 s).
+- **Implementation Details:**
+  1. Remove `MediaRecorder` and `maxAmplitude()`.
+  2. Configure `AudioRecord` at `16_000 Hz`, `CHANNEL_IN_MONO`, `ENCODING_PCM_16BIT`, preferring `MediaRecorder.AudioSource.VOICE_RECOGNITION` and falling back to `MediaRecorder.AudioSource.MIC` if `state != AudioRecord.STATE_INITIALIZED`.
+  3. Configure `MediaCodec` (`audio/mp4a-latm`, `AACObjectLC`, `16_000 Hz`, `1` channel, `32_000 bps`) + `MediaMuxer` (`MUXER_OUTPUT_MPEG_4`) writing to `filesDir/captures/<clientCaptureId>.m4a` (no changes to `worker/`).
+  4. Run the capture/encode loop on a dedicated background thread at `Process.THREAD_PRIORITY_AUDIO`:
+     - Read fixed `512`-sample (`1024`-byte) PCM16 chunks.
+     - Feed every chunk immediately into `MediaCodec` and drain encoded output buffers into `MediaMuxer` with monotonic PTS derived from total samples written.
+     - Invoke `onFrame: (pcm16: ShortArray, elapsedMs: Long) -> Unit` for every chunk without blocking recording (e.g., if `SileroVad` is still warming up on the very first cold-start tap).
+     - Invoke `onCaptureEnded: () -> Unit` in `finally` so downstream consumers close cleanly on early stop/error.
+     - Enforce `MAX_DURATION_MS = 60_000` (`960_000` samples) and trigger `onMaxDurationReached()` only when finalized cleanly.
+  5. Keep `stop()` and `cancel()` thread-safe and idempotent:
+     - `stop()` skips EOS when 0 samples were queued, otherwise signals codec EOS, drains remaining packets, safely stops/releases `MediaMuxer`, `MediaCodec`, and `AudioRecord`, and returns the `.m4a` only if non-empty (deleting invalid/empty files).
+     - `cancel()` stops cleanly and deletes the partial `.m4a`.
+     - Short/cancelled clips before `MediaMuxer.start()` never crash on `muxer.stop()`.
+- **Acceptance Criteria:**
+  - [x] `AudioRecorder` uses `AudioRecord` + `MediaCodec` + `MediaMuxer` with zero `MediaRecorder` instance or `maxAmplitude()` method remaining.
+  - [x] Output file remains `filesDir/captures/<clientCaptureId>.m4a` (`audio/mp4`, mono AAC-LC, 16 kHz, 32 kbps, max 60 s).
+  - [x] Recording never waits on VAD initialization before capturing audio.
+  - [x] Fixed 512-sample PCM16 frames are emitted cleanly with monotonic `elapsedMs`.
+  - [x] Stopping/cancelling immediately (including before muxer starts) releases all native resources with no crash or leaked file.
+
+### `WEAR-015` — Rip Out dB Logic & Switch `AutoSendDetector` to Probability Hysteresis
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Scope:**
+  - `wear-app/src/main/java/com/wearosharness/audio/AudioLevelSource.kt` *(delete)*
+  - `wear-app/src/main/java/com/wearosharness/audio/AutoSendDetector.kt`
+  - `wear-app/src/test/java/com/wearosharness/AutoSendDetectorTest.kt`
+- **Summary:** Delete `AudioLevelSource.kt` and all dB/baseline-calibration logic from `AutoSendDetector.kt`, replacing it with pure Kotlin speech-probability hysteresis while preserving the 2 s trailing-silence auto-send timeout, 4 s no-speech auto-cancel timeout, haptic guard, indicator ramp delays, and resume confirmation.
+- **Implementation Details:**
+  1. Delete `AudioLevelSource.kt` (`AudioLevelSource`, `MediaRecorderLevelSource`, `amplitudeToDb`).
+  2. Update `AutoSendConfig` / `AutoSendPhase` / `AutoSendSnapshot` / `AutoSendDetector`:
+     - **Remove:** `warmupMs`, `baselineWindowMs`, `sampleIntervalMs`, `baselineMinDb`, `baselineMaxDb`, `startCushionDb`, `holdCushionDb`, `baselineDb`, `AutoSendPhase.WARMUP`, `AutoSendPhase.CALIBRATING`, and `onSample(...)`.
+     - **Keep:**
+       - `hapticGuardMs = 150L`
+       - `silenceTimeoutMs = 2_000L`
+       - `noSpeechTimeoutMs = 4_000L`
+       - `sendIndicatorDelayMs = 350L`
+       - `cancelIndicatorStartMs = 1_500L`
+       - `resumeConfirmSamples = 2` (2 × 32 ms = 64 ms)
+     - **Add probability hysteresis:**
+       - `startProb = 0.60f` (strictly above to enter `SPEAKING` from `ARMED`)
+       - `holdProb = 0.35f` (strictly above to stay in `SPEAKING` or confirm resume)
+       - `startConfirmSamples = 2` (64 ms to reject isolated 1-frame pops)
+     - Sanitize non-finite (`NaN`/`Inf`) or out-of-range probabilities to `0f` (non-speech).
+     - Phases become: `HAPTIC_GUARD` → `ARMED` → `SPEAKING` ↔ `TRAILING_SILENCE` → `AUTO_SEND` / `AUTO_CANCEL`.
+     - Expose `onFrame(elapsedMs: Long, speechProbability: Float): AutoSendSnapshot` (`shouldTriggerCue` fires once on the first frame entering `HAPTIC_GUARD`).
+  3. Rewrite `AutoSendDetectorTest.kt` to cover:
+     - Single cue emission & `hapticGuardMs` ignoring high-probability spikes during startup buzz.
+     - `startProb` / `holdProb` hysteresis and `startConfirmSamples = 2`.
+     - `resumeConfirmSamples = 2` ignoring isolated single-frame spikes during countdown and exact `holdProb` boundary.
+     - Frame gaps `>= silenceTimeoutMs` while `SPEAKING` requiring confirmation / timing out rather than resetting.
+     - `sendProgress` staying `0f` for 350 ms then ramping linearly to `1f` at `2_000 ms` (`AUTO_SEND`).
+     - `cancelProgress` ramping from `1_500 ms` to `4_000 ms` (`AUTO_CANCEL`), cleared by confirmed speech.
+     - `NaN`/`Inf`/negative/>1 probability sanitization.
+     - Sticky terminal states (`AUTO_SEND` / `AUTO_CANCEL`) and non-monotonic/negative timestamps.
+     - Degenerate indicator spans and exact timeout boundaries.
+- **Acceptance Criteria:**
+  - [x] `AudioLevelSource.kt` is deleted and zero references to `amplitudeToDb`, `MediaRecorderLevelSource`, `baselineDb`, or dB cushions remain in `wear-app/src/`.
+  - [x] `AutoSendDetector` remains pure Kotlin with zero Android or ONNX imports.
+  - [x] Timeouts remain `2_000 ms` (`AUTO_SEND`) and `4_000 ms` (`AUTO_CANCEL`), with `sendIndicatorDelayMs = 350 ms`, `cancelIndicatorStartMs = 1_500 ms`, `hapticGuardMs = 150 ms`, and `resumeConfirmSamples = 2`.
+  - [x] All unit tests in `AutoSendDetectorTest.kt` pass (14/14 tests).
+
+### `WEAR-016` — Wire `SileroVad` + `AudioRecord` into `CaptureActivity` & Verify on Watch
+
+- **Status:** `DONE` (manual watch verification pending)
+- **Depends on:** `WEAR-013`, `WEAR-014`, `WEAR-015`
+- **Scope:**
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureState.kt` *(unchanged; `isCalibrating` kept minimal for mic/VAD init)*
+  - `wear-app/src/test/java/com/wearosharness/AutoSendControllerTest.kt` *(verified green)*
+- **Summary:** Wire lazy `SileroVad` warm-up, `AudioRecord` frame streaming, and probability-based `AutoSendDetector` into `CaptureActivity`, removing the old 40 ms `MediaRecorder` polling coroutine while keeping all existing bezel ring UI, labels, and manual override guarantees intact.
+- **Implementation Details:**
+  1. Warm up `SileroVad` asynchronously in `CaptureActivity.onCreate()` on `Dispatchers.IO` (never blocking the main thread) and release it off the main thread in `onDestroy()`.
+  2. In `beginAudioCapture()`:
+     - Remove `MediaRecorderLevelSource`, the `150 ms + 50 ms` baseline wait, and the `40 ms` polling coroutine.
+     - Start `AudioRecorder` immediately; reset `SileroVad` for the new capture ID once ready and drain stale cold-start frames.
+     - Keep `isCalibrating = true` only during the brief mic/VAD init window (clearing on early stream close/failure too), flipping to `false` and triggering the 35 ms haptic cue once armed.
+     - Score each 512-sample frame via `SileroVad.processFrame(...)` off the main thread and pass `elapsedMs` + probability to `detector.onFrame(...)`.
+     - Post state/UI updates and terminal actions (`stopAndSubmitRecording()` / `cancelActiveRecording()`) to the main thread only when needed, guarded by `isRecordingActive(captureId)` so manual tap-to-send, Cancel, and relaunch-to-stop always win immediately.
+     - Remove the deleted-file `?: activeRecordingPath` fallback in `stopAndSubmitRecording()`.
+  3. Keep all bezel ring rendering and labels (`"Starting…"`, `"Tap to send"`, `"Sending…"`, `"Closing…"`) unchanged.
+  4. Verify `AutoSendControllerTest.kt` and full Wear test/build suite pass.
+- **Acceptance Criteria:**
+  - [x] Zero references to `AudioLevelSource`, `MediaRecorderLevelSource`, or `maxAmplitude` remain anywhere in `wear-app/src/`.
+  - [x] `SileroVad` warms up off the main thread and is released cleanly off the main thread in `onDestroy()`.
+  - [x] Cancelling, stopping, or relaunching immediately stops `AudioRecorder`, ignores stale callbacks, and never triggers delayed haptics or uploads.
+  - [x] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes (66/66 unit tests), with APK containing only `armeabi-v7a` native libs (`~50 MB` uncompressed).
+  - [x] Installed to physical **Samsung Galaxy Watch Ultra (`SM_L705U`)** via `adb install -r`.
+  - [ ] Physical **Samsung Galaxy Watch Ultra** checks documented:
+    - Recorded `.m4a` plays cleanly and uploads/transcribes in the Worker (`audio/mp4`, 16 kHz mono AAC).
+    - Quiet room vs. noisy room (TV/fan/keyboard): no false `SPEAKING` triggers or stuck `TRAILING_SILENCE` ring.
+    - Startup 35 ms haptic buzz does not falsely trip `SPEAKING`.
+    - 2 s pause auto-sends; 4 s silence auto-cancels; brief mid-sentence pause resumes cleanly.
+    - Manual tap-to-send, Cancel, and relaunch-to-stop immediately override auto-send with no leaked audio files or open `AudioRecord`.

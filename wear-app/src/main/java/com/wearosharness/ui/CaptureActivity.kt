@@ -8,10 +8,10 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -87,21 +87,24 @@ import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 import com.wearosharness.BuildConfig
-import com.wearosharness.audio.AudioLevelSource
 import com.wearosharness.audio.AudioRecorder
 import com.wearosharness.audio.AutoSendConfig
 import com.wearosharness.audio.AutoSendDetector
 import com.wearosharness.audio.AutoSendPhase
-import com.wearosharness.audio.AutoSendSnapshot
-import com.wearosharness.audio.MediaRecorderLevelSource
+import com.wearosharness.audio.SileroVad
 import com.wearosharness.auth.KeystoreDeviceCredentialStore
 import com.wearosharness.data.AppDatabase
 import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.UploadCaptureWorker
 import com.wearosharness.network.WorkerApiClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import kotlin.math.abs
 
@@ -113,11 +116,13 @@ class CaptureActivity : ComponentActivity() {
 
     private lateinit var controller: CaptureController
     private lateinit var audioRecorder: AudioRecorder
+    private lateinit var sileroVad: SileroVad
     private var activeRecordingPath: String? = null
     private var activeRecordingId: String? = null
     private var pendingFreshRecording = false
     private var autoSendJob: Job? = null
     private var elapsedJob: Job? = null
+    private var activeFrameChannel: Channel<Pair<Long, ShortArray>>? = null
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -143,6 +148,18 @@ class CaptureActivity : ComponentActivity() {
             apiClient = apiClient,
         )
         audioRecorder = AudioRecorder(applicationContext)
+        sileroVad = SileroVad(applicationContext)
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                sileroVad.ensureInitialized()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!sileroVad.isClosed) {
+                    Log.w(TAG, "Silero VAD warm-up failed; manual send remains available", t)
+                }
+            }
+        }
 
         controller = CaptureController(
             apiClient = apiClient,
@@ -234,11 +251,11 @@ class CaptureActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
-            cancelRecordingJobs()
-            activeRecordingId = null
-            audioRecorder.cancel()
-        }
+        cancelRecordingJobs()
+        activeRecordingId = null
+        audioRecorder.cancel()
+        val vadToClose = sileroVad
+        Thread({ vadToClose.close() }, "SileroVadCloseThread").start()
         super.onDestroy()
     }
 
@@ -261,14 +278,28 @@ class CaptureActivity : ComponentActivity() {
         val recording = controller.beginRecording(isCalibrating = true, fresh = fresh) ?: return
         val captureId = recording.clientCaptureId
         activeRecordingId = captureId
+        val frameChannel = Channel<Pair<Long, ShortArray>>(
+            capacity = VAD_FRAME_CHANNEL_CAPACITY,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        activeFrameChannel = frameChannel
         try {
-            val file = audioRecorder.start(captureId) {
-                runOnUiThread {
-                    if (activeRecordingId == captureId) {
-                        stopAndSubmitRecording()
+            val file = audioRecorder.start(
+                clientCaptureId = captureId,
+                onMaxDurationReached = {
+                    runOnUiThread {
+                        if (activeRecordingId == captureId) {
+                            stopAndSubmitRecording()
+                        }
                     }
-                }
-            }
+                },
+                onFrame = { pcm16, elapsedMs ->
+                    frameChannel.trySend(elapsedMs to pcm16)
+                },
+                onCaptureEnded = {
+                    frameChannel.close()
+                },
+            )
             activeRecordingPath = file.absolutePath
 
             elapsedJob = lifecycleScope.launch {
@@ -281,78 +312,135 @@ class CaptureActivity : ComponentActivity() {
                 }
             }
 
-            val config = AutoSendConfig()
-            val levelSource: AudioLevelSource = MediaRecorderLevelSource { audioRecorder.maxAmplitude() }
-            val detector = AutoSendDetector(config)
-            val startMs = SystemClock.elapsedRealtime()
+            val detector = AutoSendDetector(AutoSendConfig())
 
-            autoSendJob = lifecycleScope.launch {
+            autoSendJob = lifecycleScope.launch(Dispatchers.IO) {
                 var lastCalibrating = true
                 var lastSendProgress = 0f
                 var lastCancelProgress = 0f
 
-                fun processSnapshot(snapshot: AutoSendSnapshot): Boolean {
-                    if (!isRecordingActive(captureId)) return true
-                    when (snapshot.phase) {
-                        AutoSendPhase.AUTO_SEND -> {
-                            stopAndSubmitRecording()
-                            return true
-                        }
-                        AutoSendPhase.AUTO_CANCEL -> {
-                            cancelActiveRecording()
-                            return true
-                        }
-                        else -> Unit
+                val vadReady = try {
+                    sileroVad.ensureInitialized()
+                    sileroVad.reset()
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!sileroVad.isClosed) {
+                        Log.w(TAG, "Silero VAD unavailable; continuing with manual send", t)
                     }
-                    if (snapshot.shouldTriggerCue) {
-                        vibratePattern(longArrayOf(0, 35))
-                    }
-                    val sendChanged = shouldPublishProgress(lastSendProgress, snapshot.sendProgress)
-                    val cancelChanged = shouldPublishProgress(lastCancelProgress, snapshot.cancelProgress)
-                    if (snapshot.isCalibrating != lastCalibrating || sendChanged || cancelChanged) {
-                        lastCalibrating = snapshot.isCalibrating
-                        lastSendProgress = snapshot.sendProgress
-                        lastCancelProgress = snapshot.cancelProgress
-                        controller.updateRecordingAutoSend(
-                            clientCaptureId = captureId,
-                            isCalibrating = snapshot.isCalibrating,
-                            sendProgress = snapshot.sendProgress,
-                            cancelProgress = snapshot.cancelProgress,
-                        )
-                    }
-                    return false
+                    false
                 }
 
-                // Discard the wake-up transient at 150 ms so the baseline read covers a clean 50 ms slice.
-                val warmupDelay = (config.warmupMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(0L)
-                delay(warmupDelay)
-                if (!isRecordingActive(captureId)) return@launch
-                levelSource.readLevelDb()
-
-                // Lock baseline with a single read after at least 50 ms (unless already past no-speech timeout).
-                val calibrationEndMs = config.warmupMs + config.baselineWindowMs
-                val afterDiscardMs = SystemClock.elapsedRealtime() - startMs
-                if (afterDiscardMs < config.noSpeechTimeoutMs) {
-                    val baselineDelay = maxOf(config.baselineWindowMs, calibrationEndMs - afterDiscardMs)
-                    delay(baselineDelay)
-                    if (!isRecordingActive(captureId)) return@launch
-                }
-                val baselineElapsed = maxOf(SystemClock.elapsedRealtime() - startMs, calibrationEndMs)
-                if (processSnapshot(detector.onSample(baselineElapsed, levelSource.readLevelDb()))) {
+                if (!vadReady) {
+                    withContext(Dispatchers.Main) {
+                        if (isRecordingActive(captureId)) {
+                            vibratePattern(longArrayOf(0, 35))
+                            controller.updateRecordingAutoSend(
+                                clientCaptureId = captureId,
+                                isCalibrating = false,
+                                sendProgress = 0f,
+                                cancelProgress = 0f,
+                            )
+                        }
+                    }
                     return@launch
                 }
 
-                // Poll raw dB readings every 40 ms.
-                while (isRecordingActive(captureId)) {
-                    delay(config.sampleIntervalMs)
-                    if (!isRecordingActive(captureId)) return@launch
-                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
-                    if (processSnapshot(detector.onSample(elapsedMs, levelSource.readLevelDb()))) {
+                // Drop stale frames queued while the model was warming up on cold start.
+                while (frameChannel.tryReceive().isSuccess) {
+                    // Drain intentionally.
+                }
+
+                var vadOriginMs: Long? = null
+
+                for ((rawElapsedMs, pcm16) in frameChannel) {
+                    val speechProb = try {
+                        sileroVad.processFrame(pcm16)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (!sileroVad.isClosed) {
+                            Log.w(TAG, "Silero VAD frame error; falling back to manual send", t)
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (isRecordingActive(captureId) && lastCalibrating) {
+                                lastCalibrating = false
+                                vibratePattern(longArrayOf(0, 35))
+                                controller.updateRecordingAutoSend(
+                                    clientCaptureId = captureId,
+                                    isCalibrating = false,
+                                    sendProgress = 0f,
+                                    cancelProgress = 0f,
+                                )
+                            }
+                        }
                         return@launch
+                    }
+
+                    val originMs = vadOriginMs ?: rawElapsedMs.also { vadOriginMs = it }
+                    val elapsedMs = (rawElapsedMs - originMs).coerceAtLeast(0L)
+                    val snapshot = detector.onFrame(elapsedMs, speechProb)
+
+                    val isTerminal = snapshot.phase == AutoSendPhase.AUTO_SEND ||
+                        snapshot.phase == AutoSendPhase.AUTO_CANCEL
+                    val isCalibrating = false
+                    val sendChanged = shouldPublishProgress(lastSendProgress, snapshot.sendProgress)
+                    val cancelChanged = shouldPublishProgress(lastCancelProgress, snapshot.cancelProgress)
+                    val shouldUpdateUi = isCalibrating != lastCalibrating || sendChanged || cancelChanged
+                    if (!isTerminal && !snapshot.shouldTriggerCue && !shouldUpdateUi) {
+                        continue
+                    }
+
+                    val stopped = withContext(Dispatchers.Main) {
+                        if (!isRecordingActive(captureId)) return@withContext true
+                        when (snapshot.phase) {
+                            AutoSendPhase.AUTO_SEND -> {
+                                stopAndSubmitRecording()
+                                return@withContext true
+                            }
+                            AutoSendPhase.AUTO_CANCEL -> {
+                                cancelActiveRecording()
+                                return@withContext true
+                            }
+                            else -> Unit
+                        }
+                        if (snapshot.shouldTriggerCue) {
+                            vibratePattern(longArrayOf(0, 35))
+                        }
+                        if (shouldUpdateUi) {
+                            lastCalibrating = isCalibrating
+                            lastSendProgress = snapshot.sendProgress
+                            lastCancelProgress = snapshot.cancelProgress
+                            controller.updateRecordingAutoSend(
+                                clientCaptureId = captureId,
+                                isCalibrating = isCalibrating,
+                                sendProgress = snapshot.sendProgress,
+                                cancelProgress = snapshot.cancelProgress,
+                            )
+                        }
+                        false
+                    }
+                    if (stopped) return@launch
+                }
+
+                // Channel closed before emitting any frame (e.g. recorder failed early).
+                if (lastCalibrating) {
+                    withContext(Dispatchers.Main) {
+                        if (isRecordingActive(captureId)) {
+                            lastCalibrating = false
+                            controller.updateRecordingAutoSend(
+                                clientCaptureId = captureId,
+                                isCalibrating = false,
+                                sendProgress = 0f,
+                                cancelProgress = 0f,
+                            )
+                        }
                     }
                 }
             }
         } catch (_: IOException) {
+            frameChannel.close()
             cancelRecordingJobs()
             activeRecordingId = null
             activeRecordingPath = null
@@ -367,6 +455,8 @@ class CaptureActivity : ComponentActivity() {
     private fun cancelRecordingJobs() {
         autoSendJob?.cancel()
         autoSendJob = null
+        activeFrameChannel?.close()
+        activeFrameChannel = null
         elapsedJob?.cancel()
         elapsedJob = null
     }
@@ -377,12 +467,12 @@ class CaptureActivity : ComponentActivity() {
         cancelRecordingJobs()
         activeRecordingId = null
         val file = audioRecorder.stop()
-        val path = file?.absolutePath ?: activeRecordingPath
         activeRecordingPath = null
-        if (path == null) {
+        if (file == null) {
             controller.cancelRecording()
             return
         }
+        val path = file.absolutePath
         lifecycleScope.launch {
             controller.submitRecording(
                 clientCaptureId = current.clientCaptureId,
@@ -421,6 +511,11 @@ class CaptureActivity : ComponentActivity() {
             getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
         vibrator?.vibrate(VibrationEffect.createWaveform(timings, -1))
+    }
+
+    private companion object {
+        const val TAG = "CaptureActivity"
+        const val VAD_FRAME_CHANNEL_CAPACITY = 32
     }
 }
 
