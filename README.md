@@ -76,6 +76,42 @@ This applies migrations `0001_setup_auth.sql` through `0006_grant_rotation_linea
      ```
    - *(For untethered use away from ADB, point `WORKER_BASE_URL` to your deployed `https://<worker>.workers.dev` URL.)*
 
+##### Linux CLI Equivalent (`adb` + Port Forwarding + Install/Launch)
+
+If you are running from a Linux terminal (with the local Worker running on port `8787`):
+
+```bash
+# 1. Add Android platform-tools to PATH if `adb` is not already available
+export PATH="$PATH:${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools"
+
+# 2. Pair and connect over Wireless Debugging (debug port != pairing port)
+adb pair <WATCH_IP>:<PAIRING_PORT>
+adb connect <WATCH_IP>:<DEBUG_PORT>
+adb devices -l
+
+# 3. Forward watch localhost:8787 -> host localhost:8787 (re-run after reconnect/reboot)
+#    (Add `-s <WATCH_IP>:<DEBUG_PORT>` before `reverse`/`install`/`shell` if multiple devices are attached)
+adb reverse tcp:8787 tcp:8787
+adb reverse --list
+
+# 4. Ensure root local.properties points at your Linux SDK and localhost Worker
+#    sdk.dir=/home/<USER>/Android/Sdk
+#    WORKER_BASE_URL=http://localhost:8787
+
+# 5. Build, install, and launch the app (requires JDK 1.8–22, e.g. JDK 21)
+#    (If `gradlew` isn't executable, use `sh gradlew` or `chmod +x gradlew`;
+#     if `gradle-wrapper.jar` is missing, run `gradle` 8.9 instead of `./gradlew`.)
+./gradlew :wear-app:installDebug
+adb shell am start -n com.wearosharness/.ui.CaptureActivity
+```
+
+- If you already built the APK with `./gradlew :wear-app:assembleDebug`, install it directly with:
+  ```bash
+  adb install -r wear-app/build/outputs/apk/debug/wear-app-debug.apk
+  ```
+- Because `adb reverse` tunnels over the ADB connection itself, you do not need to open port `8787` in your Linux firewall (e.g. `ufw`).
+- Remove the port forward later with `adb reverse --remove tcp:8787` (or `adb reverse --remove-all`).
+
 #### Option B: Wear OS Emulator in Android Studio
 
 1. Open **Device Manager** → **+** → **Create Virtual Device** → **Wear OS** → **Wear OS Large Round**.
