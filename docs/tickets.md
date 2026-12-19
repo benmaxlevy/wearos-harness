@@ -1147,3 +1147,21 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   - [x] Worker typecheck and full mocked suite pass.
 
 - **Verification:** Worker typecheck and full mocked suite passed (191 tests). Migration 0008 applied to the local D1 database.
+
+
+## Wave 16 — Watch Settings & Endpoint Management
+
+### `WEAR-017` — Watch settings and capture preferences
+
+- **Status:** Implemented; physical watch verification pending.
+- **Depends on:** `WEAR-012`, `WEAR-016`
+- Settings opens from Ready and Link watch, supports rotary scrolling, and includes Relink. SharedPreferences persists capture, haptics, launch and speech preferences. Auto-send and auto-cancel are independent; selected durations and sensitivity apply to capture, with a 60-second hard cap.
+- **Verification:** Unit tests and build passed (77 tests). Verify navigation, rotary input, persistence and capture behavior on a physical watch.
+
+### `WEAR-018` — Runtime Worker endpoint management
+
+- **Status:** Implemented; physical watch verification pending.
+- **Depends on:** `WEAR-017`
+- Settings provides a keyboard endpoint editor, health check, save and restore to build default. HTTPS is required except for localhost, private/local IPv4 addresses and the existing build default.
+- Normalized endpoints isolate credentials, pairing and queued captures. Legacy data remains associated with the initial build default; foreground and background requests use their associated endpoint.
+- **Verification:** Unit tests and build passed (77 tests). Verify editing, health checks, pairing and queued delivery on a physical watch.

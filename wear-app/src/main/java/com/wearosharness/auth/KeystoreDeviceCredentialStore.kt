@@ -214,6 +214,11 @@ class KeystoreDeviceCredentialStore(
     companion object {
         const val DEFAULT_KEY_ALIAS = "wearos_harness_device_key"
         private const val DEFAULT_PREFS_NAME = "wearos_harness_auth"
+        fun forEndpoint(context: Context, normalizedEndpoint: String): KeystoreDeviceCredentialStore {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(normalizedEndpoint.toByteArray())
+                .take(12).joinToString("") { "%02x".format(it) }
+            return KeystoreDeviceCredentialStore(context, "${DEFAULT_KEY_ALIAS}_$digest", "${DEFAULT_PREFS_NAME}_$digest")
+        }
         private const val KEY_ENCRYPTED_PAYLOAD = "encrypted_credential_payload"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

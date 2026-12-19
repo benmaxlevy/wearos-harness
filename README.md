@@ -9,6 +9,8 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
 
 > **Wave 13 simplification:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0007`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Historical rows remain readable (display-only).
 
+> **Watch settings (WEAR-017/018):** Settings are available below History and from Link watch, with Relink inside Settings. Preferences use SharedPreferences. The Worker endpoint can be overridden at runtime; HTTPS is required except for local development addresses and the existing build default. Endpoint credentials and queued captures remain isolated by normalized endpoint, including the legacy build-default endpoint.
+
 ---
 
 ## Quick Start Guide

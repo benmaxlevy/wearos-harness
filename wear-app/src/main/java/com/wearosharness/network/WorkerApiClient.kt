@@ -162,7 +162,18 @@ class WorkerApiClient(
     baseUrl: String,
     private val httpClient: OkHttpClient = defaultHttpClient(),
 ) {
-    private val normalizedBaseUrl: String = baseUrl.trim().trimEnd('/')
+    val normalizedBaseUrl: String = normalizeEndpoint(baseUrl)
+
+    suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url("$normalizedBaseUrl/health").get().build()
+            httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build().newCall(request).execute().use { response ->
+                if (!response.isSuccessful || response.request.url.host != normalizedBaseUrl.toHttpUrl().host) return@withContext false
+                val body = response.body?.string().orEmpty()
+                runCatching { JSONObject(body).optString("status") == "ok" }.getOrDefault(false)
+            }
+        } catch (_: Exception) { false }
+    }
 
     val setupPageUrl: String
         get() = "$normalizedBaseUrl/setup"
@@ -642,5 +653,12 @@ class WorkerApiClient(
             .readTimeout(55, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .build()
+
+        fun normalizeEndpoint(value: String): String {
+            val url = value.trim().trimEnd('/').toHttpUrl()
+            require(url.scheme == "https" || url.scheme == "http")
+            require(url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null)
+            return url.toString().trimEnd('/')
+        }
     }
 }

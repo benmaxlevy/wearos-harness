@@ -43,6 +43,7 @@ class AudioRecorder(private val context: Context) {
         onMaxDurationReached: () -> Unit,
         onFrame: (pcm16: ShortArray, elapsedMs: Long) -> Unit = { _, _ -> },
         onCaptureEnded: () -> Unit = {},
+        maxDurationSeconds: Int = 60,
     ): File = synchronized(startLock) {
         takeActiveSession()?.let { previous ->
             finishSession(previous, cancel = false)
@@ -102,6 +103,7 @@ class AudioRecorder(private val context: Context) {
                 codec = createdCodec,
                 muxer = createdMuxer,
                 onMaxDurationReached = onMaxDurationReached,
+                maxSamples = SAMPLE_RATE_HZ.toLong() * maxDurationSeconds.coerceIn(15, 60) / 1L,
                 onFrame = onFrame,
                 onCaptureEnded = onCaptureEnded,
             )
@@ -202,8 +204,8 @@ class AudioRecorder(private val context: Context) {
         val startElapsedMs = SystemClock.elapsedRealtime()
 
         try {
-            while (!session.stopRequested.get() && !session.cancelled.get() && totalSamplesRead < MAX_SAMPLES) {
-                val maxToRead = minOf(readBuffer.size.toLong(), MAX_SAMPLES - totalSamplesRead).toInt()
+            while (!session.stopRequested.get() && !session.cancelled.get() && totalSamplesRead < session.maxSamples) {
+                val maxToRead = minOf(readBuffer.size.toLong(), session.maxSamples - totalSamplesRead).toInt()
                 val samplesRead = try {
                     session.audioRecord.read(readBuffer, 0, maxToRead)
                 } catch (_: RuntimeException) {
@@ -250,7 +252,7 @@ class AudioRecorder(private val context: Context) {
                 if (codecError) {
                     break
                 }
-                if (totalSamplesRead >= MAX_SAMPLES) {
+                if (totalSamplesRead >= session.maxSamples) {
                     maxDurationReached = true
                     break
                 }
@@ -465,6 +467,7 @@ class AudioRecorder(private val context: Context) {
         val codec: MediaCodec,
         val muxer: MediaMuxer,
         val onMaxDurationReached: () -> Unit,
+        val maxSamples: Long,
         val onFrame: (pcm16: ShortArray, elapsedMs: Long) -> Unit,
         val onCaptureEnded: () -> Unit,
     ) {
@@ -623,7 +626,6 @@ class AudioRecorder(private val context: Context) {
         private const val BUFFER_MULTIPLIER = 4
         private const val FRAME_BUFFER_BYTES = FRAME_SAMPLES * BYTES_PER_SAMPLE * BUFFER_MULTIPLIER
         private const val AUDIO_RECORD_MIN_BUFFER_BYTES = FRAME_SAMPLES * BYTES_PER_SAMPLE * 16
-        private const val MAX_SAMPLES = SAMPLE_RATE_HZ.toLong() * (MAX_DURATION_MS / 1000)
         private const val INPUT_TIMEOUT_US = 10_000L
         private const val OUTPUT_TIMEOUT_US = 10_000L
         private const val MAX_INPUT_RETRIES = 20

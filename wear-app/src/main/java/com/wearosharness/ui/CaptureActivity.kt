@@ -86,17 +86,15 @@ import androidx.wear.compose.material.CircularProgressIndicator
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
-import com.wearosharness.BuildConfig
 import com.wearosharness.audio.AudioRecorder
 import com.wearosharness.audio.AutoSendConfig
 import com.wearosharness.audio.AutoSendDetector
 import com.wearosharness.audio.AutoSendPhase
 import com.wearosharness.audio.SileroVad
-import com.wearosharness.auth.KeystoreDeviceCredentialStore
-import com.wearosharness.data.AppDatabase
-import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.UploadCaptureWorker
 import com.wearosharness.network.WorkerApiClient
+import com.wearosharness.settings.SettingsStore
+import com.wearosharness.data.RuntimeEndpointFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -123,6 +121,8 @@ class CaptureActivity : ComponentActivity() {
     private var autoSendJob: Job? = null
     private var elapsedJob: Job? = null
     private var activeFrameChannel: Channel<Pair<Long, ShortArray>>? = null
+    private lateinit var settingsStore: SettingsStore
+    private var currentSettings = com.wearosharness.settings.AppSettings()
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -139,14 +139,12 @@ class CaptureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val credentialStore = KeystoreDeviceCredentialStore(applicationContext)
-        val dao = AppDatabase.getInstance(applicationContext).pendingCaptureDao()
-        val apiClient = WorkerApiClient(BuildConfig.WORKER_BASE_URL)
-        val queueManager = CaptureQueueManager(
-            credentialStore = credentialStore,
-            dao = dao,
-            apiClient = apiClient,
-        )
+        settingsStore = SettingsStore(applicationContext)
+        currentSettings = settingsStore.current
+        val endpoint = RuntimeEndpointFactory(applicationContext).forSettings(currentSettings)
+        val credentialStore = endpoint.credentialStore
+        val apiClient = endpoint.apiClient
+        val queueManager = endpoint.queueManager
         audioRecorder = AudioRecorder(applicationContext)
         sileroVad = SileroVad(applicationContext)
         lifecycleScope.launch(Dispatchers.IO) {
@@ -171,14 +169,14 @@ class CaptureActivity : ComponentActivity() {
             autoStartPairingOnUnauthorized = true,
         )
 
-        val startRecordingOnCreate = isHomeButtonLaunchIntent(
+        val startRecordingOnCreate = !intent.getBooleanExtra(EXTRA_SKIP_AUTO_RECORD, false) && currentSettings.autoRecordOnLaunch && isHomeButtonLaunchIntent(
             action = intent?.action,
             categories = intent?.categories,
             flags = intent?.flags ?: 0,
         )
 
         lifecycleScope.launch {
-            CaptureQueueManager.sharedSyncStateFlow.collect { sync ->
+            queueManager.syncStateFlow.collect { sync ->
                 controller.onBackgroundSyncStateChanged(sync)
             }
         }
@@ -202,6 +200,7 @@ class CaptureActivity : ComponentActivity() {
         setContent {
             WearHarnessTheme {
                 val state by controller.state.collectAsState()
+                val settings by settingsStore.settings.collectAsState(initial = currentSettings)
 
                 DisposableEffect(state is CaptureState.Recording) {
                     if (state is CaptureState.Recording) {
@@ -214,6 +213,10 @@ class CaptureActivity : ComponentActivity() {
                     }
                 }
 
+                var settingsOpen by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(state) {
+                    if (state !is CaptureState.Ready && state !is CaptureState.LinkRequired) settingsOpen = false
+                }
                 CaptureScreenContent(
                     state = state,
                     onRequestNewCode = { controller.startPairingInBackground() },
@@ -241,6 +244,30 @@ class CaptureActivity : ComponentActivity() {
                     onHistoryMore = { lifecycleScope.launch { controller.openHistory(true) } },
                     onConversation = { id -> lifecycleScope.launch { controller.openConversation(id) } },
                     onVibrate = ::vibratePattern,
+                    settings = settings,
+                    settingsOpen = settingsOpen,
+                    onSettings = { settingsOpen = true },
+                    onSettingsBack = { settingsOpen = false },
+                    onSettingsUpdate = { change -> settingsStore.update(change).also { currentSettings = it } },
+                    onEndpointTest = { value, result -> lifecycleScope.launch(Dispatchers.IO) {
+                        val outcome = runCatching { WorkerApiClient(com.wearosharness.settings.normalizeEndpoint(value)).checkHealth() }
+                        withContext(Dispatchers.Main) { result(outcome.getOrDefault(false), outcome.exceptionOrNull()?.message ?: if (outcome.getOrDefault(false)) "Connected" else "Could not connect; check the endpoint and network") }
+                    } },
+                    onEndpointSave = { value ->
+                        val normalized = com.wearosharness.settings.normalizeEndpoint(value)
+                        if (normalized != currentSettings.workerEndpoint) {
+                            RuntimeEndpointFactory(applicationContext).forSettings(currentSettings.copy(workerEndpoint = normalized)).credentialStore.clearAll()
+                            currentSettings = settingsStore.setWorkerEndpoint(normalized)
+                            finish(); startActivity(Intent(this@CaptureActivity, CaptureActivity::class.java).putExtra(EXTRA_SKIP_AUTO_RECORD, true))
+                        }
+                    },
+                    onRestoreDefaults = {
+                        val defaults = com.wearosharness.settings.AppSettings().copy(legacyWorkerEndpoint = currentSettings.legacyWorkerEndpoint)
+                        val changed = defaults.workerEndpoint != currentSettings.workerEndpoint
+                        if (changed) RuntimeEndpointFactory(applicationContext).forSettings(defaults).credentialStore.clearAll()
+                        currentSettings = settingsStore.update { defaults }
+                        if (changed) { finish(); startActivity(Intent(this@CaptureActivity, CaptureActivity::class.java).putExtra(EXTRA_SKIP_AUTO_RECORD, true)) }
+                    },
                 )
             }
         }
@@ -252,7 +279,7 @@ class CaptureActivity : ComponentActivity() {
         if (!isHomeButtonLaunchIntent(intent.action, intent.categories, intent.flags)) return
         when {
             controller.shouldStopRecordingOnRelaunch() -> stopAndSubmitRecording()
-            controller.shouldStartRecordingOnHomeLaunch() -> startOrRequestMicPermission(fresh = true)
+            controller.shouldStartRecordingOnHomeLaunch() && currentSettings.autoRecordOnLaunch -> startOrRequestMicPermission(fresh = true)
         }
     }
 
@@ -281,6 +308,7 @@ class CaptureActivity : ComponentActivity() {
 
     private fun beginAudioCapture(fresh: Boolean = false) {
         cancelRecordingJobs()
+        val recordingSettings = currentSettings
         val recording = controller.beginRecording(isCalibrating = true, fresh = fresh) ?: return
         val captureId = recording.clientCaptureId
         activeRecordingId = captureId
@@ -292,6 +320,7 @@ class CaptureActivity : ComponentActivity() {
         try {
             val file = audioRecorder.start(
                 clientCaptureId = captureId,
+                maxDurationSeconds = recordingSettings.maxDurationSeconds,
                 onMaxDurationReached = {
                     runOnUiThread {
                         if (activeRecordingId == captureId) {
@@ -318,7 +347,16 @@ class CaptureActivity : ComponentActivity() {
                 }
             }
 
-            val detector = AutoSendDetector(AutoSendConfig())
+            val detector = AutoSendDetector(
+                AutoSendConfig(
+                    autoSendEnabled = recordingSettings.autoSend,
+                    autoCancelEnabled = recordingSettings.autoCancel,
+                    silenceTimeoutMs = recordingSettings.silenceTimeoutMs,
+                    noSpeechTimeoutMs = recordingSettings.noSpeechTimeoutMs,
+                    startProb = recordingSettings.sensitivity.startProbability,
+                    holdProb = recordingSettings.sensitivity.holdProbability,
+                ),
+            )
 
             autoSendJob = lifecycleScope.launch(Dispatchers.IO) {
                 var lastCalibrating = true
@@ -509,6 +547,7 @@ class CaptureActivity : ComponentActivity() {
     }
 
     private fun vibratePattern(timings: LongArray) {
+        if (!currentSettings.haptics) return
         val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
             vm?.defaultVibrator
@@ -520,6 +559,7 @@ class CaptureActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val EXTRA_SKIP_AUTO_RECORD = "skip_auto_record"
         const val TAG = "CaptureActivity"
         const val VAD_FRAME_CHANNEL_CAPACITY = 32
     }
@@ -560,12 +600,28 @@ private fun CaptureScreenContent(
     onHistoryMore: () -> Unit,
     onConversation: (String) -> Unit,
     onVibrate: (LongArray) -> Unit,
+    settings: com.wearosharness.settings.AppSettings,
+    settingsOpen: Boolean,
+    onSettings: () -> Unit,
+    onSettingsBack: () -> Unit,
+    onSettingsUpdate: (((com.wearosharness.settings.AppSettings) -> com.wearosharness.settings.AppSettings) -> Unit),
+    onEndpointTest: (String, (Boolean, String) -> Unit) -> Unit,
+    onEndpointSave: (String) -> Unit,
+    onRestoreDefaults: () -> Unit,
 ) {
     var lastConfirmedHapticKey by rememberSaveable { mutableStateOf<String?>(null) }
+    if (settingsOpen && (state is CaptureState.Ready || state is CaptureState.LinkRequired)) {
+        SettingsScreen(
+            settings, onSettingsBack, onSettingsUpdate, onEndpointSave, onEndpointTest,
+            onRestoreDefaults, { onSettingsBack(); onRelinkWatch() }, state is CaptureState.Ready,
+        )
+        return
+    }
     when (state) {
         is CaptureState.LinkRequired -> LinkWatchScreen(
             state = state,
             onRequestNewCode = onRequestNewCode,
+            onSettings = onSettings,
         )
 
         is CaptureState.Ready -> ReadyScreen(
@@ -573,8 +629,8 @@ private fun CaptureScreenContent(
             onStartRecording = onStartRecording,
             onOpenPausedReconnect = onOpenPausedReconnect,
             onRetryQueued = onRetryQueued,
-            onRelinkWatch = onRelinkWatch,
             onHistory = onHistory,
+            onSettings = onSettings,
         )
 
         is CaptureState.HistoryLoading -> { BackHandler(onBack = onHistoryBack); ProgressScreen("Loading…") }
@@ -659,8 +715,8 @@ private fun ReadyScreen(
     onStartRecording: () -> Unit,
     onOpenPausedReconnect: () -> Unit,
     onRetryQueued: () -> Unit,
-    onRelinkWatch: () -> Unit,
     onHistory: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val scale = rememberWatchScale()
     WearScrollableColumn(
@@ -731,9 +787,10 @@ private fun ReadyScreen(
             contentDescriptionOverride = if (state.hasUnread) "History, unread answers" else "History",
             modifier = Modifier.widthIn(min = (124 * scale).dp),
         )
-        WearTextButton(
-            text = "Relink",
-            onClick = onRelinkWatch,
+        WearCircleButton(
+            icon = WearIcons.Settings,
+            contentDescription = "Settings",
+            onClick = onSettings,
         )
     }
 }

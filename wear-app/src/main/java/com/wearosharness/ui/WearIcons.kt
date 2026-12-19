@@ -11,6 +11,17 @@ import androidx.compose.ui.unit.dp
  * stay small for fast Wear OS wireless deploys.
  */
 internal object WearIcons {
+    val Settings: ImageVector by lazy {
+        icon("Settings") {
+            moveTo(12f, 2f); lineTo(14f, 2f); lineTo(14.6f, 4.2f); lineTo(16.3f, 5f); lineTo(18.3f, 3.9f); lineTo(20.1f, 5.7f); lineTo(19f, 7.7f); lineTo(19.8f, 9.4f); lineTo(22f, 10f); lineTo(22f, 14f); lineTo(19.8f, 14.6f); lineTo(19f, 16.3f); lineTo(20.1f, 18.3f); lineTo(18.3f, 20.1f); lineTo(16.3f, 19f); lineTo(14.6f, 19.8f); lineTo(14f, 22f); lineTo(10f, 22f); lineTo(9.4f, 19.8f); lineTo(7.7f, 19f); lineTo(5.7f, 20.1f); lineTo(3.9f, 18.3f); lineTo(5f, 16.3f); lineTo(4.2f, 14.6f); lineTo(2f, 14f); lineTo(2f, 10f); lineTo(4.2f, 9.4f); lineTo(5f, 7.7f); lineTo(3.9f, 5.7f); lineTo(5.7f, 3.9f); lineTo(7.7f, 5f); lineTo(9.4f, 4.2f); lineTo(10f, 2f); close()
+            moveTo(12f, 8f)
+            curveTo(9.79f, 8f, 8f, 9.79f, 8f, 12f)
+            curveTo(8f, 14.21f, 9.79f, 16f, 12f, 16f)
+            curveTo(14.21f, 16f, 16f, 14.21f, 16f, 12f)
+            curveTo(16f, 9.79f, 14.21f, 8f, 12f, 8f)
+            close()
+        }
+    }
     val Mic: ImageVector by lazy {
         icon("Mic") {
             moveTo(12f, 14f)

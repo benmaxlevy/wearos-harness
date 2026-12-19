@@ -9,9 +9,8 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.wearosharness.BuildConfig
-import com.wearosharness.auth.KeystoreDeviceCredentialStore
-import com.wearosharness.network.WorkerApiClient
+import com.wearosharness.settings.SettingsStore
+import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
 /**
@@ -23,14 +22,9 @@ class UploadCaptureWorker(
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
-        val credentialStore = KeystoreDeviceCredentialStore(applicationContext)
-        val dao = AppDatabase.getInstance(applicationContext).pendingCaptureDao()
-        val apiClient = WorkerApiClient(BuildConfig.WORKER_BASE_URL)
-        val queueManager = CaptureQueueManager(
-            credentialStore = credentialStore,
-            dao = dao,
-            apiClient = apiClient,
-        )
+        val settings = SettingsStore(applicationContext).settings.first()
+        val endpoint = RuntimeEndpointFactory(applicationContext).forSettings(settings)
+        val queueManager = endpoint.queueManager
 
         return when (queueManager.syncPendingCapturesIfIdle()) {
             null -> Result.retry()

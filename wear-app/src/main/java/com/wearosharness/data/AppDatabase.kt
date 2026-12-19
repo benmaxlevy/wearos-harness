@@ -16,15 +16,15 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun pendingCaptureDao(): PendingCaptureDao
 
     companion object {
-        @Volatile
-        private var instance: AppDatabase? = null
+        fun getInstance(context: Context): AppDatabase = getInstance(context, null)
 
-        fun getInstance(context: Context): AppDatabase =
-            instance ?: synchronized(this) {
-                instance ?: Room.databaseBuilder(
+        @Synchronized
+        fun getInstance(context: Context, endpoint: String?): AppDatabase {
+            val dbName = endpoint?.let { "wearos_harness_${endpointNamespace(it)}.db" } ?: "wearos_harness.db"
+            return instances[dbName] ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
-                    "wearos_harness.db",
+                    dbName,
                 ).addMigrations(object : Migration(1, 2) {
                     override fun migrate(db: SupportSQLiteDatabase) {
                         db.execSQL("ALTER TABLE pending_captures ADD COLUMN previousClientCaptureId TEXT")
@@ -38,7 +38,13 @@ abstract class AppDatabase : RoomDatabase() {
                         db.execSQL("ALTER TABLE pending_captures ADD COLUMN connectionId TEXT")
                         db.execSQL("ALTER TABLE pending_captures ADD COLUMN connectionName TEXT")
                     }
-                }).build().also { instance = it }
-            }
+                }).build().also { instances[dbName] = it }
+        }
+
+        private val instances = mutableMapOf<String, AppDatabase>()
+
+        private fun endpointNamespace(endpoint: String): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray())
+                .take(12).joinToString("") { "%02x".format(it) }
     }
 }

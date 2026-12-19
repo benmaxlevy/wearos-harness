@@ -399,6 +399,14 @@ class CaptureQueueManager(
     companion object {
         private val sharedSyncMutex = Mutex()
         private val sharedSyncState = MutableStateFlow(QueueSyncState())
+        private val endpointSync = mutableMapOf<String, Pair<Mutex, MutableStateFlow<QueueSyncState>>>()
         val sharedSyncStateFlow: StateFlow<QueueSyncState> = sharedSyncState.asStateFlow()
+
+        @Synchronized
+        fun forEndpoint(endpoint: String, credentialStore: DeviceCredentialStore, dao: PendingCaptureDao, apiClient: WorkerApiClient): CaptureQueueManager {
+            val key = com.wearosharness.settings.normalizeEndpoint(endpoint)
+            val (mutex, state) = endpointSync.getOrPut(key) { Mutex() to MutableStateFlow(QueueSyncState()) }
+            return CaptureQueueManager(credentialStore, dao, apiClient, syncMutex = mutex, syncState = state)
+        }
     }
 }

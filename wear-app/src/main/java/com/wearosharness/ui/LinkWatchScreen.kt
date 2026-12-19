@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 fun LinkWatchScreen(
     state: CaptureState.LinkRequired,
     onRequestNewCode: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val listState = rememberScalingLazyListState()
     val scale = rememberWatchScale()
@@ -73,6 +74,7 @@ fun LinkWatchScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy((6 * scale).dp),
             ) {
+                item { WearCircleButton(icon = WearIcons.Settings, contentDescription = "Settings", onClick = onSettings) }
                 item {
                     Text(
                         text = "Link watch",

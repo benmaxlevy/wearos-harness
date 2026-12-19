@@ -10,6 +10,8 @@ data class AutoSendConfig(
     val noSpeechTimeoutMs: Long = 2_000L,
     val sendIndicatorDelayMs: Long = 350L,
     val cancelIndicatorStartMs: Long = 1_500L,
+    val autoSendEnabled: Boolean = true,
+    val autoCancelEnabled: Boolean = true,
 )
 
 enum class AutoSendPhase {
@@ -58,7 +60,7 @@ class AutoSendDetector(
         val prob = if (speechProbability.isFinite()) speechProbability.coerceIn(0f, 1f) else 0f
 
         if (!cueEmitted) {
-            return if (t >= config.noSpeechTimeoutMs) {
+            return if (config.autoCancelEnabled && t >= config.noSpeechTimeoutMs) {
                 phase = AutoSendPhase.AUTO_CANCEL
                 snapshot(AutoSendPhase.AUTO_CANCEL, cancelProgress = 1f)
             } else {
@@ -72,7 +74,7 @@ class AutoSendDetector(
 
         if (t < armedStartMs + config.hapticGuardMs) {
             consecutiveStart = 0
-            if (t >= config.noSpeechTimeoutMs) {
+            if (config.autoCancelEnabled && t >= config.noSpeechTimeoutMs) {
                 phase = AutoSendPhase.AUTO_CANCEL
                 return snapshot(AutoSendPhase.AUTO_CANCEL, cancelProgress = 1f)
             }
@@ -94,14 +96,14 @@ class AutoSendDetector(
                 consecutiveStart = 0
             }
 
-            return if (t >= config.noSpeechTimeoutMs) {
+            return if (config.autoCancelEnabled && t >= config.noSpeechTimeoutMs) {
                 phase = AutoSendPhase.AUTO_CANCEL
                 snapshot(AutoSendPhase.AUTO_CANCEL, cancelProgress = 1f)
             } else {
                 phase = AutoSendPhase.ARMED
-                val cancelProgress = rampProgress(
+                val cancelProgress = if (!config.autoCancelEnabled) 0f else rampProgress(
                     valueMs = t,
-                    startMs = config.cancelIndicatorStartMs,
+                    startMs = (config.noSpeechTimeoutMs - (2_000L - config.cancelIndicatorStartMs)).coerceAtLeast(0L),
                     endMs = config.noSpeechTimeoutMs,
                 )
                 snapshot(AutoSendPhase.ARMED, cancelProgress = cancelProgress)
@@ -126,15 +128,15 @@ class AutoSendDetector(
             consecutiveResume = 0
         }
 
-        if (silenceMs >= config.silenceTimeoutMs) {
+        if (config.autoSendEnabled && silenceMs >= config.silenceTimeoutMs) {
             phase = AutoSendPhase.AUTO_SEND
             return snapshot(AutoSendPhase.AUTO_SEND, sendProgress = 1f)
         }
 
         phase = AutoSendPhase.TRAILING_SILENCE
-        val sendProgress = rampProgress(
+        val sendProgress = if (!config.autoSendEnabled) 0f else rampProgress(
             valueMs = silenceMs,
-            startMs = config.sendIndicatorDelayMs,
+            startMs = (config.silenceTimeoutMs - (1_000L - config.sendIndicatorDelayMs)).coerceAtLeast(0L),
             endMs = config.silenceTimeoutMs,
         )
         return snapshot(AutoSendPhase.TRAILING_SILENCE, sendProgress = sendProgress)

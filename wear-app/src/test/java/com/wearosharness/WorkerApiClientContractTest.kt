@@ -16,6 +16,20 @@ class WorkerApiClientContractTest {
     @Before fun setUp() { server = MockWebServer().also { it.start() }; client = WorkerApiClient(server.url("/").toString().trimEnd('/')) }
     @After fun tearDown() { server.shutdown() }
 
+    @Test fun healthCheckRequiresOkJsonAndSendsNoAuthorization() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+        assertTrue(client.checkHealth())
+        assertNull(server.takeRequest().getHeader("Authorization"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"unhealthy"}"""))
+        assertFalse(client.checkHealth())
+    }
+
+    @Test fun healthCheckDoesNotFollowRedirect() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/elsewhere"))
+        assertFalse(client.checkHealth())
+        assertEquals(1, server.requestCount)
+    }
+
     @Test fun parsesGenericCaptureActions() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap-1","client_capture_id":"client-1","transcript":"do it",
