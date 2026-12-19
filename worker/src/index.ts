@@ -211,7 +211,20 @@ function approvalNotFound(c: Context<App>) {
 
 app.onError((error, c) => {
   const response = errorResponse(error);
-  return c.json(response, failureStatus(response.error));
+  const status = failureStatus(response.error);
+  console.error("[worker] Unhandled request error", {
+    method: c.req.method,
+    path: c.req.path,
+    status,
+    errorCode: response.error,
+    errorName: error instanceof Error ? error.name : typeof error,
+    upstreamStatus: error instanceof UpstreamError ? error.status : undefined,
+    upstreamService: error instanceof UpstreamError ? error.service : undefined,
+    message: error instanceof Error ? error.message : String(error),
+    connectionId: error instanceof McpExecutionError ? error.connectionId : undefined,
+    toolName: error instanceof McpExecutionError ? error.toolName : undefined,
+  });
+  return c.json(response, status);
 });
 app.notFound(handleNotFound);
 app.get("/", (c) => c.redirect("/setup", 302));
@@ -516,6 +529,17 @@ app.post("/v1/capture", async (c) => {
       );
     }
     const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
+    if (failure && result.failure !== undefined) {
+      console.error("[capture] Agent returned failure", {
+        clientCaptureId: client_capture_id,
+        errorCode: failure.error,
+        upstreamStatus: result.failure instanceof UpstreamError ? result.failure.status : undefined,
+        upstreamService: result.failure instanceof UpstreamError ? result.failure.service : undefined,
+        message: result.failure instanceof Error ? result.failure.message : String(result.failure),
+        connectionId: failure.connection_id,
+        toolName: failure.tool_name,
+      });
+    }
     const confirmedActionCount =
       result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
     const unknownOutcome = failure?.error === "write_outcome_unknown";

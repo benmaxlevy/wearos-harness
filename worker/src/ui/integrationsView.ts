@@ -12,6 +12,7 @@ import type {
   McpToolPermission,
   McpToolView,
   OAuthProfileView,
+  ToolSchemaDiagnostic,
 } from "../types/integrations";
 import { escapeHtml, formatTimestampHtml, renderPageShell, type PageNavContext } from "./layout";
 
@@ -262,12 +263,45 @@ export function renderIntegrationsListHtml(input: {
   nav: PageNavContext;
   connections: McpConnectionView[];
   profileCount: number;
+  catalogSummary?: {
+    declaredCount: number;
+    maxTools: number;
+    diagnostics: ToolSchemaDiagnostic[];
+  };
   notice?: IntegrationNotice;
 }): string {
   const profileLabel =
     input.profileCount === 1
       ? "Manage OAuth profiles (1)"
       : `Manage OAuth profiles (${input.profileCount})`;
+
+  const diagnostics = input.catalogSummary?.diagnostics ?? [];
+  const excludedByConnection = new Map<string, number>();
+  let limitExcluded = 0;
+  let schemaExcluded = 0;
+  for (const diag of diagnostics) {
+    excludedByConnection.set(diag.connectionId, (excludedByConnection.get(diag.connectionId) ?? 0) + 1);
+    if (diag.reason === "catalog_limit_exceeded") limitExcluded++;
+    else schemaExcluded++;
+  }
+  const catalogNoticeHtml =
+    input.catalogSummary && diagnostics.length > 0
+      ? (() => {
+          const parts: string[] = [];
+          if (limitExcluded > 0) {
+            parts.push(
+              `${limitExcluded} over the ${input.catalogSummary.maxTools}-tool limit`,
+            );
+          }
+          if (schemaExcluded > 0) {
+            parts.push(`${schemaExcluded} with incompatible schema`);
+          }
+          const affected = Array.from(new Set(diagnostics.map((d) => d.connectionName))).join(", ");
+          return `<div class="notice notice-warn" role="status">${escapeHtml(
+            `${diagnostics.length} enabled tool${diagnostics.length === 1 ? " is" : "s are"} excluded from the assistant (${parts.join(", ")}). Affected: ${affected}.`,
+          )}</div>`;
+        })()
+      : "";
 
   const emptyHtml = `
     <section class="card empty-state">
@@ -289,6 +323,11 @@ export function renderIntegrationsListHtml(input: {
       const reconnectLink = needsAttention
         ? `<a href="/setup/integrations/${encodedId}/reconnect" class="btn btn-primary btn-sm">Reconnect</a>`
         : "";
+      const excludedCount = excludedByConnection.get(conn.id) ?? 0;
+      const excludedMeta =
+        excludedCount > 0
+          ? `<span>${excludedCount} excluded from assistant</span>`
+          : "";
       const errorLine = conn.lastError
         ? `<p class="integration-error-line">${escapeHtml(conn.lastError)}</p>`
         : "";
@@ -304,6 +343,7 @@ export function renderIntegrationsListHtml(input: {
               <span class="mono">${escapeHtml(conn.endpointHost)}</span>
               <span>${escapeHtml(renderAuthModeLabel(conn.authMode))}</span>
               <span>${escapeHtml(renderToolCountLabel(conn))}</span>
+              ${excludedMeta}
             </div>
             ${errorLine}
           </div>
@@ -331,6 +371,7 @@ export function renderIntegrationsListHtml(input: {
         </div>
       </div>
       ${renderNotice(input.notice)}
+      ${catalogNoticeHtml}
       ${input.connections.length === 0 ? emptyHtml : `<div class="integration-list">${listHtml}</div>`}
     `,
   });
@@ -1233,11 +1274,22 @@ export function renderToolPermissionsHtml(input: {
   csrfToken: string;
   connection: McpConnectionView;
   tools: McpToolView[];
+  catalogDiagnostics?: ToolSchemaDiagnostic[];
   notice?: IntegrationNotice;
 }): string {
   const { connection, tools } = input;
   const encodedId = encodeURIComponent(connection.id);
   const actionUrl = `/setup/integrations/${encodedId}/tools/permission`;
+  const catalogDiagnosticsByTool = new Map(
+    (input.catalogDiagnostics ?? []).map((diag) => [diag.toolName, diag]),
+  );
+  const catalogExcludedCount = catalogDiagnosticsByTool.size;
+  const excludedNoticeHtml =
+    catalogExcludedCount > 0
+      ? `<div class="notice notice-warn" role="status">${escapeHtml(
+          `${catalogExcludedCount} enabled tool${catalogExcludedCount === 1 ? " on this server is" : "s on this server are"} currently excluded from the assistant. See warnings below.`,
+        )}</div>`
+      : "";
 
   const toolsHtml =
     tools.length === 0
@@ -1252,14 +1304,28 @@ export function renderToolPermissionsHtml(input: {
       : `<div class="tool-list">${tools
           .map((tool) => {
             const hints = extractAnnotationHints(tool.annotations);
-            const diagnostic = inspectToolSchemaDiagnostic(tool.inputSchema);
+            const catalogDiag = catalogDiagnosticsByTool.get(tool.toolName);
+            const fallbackDiagnostic = inspectToolSchemaDiagnostic(tool.inputSchema);
+            const diagnostic = catalogDiag
+              ? {
+                  supported: false,
+                  reason:
+                    catalogDiag.reason === "unsupported_root_schema" &&
+                    !fallbackDiagnostic.supported &&
+                    fallbackDiagnostic.reason
+                      ? fallbackDiagnostic.reason
+                      : catalogDiag.message,
+                }
+              : fallbackDiagnostic;
             const hintPills: string[] = [];
             if (hints.readOnly) hintPills.push('<span class="hint-pill hint-readonly">Read-only hint</span>');
             if (hints.destructive) hintPills.push('<span class="hint-pill hint-destructive">Destructive hint</span>');
             if (hints.idempotent) hintPills.push('<span class="hint-pill">Idempotent hint</span>');
             if (hints.openWorld) hintPills.push('<span class="hint-pill">Open-world hint</span>');
-            if (!diagnostic.supported) {
-              hintPills.push(`<span class="hint-pill hint-warning">Schema notice</span>`);
+            if (catalogDiag?.reason === "catalog_limit_exceeded") {
+              hintPills.push('<span class="hint-pill hint-warning">Excluded (limit)</span>');
+            } else if (!diagnostic.supported) {
+              hintPills.push('<span class="hint-pill hint-warning">Schema notice</span>');
             }
 
             return `
@@ -1305,6 +1371,7 @@ export function renderToolPermissionsHtml(input: {
         </div>
       </div>
       ${renderNotice(input.notice)}
+      ${excludedNoticeHtml}
       <div class="notice notice-info" role="note"><strong>Deny</strong> hides and blocks a tool. <strong>Ask</strong> (default for write/unknown tools) requires per-invocation watch approval. <strong>Allow</strong> (default for read-only tools) executes immediately when authorized. Material changes to write or unknown tools reset Allow to Ask while preserving Deny.</div>
       ${toolsHtml}
     `,

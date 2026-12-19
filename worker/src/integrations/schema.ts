@@ -22,8 +22,6 @@ export const MAX_APPROVAL_PREVIEW_CHARS = 400;
 const MAX_FUNCTION_NAME_LENGTH = 64;
 const MAX_CONN_SLUG_LENGTH = 16;
 const MAX_TOOL_SLUG_LENGTH = 30;
-const MAX_SAFE_REGEX_LENGTH = 64;
-const MAX_SAFE_REGEX_INPUT_LENGTH = 256;
 const MAX_REDACT_DEPTH = 8;
 const MAX_PREVIEW_KEYS = 20;
 const MAX_PREVIEW_ARRAY_ITEMS = 10;
@@ -372,17 +370,6 @@ function convertSchemaNode(
       };
     }
 
-    if (typeof node.pattern === "string" && !isSafeRegexPattern(node.pattern)) {
-      return {
-        ok: false,
-        failure: {
-          reason: "unsupported_pattern",
-          message: `Regex pattern at "${path}" is unsafe or exceeds linear-time limits`,
-          path,
-        },
-      };
-    }
-
     switch (baseType) {
       case "string":
         return { ok: true, value: { type: "STRING", ...meta } };
@@ -676,143 +663,6 @@ function matchesJsonType(value: unknown, expectedType: string): boolean {
   }
 }
 
-function parseBraceQuantifier(
-  pattern: string,
-  start: number,
-): { end: number; isUnbounded: boolean; isVariable: boolean } | null {
-  let i = start + 1;
-  const minStart = i;
-  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
-  if (i === minStart) return null;
-  const minVal = Number(pattern.slice(minStart, i));
-  if (pattern[i] === "}") {
-    if (minVal > MAX_SAFE_REGEX_LENGTH) return { end: i, isUnbounded: true, isVariable: true };
-    return { end: i, isUnbounded: false, isVariable: false };
-  }
-  if (pattern[i] !== ",") return null;
-  i++;
-  const maxStart = i;
-  while (i < pattern.length && pattern[i]! >= "0" && pattern[i]! <= "9") i++;
-  if (pattern[i] !== "}") return null;
-  if (i === maxStart) {
-    return { end: i, isUnbounded: true, isVariable: true };
-  }
-  const maxVal = Number(pattern.slice(maxStart, i));
-  if (maxVal < minVal || maxVal > MAX_SAFE_REGEX_LENGTH) {
-    return { end: i, isUnbounded: true, isVariable: true };
-  }
-  return { end: i, isUnbounded: false, isVariable: maxVal !== minVal };
-}
-
-/**
- * Restricts remote regex `pattern` validation to a conservative, linear-time
- * subset: rejects backreferences, lookarounds, inline flags, nested groups,
- * consecutive quantifiers, any quantifier on a group containing alternation,
- * inner quantifiers, or nested groups, and caps total quantifiers (>1 unbounded
- * or >2 variable-length) to eliminate polynomial ReDoS.
- */
-function isSafeRegexPattern(pattern: string): boolean {
-  if (!pattern || pattern.length > MAX_SAFE_REGEX_LENGTH) return false;
-  type GroupFrame = { hasAlternation: boolean; hasQuantifier: boolean; hasNestedGroup: boolean };
-  const stack: GroupFrame[] = [];
-  let inCharClass = false;
-  let lastTokenWasQuantifier = false;
-  let lastClosedGroup: GroupFrame | null = null;
-  let unboundedQuantifiers = 0;
-  let variableQuantifiers = 0;
-
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "\\") {
-      const next = pattern[i + 1];
-      if (!next) return false;
-      if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) return false;
-      lastTokenWasQuantifier = false;
-      lastClosedGroup = null;
-      i++;
-      continue;
-    }
-    if (inCharClass) {
-      if (ch === "]") inCharClass = false;
-      continue;
-    }
-    if (ch === "[") {
-      inCharClass = true;
-      lastTokenWasQuantifier = false;
-      lastClosedGroup = null;
-      continue;
-    }
-    if (ch === "(") {
-      if (pattern[i + 1] === "?") return false;
-      if (stack.length > 0) stack[stack.length - 1]!.hasNestedGroup = true;
-      stack.push({ hasAlternation: false, hasQuantifier: false, hasNestedGroup: false });
-      lastTokenWasQuantifier = false;
-      lastClosedGroup = null;
-      continue;
-    }
-    if (ch === ")") {
-      const closed = stack.pop();
-      if (!closed) return false;
-      if (stack.length > 0) {
-        const parent = stack[stack.length - 1]!;
-        parent.hasQuantifier = parent.hasQuantifier || closed.hasQuantifier;
-        parent.hasAlternation = parent.hasAlternation || closed.hasAlternation;
-      }
-      lastTokenWasQuantifier = false;
-      lastClosedGroup = closed;
-      continue;
-    }
-    if (ch === "|") {
-      if (stack.length > 0) stack[stack.length - 1]!.hasAlternation = true;
-      lastTokenWasQuantifier = false;
-      lastClosedGroup = null;
-      continue;
-    }
-    let isQuantifier = ch === "*" || ch === "+" || ch === "?";
-    let isUnbounded = ch === "*" || ch === "+";
-    let isVariable = isQuantifier;
-    let endIdx = i;
-    if (ch === "{") {
-      const brace = parseBraceQuantifier(pattern, i);
-      if (brace !== null) {
-        isQuantifier = true;
-        isUnbounded = brace.isUnbounded;
-        isVariable = brace.isVariable;
-        endIdx = brace.end;
-      }
-    }
-    if (isQuantifier) {
-      if (lastTokenWasQuantifier) return false;
-      if (isUnbounded) unboundedQuantifiers++;
-      if (isVariable) variableQuantifiers++;
-      if (unboundedQuantifiers > 1 || variableQuantifiers > 2) return false;
-      if (
-        lastClosedGroup &&
-        (lastClosedGroup.hasAlternation ||
-          lastClosedGroup.hasQuantifier ||
-          lastClosedGroup.hasNestedGroup)
-      ) {
-        return false;
-      }
-      if (stack.length > 0) stack[stack.length - 1]!.hasQuantifier = true;
-      lastTokenWasQuantifier = true;
-      lastClosedGroup = null;
-      i = endIdx;
-      continue;
-    }
-    lastTokenWasQuantifier = false;
-    lastClosedGroup = null;
-  }
-
-  if (inCharClass || stack.length > 0) return false;
-  try {
-    new RegExp(pattern);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function validateValueAgainstSchema(
   rootSchema: Record<string, unknown>,
   rawSchema: unknown,
@@ -887,19 +737,6 @@ function validateValueAgainstSchema(
       }
       if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
         errors.push(`${path}: string length must be <= ${schema.maxLength}`);
-      }
-      if (typeof schema.pattern === "string") {
-        if (!isSafeRegexPattern(schema.pattern) || value.length > MAX_SAFE_REGEX_INPUT_LENGTH) {
-          errors.push(`${path}: pattern validation limit exceeded`);
-        } else {
-          try {
-            if (!new RegExp(schema.pattern).test(value)) {
-              errors.push(`${path}: does not match required pattern`);
-            }
-          } catch {
-            errors.push(`${path}: invalid schema pattern`);
-          }
-        }
       }
       return;
     }

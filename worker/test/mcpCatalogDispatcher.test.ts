@@ -388,54 +388,34 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         items: [{ price: 1 }],
       }).ok,
     ).toBe(false);
+    // Regex `pattern` mismatch is delegated to the remote MCP server rather than rejected locally.
     expect(
       validateMcpArguments(schema, {
         user: { age: 30, role: "admin", code: "bad" },
         items: [{ price: 1 }],
       }).ok,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       validateMcpArguments(schema, {
         user: { age: 30, role: "admin" },
         items: [{ price: -5 }],
       }).ok,
     ).toBe(false);
-    expect(
-      validateMcpArguments(
-        { type: "object", properties: { s: { type: "string", pattern: "(a+)+" } } },
-        { s: "aaaaaaaaaaaaaaaaaaaa!" },
-      ).ok,
-    ).toBe(false);
-    // Reject exponential and polynomial backtracking ReDoS patterns in both converter and validator.
-    for (const redos of [
+    // Regex `pattern` keywords are not rejected or evaluated locally; the remote MCP server validates them.
+    for (const pattern of [
+      "^[A-Za-z]{2}(?:-[A-Za-z]{2,8})?$",
+      "^(?:auto|[A-Za-z][A-Za-z0-9_+-]{0,40}(?:\\/[A-Za-z0-9_+-]{1,40}){0,2})$",
+      "(a+)+",
       "(a|a?)+$",
-      "^(([a-z])+.)+[A-Z]([a-z])+$",
-      "(a{2,})+$",
-      "(a|aa)+$",
-      ".*.*.*.*.*.*.*.*.*.*b",
-      "a*a*a*a*a*a*a*a*a*a*b",
-      "a{0,50}a{0,50}a{0,50}a{0,50}a{0,50}b",
+      "^[A-Z]{3}$",
     ]) {
       const schemaWithPattern = {
         type: "object",
-        properties: { s: { type: "string", pattern: redos } },
+        properties: { s: { type: "string", pattern } },
       };
-      expect(validateMcpArguments(schemaWithPattern, { s: "a".repeat(25) }).ok).toBe(false);
-      const conv = convertMcpInputSchemaToGemini(schemaWithPattern);
-      expect(conv.ok).toBe(false);
-      if (!conv.ok) expect(conv.failure.reason).toBe("unsupported_pattern");
+      expect(convertMcpInputSchemaToGemini(schemaWithPattern).ok).toBe(true);
+      expect(validateMcpArguments(schemaWithPattern, { s: "anything" }).ok).toBe(true);
     }
-    // Simple safe patterns remain supported.
-    expect(
-      convertMcpInputSchemaToGemini({
-        type: "object",
-        properties: {
-          code: { type: "string", pattern: "^[A-Z]{3}$" },
-          slug: { type: "string", pattern: "^[a-z0-9_-]+$" },
-          date: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
-        },
-      }).ok,
-    ).toBe(true);
     // Unsupported 2020-12 keywords and $ref siblings are rejected cleanly.
     for (const keyword of [
       "prefixItems",

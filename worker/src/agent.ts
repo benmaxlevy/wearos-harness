@@ -51,6 +51,19 @@ export async function runCaptureAgent(
   );
   const allDeclarations = dynamicCatalog.declarations;
   const diagnostics = dynamicCatalog.diagnostics.length ? dynamicCatalog.diagnostics : undefined;
+  if (diagnostics) {
+    console.warn("[capture-agent] Excluded MCP tools from Gemini catalog", {
+      captureId: fallbackCaptureId,
+      declaredCount: allDeclarations.length,
+      excludedCount: diagnostics.length,
+      excluded: diagnostics.map((d) => ({
+        connection: d.connectionName,
+        tool: d.toolName,
+        reason: d.reason,
+        path: d.path,
+      })),
+    });
+  }
   const result = (
     status: AgentStatus,
     summary = "",
@@ -140,9 +153,21 @@ export async function runCaptureAgent(
         journal && !searched
           ? await journal.get<{ value: GeminiGenerateResponse }>(`gemini-${turn}`)
           : null;
-      const response = previous?.value ?? (await generate());
+      const response = previous?.value ?? (await generate().catch((error) => {
+        console.error("[capture-agent] Gemini request failed", {
+          captureId: fallbackCaptureId,
+          turn,
+          model: env.GEMINI_MODEL,
+          declaredTools: allDeclarations.length,
+          status: error instanceof UpstreamError ? error.status : undefined,
+          service: error instanceof UpstreamError ? error.service : undefined,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }));
       const candidates = Array.isArray(response?.candidates) ? response.candidates : [];
       const candidate = candidates[0];
+      const finishReason = candidate?.finishReason;
       const metadata = candidate?.groundingMetadata;
       const grounded = candidates.some((entry) => {
         const entryMetadata = entry?.groundingMetadata;
@@ -184,8 +209,17 @@ export async function runCaptureAgent(
       if (
         !Array.isArray(content?.parts) ||
         content.parts.some((part) => !part || typeof part !== "object")
-      )
+      ) {
+        console.error("[capture-agent] Gemini response missing valid content parts", {
+          captureId: fallbackCaptureId,
+          turn,
+          candidateCount: candidates.length,
+          finishReason,
+          hasContent: Boolean(content),
+          partsCount: Array.isArray(content?.parts) ? content.parts.length : null,
+        });
         throw new UpstreamError(502, "gemini");
+      }
       if (
         content.parts.some(
           (part) =>
@@ -194,8 +228,14 @@ export async function runCaptureAgent(
               typeof part.functionCall !== "object" ||
               Array.isArray(part.functionCall)),
         )
-      )
+      ) {
+        console.error("[capture-agent] Gemini response contained malformed functionCall", {
+          captureId: fallbackCaptureId,
+          turn,
+          finishReason,
+        });
         throw new UpstreamError(502, "gemini");
+      }
       const calls = content.parts
         .filter((p): p is GeminiPart & { functionCall: Call } => "functionCall" in p)
         .map((p) => ({ ...p.functionCall, args: p.functionCall.args ?? {} }));
@@ -205,46 +245,77 @@ export async function runCaptureAgent(
         .map((p) => ("text" in p ? p.text : ""))
         .join("");
       const final = () => {
-        if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
+        if (sawServerSearch && !suggestions) {
+          console.error("[capture-agent] Search attribution unavailable on final turn", {
+            captureId: fallbackCaptureId,
+            turn,
+            finishReason,
+          });
+          throw new UpstreamError(502, "search_attribution_unavailable");
+        }
+        let parsed: Record<string, unknown>;
         try {
-          const parsed = parseModelJson(text);
-          if (
-            typeof parsed.status !== "string" ||
-            ![
-              "ok",
-              "target_not_found",
-              "ambiguous_target",
-              "empty_transcript",
-              "no_integrations",
-            ].includes(parsed.status) ||
-            (parsed.status === "no_integrations" && allDeclarations.length > 0) ||
-            typeof parsed.transcript !== "string" ||
-            typeof parsed.display_summary !== "string" ||
-            typeof parsed.display_subtitle !== "string"
-          )
-            throw new Error();
-          if (parsed.answer !== undefined && typeof parsed.answer !== "string") throw new Error();
-          return {
-            ...result(
-              parsed.status as AgentStatus,
-              parsed.display_summary,
-              parsed.display_subtitle,
-              parsed.transcript,
-            ),
-            ...(typeof parsed.answer === "string" && parsed.answer.trim()
-              ? { answer: parsed.answer }
-              : {}),
-            ...(searched && suggestions
-              ? {
-                  search_used: true,
-                  search_suggestions_html: suggestions,
-                  ...(sources.size ? { search_source_count: sources.size } : {}),
-                }
-              : {}),
-          };
+          parsed = parseModelJson(text);
         } catch {
+          console.error("[capture-agent] Gemini returned invalid JSON", {
+            captureId: fallbackCaptureId,
+            turn,
+            finishReason,
+            textLength: text.length,
+          });
           throw new UpstreamError(502, "gemini");
         }
+        const status = parsed.status;
+        if (
+          typeof status !== "string" ||
+          ![
+            "ok",
+            "target_not_found",
+            "ambiguous_target",
+            "empty_transcript",
+            "no_integrations",
+          ].includes(status) ||
+          (status === "no_integrations" && allDeclarations.length > 0) ||
+          typeof parsed.transcript !== "string" ||
+          typeof parsed.display_summary !== "string" ||
+          typeof parsed.display_subtitle !== "string" ||
+          (parsed.answer !== undefined && typeof parsed.answer !== "string")
+        ) {
+          console.error("[capture-agent] Gemini returned invalid final payload", {
+            captureId: fallbackCaptureId,
+            turn,
+            finishReason,
+            reason:
+              status === "no_integrations" && allDeclarations.length > 0
+                ? "no_integrations_with_declarations"
+                : "invalid_response_shape",
+            status: typeof status === "string" ? status : typeof status,
+            declaredTools: allDeclarations.length,
+            hasTranscript: typeof parsed.transcript === "string",
+            hasDisplaySummary: typeof parsed.display_summary === "string",
+            hasDisplaySubtitle: typeof parsed.display_subtitle === "string",
+            answerType: typeof parsed.answer,
+          });
+          throw new UpstreamError(502, "gemini");
+        }
+        return {
+          ...result(
+            parsed.status as AgentStatus,
+            parsed.display_summary as string,
+            parsed.display_subtitle as string,
+            parsed.transcript as string,
+          ),
+          ...(typeof parsed.answer === "string" && parsed.answer.trim()
+            ? { answer: parsed.answer }
+            : {}),
+          ...(searched && suggestions
+            ? {
+                search_used: true,
+                search_suggestions_html: suggestions,
+                ...(sources.size ? { search_source_count: sources.size } : {}),
+              }
+            : {}),
+        };
       };
       if (!calls.length) {
         if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
@@ -254,6 +325,12 @@ export async function runCaptureAgent(
       }
       for (const call of calls) {
         if (!dynamicCatalog.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
+          console.error("[capture-agent] Gemini called unknown function", {
+            captureId: fallbackCaptureId,
+            turn,
+            finishReason,
+            functionName: call.name,
+          });
           throw new UpstreamError(502, "gemini");
         }
       }

@@ -68,6 +68,7 @@ import {
   getOAuthProfile,
   listConnectionTools,
   listConnections,
+  listEnabledCatalogToolsForUser,
   listOAuthProfiles,
   markConnectionStatus,
   setConnectionEnabled,
@@ -75,6 +76,7 @@ import {
   updateConnection,
   updateOAuthProfile,
 } from "./registry";
+import { MAX_DYNAMIC_TOOLS, buildDynamicToolCatalog } from "./schema";
 
 type App = { Bindings: Env; Variables: AppVariables };
 
@@ -423,10 +425,12 @@ export async function handleIntegrationsList(c: Context<App>): Promise<Response>
   const auth = await requireIntegrationSession(c);
   if (auth.response) return auth.response;
 
-  const [connections, profiles] = await Promise.all([
+  const [connections, profiles, enabledTools] = await Promise.all([
     listConnections(auth.db, auth.session.user_id),
     listOAuthProfiles(auth.db, auth.session.user_id),
+    listEnabledCatalogToolsForUser(auth.db, auth.session.user_id),
   ]);
+  const catalog = await buildDynamicToolCatalog(enabledTools);
   const statusKey = c.req.query("status");
   const notice = statusKey ? LIST_STATUS_NOTICES[statusKey] : undefined;
 
@@ -435,6 +439,11 @@ export async function handleIntegrationsList(c: Context<App>): Promise<Response>
       nav: auth.nav,
       connections,
       profileCount: profiles.length,
+      catalogSummary: {
+        declaredCount: catalog.declarations.length,
+        maxTools: MAX_DYNAMIC_TOOLS,
+        diagnostics: catalog.diagnostics,
+      },
       notice,
     }),
   );
@@ -1183,13 +1192,19 @@ export async function handleIntegrationTools(c: Context<App>): Promise<Response>
   const connection = await getConnection(auth.db, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
-  const tools = await listConnectionTools(auth.db, auth.session.user_id, connection.id);
+  const [tools, enabledTools] = await Promise.all([
+    listConnectionTools(auth.db, auth.session.user_id, connection.id),
+    listEnabledCatalogToolsForUser(auth.db, auth.session.user_id),
+  ]);
+  const catalog = await buildDynamicToolCatalog(enabledTools);
+  const catalogDiagnostics = catalog.diagnostics.filter((d) => d.connectionId === connection.id);
   return c.html(
     renderToolPermissionsHtml({
       nav: auth.nav,
       csrfToken: auth.session.csrf_token,
       connection,
       tools,
+      catalogDiagnostics,
       notice: buildToolsNotice(c),
     }),
   );

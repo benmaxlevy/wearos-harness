@@ -1419,4 +1419,53 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(emptyCardMatch?.[1]).toContain("+ Add server");
     expect(emptyCardMatch?.[1]).not.toContain("Manage OAuth profiles");
   });
+
+  it("surfaces excluded tools on the integrations list and tool permissions pages", async () => {
+    const user = await signIn("sub-catalog-diag", "catalog-diag@example.com");
+    const primary = await createConnection(db, user.userId, {
+      name: "Alpha Server",
+      endpointUrl: "https://alpha.example.com/mcp",
+      authMode: "none",
+    });
+    const secondary = await createConnection(db, user.userId, {
+      name: "weather demo",
+      endpointUrl: "https://weather.example.com/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, user.userId, primary.id, {
+      tools: Array.from({ length: 48 }, (_, i) => ({
+        name: `tool_${String(i).padStart(2, "0")}`,
+        description: `Alpha tool ${i}`,
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+      })),
+    });
+    await saveConnectionCatalog(db, user.userId, secondary.id, {
+      tools: [
+        {
+          name: "current_weather",
+          description: "Reads weather",
+          inputSchema: {
+            type: "object",
+            properties: {
+              timezone: {
+                type: "string",
+                pattern: "^(?:auto|[A-Za-z][A-Za-z0-9_+-]{0,40}(?:\\/[A-Za-z0-9_+-]{1,40}){0,2})$",
+              },
+            },
+          },
+          annotations: { readOnlyHint: true },
+        },
+      ],
+    });
+
+    const listHtml = await (await req("/setup/integrations", {}, user.jar)).text();
+    expect(listHtml).toContain("1 enabled tool is excluded from the assistant (1 over the 48-tool limit). Affected: weather demo.");
+    expect(listHtml).toContain("1 excluded from assistant");
+
+    const toolsHtml = await (await req(`/setup/integrations/${secondary.id}/tools`, {}, user.jar)).text();
+    expect(toolsHtml).toContain("1 enabled tool on this server is currently excluded from the assistant.");
+    expect(toolsHtml).toContain("Excluded (limit)");
+    expect(toolsHtml).toContain("Excluded because dynamic tool limit (48) was reached");
+  });
 });
