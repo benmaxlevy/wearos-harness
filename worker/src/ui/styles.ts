@@ -888,6 +888,159 @@ export const SHARED_STYLES = `
     margin-bottom: 12px;
   }
 
+  /* Flat form sections to avoid nested bordered cards */
+  .form-section {
+    border-top: 1px solid var(--border);
+    padding-top: 16px;
+    display: grid;
+    gap: 12px;
+  }
+  .form-section-first {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .form-section-title {
+    margin: 0;
+    font-size: 0.82rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+  .form-section-desc {
+    margin: -6px 0 0;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+  }
+
+  /* Selectable radio panel with pure-CSS progressive disclosure */
+  .choice-list {
+    display: grid;
+    gap: 10px;
+  }
+  .choice-panel {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
+    overflow: hidden;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .choice-panel:hover { border-color: var(--border-input); }
+  .choice-panel:has(> .choice-panel-header input:checked) {
+    border-color: var(--link);
+    background: rgba(37, 99, 235, 0.08);
+  }
+  .choice-panel-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    cursor: pointer;
+  }
+  .choice-panel-header input[type="radio"] {
+    width: 16px;
+    height: 16px;
+    margin: 3px 0 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    accent-color: var(--accent);
+    flex-shrink: 0;
+  }
+  .choice-panel-header > span {
+    min-width: 0;
+    flex: 1;
+  }
+  .choice-panel-body {
+    border-top: 1px solid var(--border);
+    padding: 14px;
+    display: grid;
+    gap: 12px;
+    background: rgba(15, 23, 42, 0.45);
+  }
+  .choice-panel:not(:has(> .choice-panel-header input:checked)) > .choice-panel-body {
+    display: none;
+  }
+
+  /* Compact metadata disclosure bar */
+  .meta-details {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    padding: 10px 14px;
+    margin-bottom: 16px;
+  }
+  .meta-details summary {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+    list-style: none;
+    user-select: none;
+  }
+  .meta-details summary::-webkit-details-marker { display: none; }
+  .meta-details-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .meta-details-toggle {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--link);
+    flex-shrink: 0;
+  }
+  .meta-details-toggle::after { content: " ▾"; }
+  .meta-details[open] .meta-details-toggle::after { content: " ▴"; }
+  .meta-details-body {
+    border-top: 1px solid var(--border);
+    margin-top: 10px;
+    padding-top: 8px;
+    display: grid;
+    gap: 10px;
+  }
+
+  /* Pure-CSS auth-mode section visibility */
+  .mode-scoped-form .only-oauth,
+  .mode-scoped-form .only-token {
+    display: none;
+  }
+  .mode-scoped-form:has(input[name="auth_mode"][value="auto"]:checked) .only-oauth,
+  .mode-scoped-form:has(input[name="auth_mode"][value="oauth"]:checked) .only-oauth {
+    display: grid;
+  }
+  .mode-scoped-form:has(input[name="auth_mode"][value="token"]:checked) .only-token {
+    display: grid;
+  }
+  .mode-scoped-form:has(input[name="auth_mode"][value="auto"]:checked) details.only-oauth,
+  .mode-scoped-form:has(input[name="auth_mode"][value="oauth"]:checked) details.only-oauth {
+    display: block;
+  }
+
+  .inline-note {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    margin: 0;
+  }
+  .inline-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 4px;
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+  }
+  .setup-grid-tight {
+    margin-bottom: 0;
+  }
+
   .tool-card {
     display: grid;
     gap: 10px;

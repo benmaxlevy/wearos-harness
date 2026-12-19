@@ -1261,4 +1261,145 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(newConnHtml).toContain('.radio-card input[type="radio"]');
     expect(newConnHtml).toContain("width: 16px;");
   });
+
+  it("uses clean choice panels, hides autopopulated OAuth fields, scopes mode fields, and prefills profile issuer", async () => {
+    const user = await signIn("sub-ui-clean", "clean@example.com");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.origin === new URL(MCP_URL).origin && url.pathname === "/mcp") {
+          return new Response("Unauthorized", {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": `Bearer resource_metadata="https://tools.example.com/.well-known/oauth-protected-resource/mcp"`,
+            },
+          });
+        }
+        if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return Response.json({
+            resource: MCP_URL,
+            authorization_servers: [AS_ISSUER],
+            scopes_supported: ["tools.read", "tools.write"],
+          });
+        }
+        if (url.href === `${AS_ISSUER}/.well-known/oauth-authorization-server`) {
+          return Response.json({
+            issuer: AS_ISSUER,
+            authorization_endpoint: `${AS_ISSUER}/authorize`,
+            token_endpoint: `${AS_ISSUER}/token`,
+            registration_endpoint: `${AS_ISSUER}/register`,
+            scopes_supported: ["tools.read", "tools.write"],
+            response_types_supported: ["code"],
+            grant_types_supported: ["authorization_code"],
+            code_challenge_methods_supported: ["S256"],
+          });
+        }
+        return new Response("unexpected fetch", { status: 500 });
+      }),
+    );
+
+    const oauthConn = await createConnection(db, user.userId, {
+      name: "Clean OAuth Server",
+      endpointUrl: MCP_URL,
+      authMode: "oauth",
+      issuer: AS_ISSUER,
+    });
+    const tokenConn = await createConnection(db, user.userId, {
+      name: "Token Only Server",
+      endpointUrl: "https://token.example.com/mcp",
+      authMode: "token",
+    });
+
+    // OAuth setup: choice panels, compact metadata bar, autopopulated scopes & issuer tucked away, ?issuer= link
+    const oauthRes = await req(`/setup/integrations/${oauthConn.id}/oauth`, {}, user.jar);
+    const oauthHtml = await oauthRes.text();
+    assertCspAndSingleScript(oauthRes, oauthHtml);
+    expect(oauthHtml).toContain('class="choice-panel"');
+    expect(oauthHtml).toContain('class="meta-details"');
+    expect(oauthHtml).toContain("Customize scopes &amp; endpoint overrides (optional)");
+    expect(oauthHtml).toContain('<details class="advanced-details">');
+    expect(oauthHtml).toContain(`name="issuer" value=""`);
+    expect(oauthHtml).toContain(`name="scopes" value=""`);
+    expect(oauthHtml).toContain(
+      `href="/setup/integrations/profiles/new?issuer=${encodeURIComponent(AS_ISSUER)}"`,
+    );
+    expect(oauthHtml).not.toContain("(when manual)");
+    expect(oauthHtml).not.toContain("(when using a profile)");
+
+    // Callback URL sits inside the manual credentials choice panel
+    const manualIdx = oauthHtml.indexOf('value="manual"');
+    const callbackIdx = oauthHtml.indexOf(CALLBACK_URL);
+    expect(manualIdx).toBeGreaterThan(-1);
+    expect(callbackIdx).toBeGreaterThan(manualIdx);
+
+    // Token detail omits OAuth-only rows and header/footer don't duplicate Manage tools
+    const tokenDetailHtml = await (await req(`/setup/integrations/${tokenConn.id}`, {}, user.jar)).text();
+    expect(tokenDetailHtml).not.toContain("<dt>OAuth profile</dt>");
+    expect(tokenDetailHtml).not.toContain("<dt>Authorization issuer</dt>");
+    expect(tokenDetailHtml).not.toContain("<dt>Requested scopes</dt>");
+    expect(tokenDetailHtml.match(/>Manage tools</g) ?? []).toHaveLength(1);
+
+    // Edit connection uses mode-scoped radio cards, keeps Advanced closed when only discovered issuer is set, and groups profiles
+    await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: "Matching Prof",
+        issuer: AS_ISSUER,
+        client_id: "match-cid-1234",
+      }),
+      user.jar,
+    );
+    await req(
+      "/setup/integrations/profiles/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: "Other Prof",
+        issuer: GOOGLE_ISSUER,
+        client_id: "other-cid-5678",
+      }),
+      user.jar,
+    );
+
+    const editHtml = await (await req(`/setup/integrations/${oauthConn.id}/edit`, {}, user.jar)).text();
+    expect(editHtml).toContain('class="stack-form mode-scoped-form"');
+    expect(editHtml).toContain('<details class="advanced-details">');
+    expect(editHtml).toContain(`<optgroup label="Matching issuer (${AS_ISSUER})">`);
+    expect(editHtml).toContain('<optgroup label="Other issuers">');
+
+    // Profile create prefill accepts HTTPS issuer and ignores non-HTTPS issuer
+    const prefillOkHtml = await (
+      await req(`/setup/integrations/profiles/new?issuer=${encodeURIComponent(AS_ISSUER)}`, {}, user.jar)
+    ).text();
+    expect(prefillOkHtml).toContain(`name="issuer" value="${AS_ISSUER}"`);
+    const prefillBadHtml = await (
+      await req(`/setup/integrations/profiles/new?issuer=${encodeURIComponent("http://insecure.example.com")}`, {}, user.jar)
+    ).text();
+    expect(prefillBadHtml).toContain(`name="issuer" value=""`);
+
+    // Profile edit shows dependent connection name link
+    const profiles = await listOAuthProfiles(db, user.userId);
+    const matchingProf = profiles.find((p) => p.name === "Matching Prof")!;
+    await createConnection(db, user.userId, {
+      name: "Linked Workspace MCP",
+      endpointUrl: "https://linked.example.com/mcp",
+      authMode: "oauth",
+      oauthProfileId: matchingProf.id,
+      issuer: AS_ISSUER,
+    });
+    const profEditHtml = await (
+      await req(`/setup/integrations/profiles/${matchingProf.id}`, {}, user.jar)
+    ).text();
+    expect(profEditHtml).toContain("Used by");
+    expect(profEditHtml).toContain("Linked Workspace MCP");
+
+    // Empty integrations list keeps + Add server as single empty-state CTA
+    const aliceEmpty = await signIn("sub-empty-clean", "empty-clean@example.com");
+    const emptyListHtml = await (await req("/setup/integrations", {}, aliceEmpty.jar)).text();
+    const emptyCardMatch = /<section class="card empty-state">([\s\S]*?)<\/section>/.exec(emptyListHtml);
+    expect(emptyCardMatch?.[1]).toContain("+ Add server");
+    expect(emptyCardMatch?.[1]).not.toContain("Manage OAuth profiles");
+  });
 });

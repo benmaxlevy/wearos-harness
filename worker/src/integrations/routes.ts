@@ -1486,12 +1486,26 @@ export async function handleOAuthProfileNewForm(c: Context<App>): Promise<Respon
   const auth = await requireIntegrationSession(c);
   if (auth.response) return auth.response;
 
+  const issuerParam = c.req.query("issuer")?.trim();
+  let prefillIssuer: string | undefined;
+  if (issuerParam) {
+    try {
+      const parsed = new URL(issuerParam);
+      if (parsed.protocol === "https:") {
+        prefillIssuer = issuerParam;
+      }
+    } catch {
+      prefillIssuer = undefined;
+    }
+  }
+
   return c.html(
     renderOAuthProfileFormHtml({
       nav: auth.nav,
       csrfToken: auth.session.csrf_token,
       mode: "create",
       callbackUrl: resolveCallbackUrl(c),
+      ...(prefillIssuer ? { draft: { issuer: prefillIssuer } } : {}),
     }),
   );
 }
@@ -1546,14 +1560,17 @@ export async function handleOAuthProfileEditForm(c: Context<App>): Promise<Respo
   ]);
   if (!profile) return renderErrorHtml(c, 404, "OAuth profile not found.", auth.nav);
 
-  const dependentCount = connections.filter((conn) => conn.oauthProfileId === profile.id).length;
+  const dependentConnections = connections
+    .filter((conn) => conn.oauthProfileId === profile.id)
+    .map((conn) => ({ id: conn.id, name: conn.name }));
   return c.html(
     renderOAuthProfileFormHtml({
       nav: auth.nav,
       csrfToken: auth.session.csrf_token,
       mode: "edit",
       profile,
-      dependentCount,
+      dependentCount: dependentConnections.length,
+      dependentConnections,
       callbackUrl: resolveCallbackUrl(c),
     }),
   );
@@ -1592,14 +1609,17 @@ export async function handleOAuthProfileEditSubmit(c: Context<App>): Promise<Res
     return c.redirect("/setup/integrations/profiles?status=updated", 303);
   } catch (error) {
     const formatted = formatIntegrationError(error, [clientSecretInput]);
-    const dependentCount = connections.filter((conn) => conn.oauthProfileId === profile.id).length;
+    const dependentConnections = connections
+      .filter((conn) => conn.oauthProfileId === profile.id)
+      .map((conn) => ({ id: conn.id, name: conn.name }));
     return c.html(
       renderOAuthProfileFormHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
         mode: "edit",
         profile,
-        dependentCount,
+        dependentCount: dependentConnections.length,
+        dependentConnections,
         callbackUrl: resolveCallbackUrl(c),
         draft: { name, issuer, clientId: clientIdInput },
         notice: { kind: "error", message: formatted.message },

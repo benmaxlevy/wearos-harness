@@ -180,6 +180,66 @@ function renderOAuthSummaryDetails(oauth: McpDiscoveredOAuthSummary): string {
     </dl>`;
 }
 
+function renderOAuthMethodShortLabel(oauth: McpDiscoveredOAuthSummary): string {
+  if (oauth.registrationMethod === "cimd") return "CIMD";
+  if (oauth.registrationMethod === "dcr") return "DCR";
+  return "Manual credentials";
+}
+
+function renderOAuthSummaryBar(
+  oauth: McpDiscoveredOAuthSummary,
+  options: { open?: boolean; extraHtml?: string } = {},
+): string {
+  const methodBadge = `<span class="badge ${oauth.requiresManualCredentials ? "badge-warn" : "badge-info"}">${escapeHtml(renderOAuthMethodShortLabel(oauth))}</span>`;
+  return `
+    <details class="meta-details"${options.open ? " open" : ""}>
+      <summary>
+        <span class="meta-details-label">
+          <strong>Discovered</strong>
+          <span class="mono">${escapeHtml(oauth.issuer)}</span>
+          ${methodBadge}
+        </span>
+        <span class="meta-details-toggle">Details</span>
+      </summary>
+      <div class="meta-details-body">
+        ${renderOAuthSummaryDetails(oauth)}
+        ${options.extraHtml ?? ""}
+      </div>
+    </details>`;
+}
+
+function renderProfileSelectOptions(
+  profiles: OAuthProfileView[],
+  selectedProfileId: string,
+  issuer: string | null,
+): string {
+  const formatOption = (profile: OAuthProfileView): string => {
+    const selected = profile.id === selectedProfileId ? " selected" : "";
+    const secretLabel = profile.hasClientSecret ? "secret saved" : "public";
+    return `<option value="${escapeHtml(profile.id)}"${selected}>${escapeHtml(profile.name)} (${escapeHtml(profile.clientIdMasked)} · ${secretLabel})</option>`;
+  };
+  if (!issuer) {
+    return profiles.map(formatOption).join("");
+  }
+  const matching = profiles.filter((p) => p.issuer === issuer);
+  const others = profiles.filter((p) => p.issuer !== issuer);
+  const parts: string[] = [];
+  if (matching.length > 0) {
+    parts.push(`<optgroup label="Matching issuer (${escapeHtml(issuer)})">${matching.map(formatOption).join("")}</optgroup>`);
+  }
+  if (others.length > 0) {
+    parts.push(
+      `<optgroup label="Other issuers">${others
+        .map((profile) => {
+          const selected = profile.id === selectedProfileId ? " selected" : "";
+          return `<option value="${escapeHtml(profile.id)}"${selected}>${escapeHtml(profile.name)} — ${escapeHtml(profile.issuer)} (${escapeHtml(profile.clientIdMasked)})</option>`;
+        })
+        .join("")}</optgroup>`,
+    );
+  }
+  return parts.join("");
+}
+
 function renderAuthModeRadio(
   value: McpAuthMode,
   selected: McpAuthMode,
@@ -215,7 +275,6 @@ export function renderIntegrationsListHtml(input: {
       <p class="muted">Add a remote HTTPS Streamable HTTP MCP server to extend your watch assistant with custom tools. General voice questions work even without integrations.</p>
       <div class="button-row">
         <a href="/setup/integrations/new" class="btn btn-primary">+ Add server</a>
-        <a href="/setup/integrations/profiles" class="btn btn-secondary">${escapeHtml(profileLabel)}</a>
       </div>
     </section>`;
 
@@ -309,7 +368,7 @@ export function renderAddServerHtml(input: {
       </div>
       ${renderNotice(input.notice)}
       <section class="card card-stack">
-        <form method="post" action="/setup/integrations/new" class="stack-form">
+        <form method="post" action="/setup/integrations/new" class="stack-form mode-scoped-form">
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
           ${connectionIdField}
           <label class="field">
@@ -331,7 +390,7 @@ export function renderAddServerHtml(input: {
               ${renderAuthModeRadio("oauth", selectedAuth, "OAuth 2.0", "Discover metadata or use a reusable OAuth profile.")}
             </div>
           </fieldset>
-          <details class="advanced-details"${openAdvanced ? " open" : ""}>
+          <details class="advanced-details only-oauth"${openAdvanced ? " open" : ""}>
             <summary>Advanced OAuth discovery overrides (optional)</summary>
             <div class="stack-form">
               <label class="field">
@@ -375,6 +434,7 @@ export function renderAuthSelectionHtml(input: {
   const { connection, probe } = input;
   const encodedId = encodeURIComponent(connection.id);
   const options: string[] = [];
+  const unavailableLabels: string[] = [];
   let banner: IntegrationNotice | undefined = input.notice;
   let oauthDetailsHtml = "";
 
@@ -388,11 +448,10 @@ export function renderAuthSelectionHtml(input: {
       message: `Anonymous tool discovery succeeded (${probe.tools.length} ${probe.tools.length === 1 ? "tool" : "tools"} found). Choose how to connect.`,
     };
     if (probe.oauth) {
-      oauthDetailsHtml = renderOAuthSummaryDetails(probe.oauth);
+      oauthDetailsHtml = renderOAuthSummaryBar(probe.oauth);
     }
-    options.push(
-      canConnectNone
-        ? `
+    if (canConnectNone) {
+      options.push(`
       <div class="option-card option-card-primary">
         <h3>Anonymous connection</h3>
         <p class="muted">Connect without credentials using the ${probe.tools.length} discovered ${probe.tools.length === 1 ? "tool" : "tools"}.</p>
@@ -400,14 +459,10 @@ export function renderAuthSelectionHtml(input: {
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
           <button type="submit" class="btn btn-primary">Connect without authentication</button>
         </form>
-      </div>`
-        : `
-      <div class="option-card">
-        <h3>Anonymous connection</h3>
-        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to connect without authentication.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
-      </div>`,
-    );
+      </div>`);
+    } else {
+      unavailableLabels.push("Anonymous");
+    }
     if (canUseOAuth) {
       options.push(`
       <div class="option-card${canConnectNone ? "" : " option-card-primary"}">
@@ -416,12 +471,7 @@ export function renderAuthSelectionHtml(input: {
         <div><a href="/setup/integrations/${encodedId}/oauth" class="btn ${canConnectNone ? "btn-secondary" : "btn-primary"}">Set up OAuth 2.0</a></div>
       </div>`);
     } else {
-      options.push(`
-      <div class="option-card">
-        <h3>Configure OAuth 2.0 instead</h3>
-        <p class="muted">Switch authentication mode to OAuth 2.0 or Auto-detect before authorizing with OAuth.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
-      </div>`);
+      unavailableLabels.push("OAuth 2.0");
     }
     if (canUseToken) {
       options.push(`
@@ -431,90 +481,72 @@ export function renderAuthSelectionHtml(input: {
         <div><a href="/setup/integrations/${encodedId}/token" class="btn ${!canConnectNone && !canUseOAuth ? "btn-primary" : "btn-ghost"}">Enter token or API key</a></div>
       </div>`);
     } else {
-      options.push(`
-      <div class="option-card">
-        <h3>Use a token / API key</h3>
-        <p class="muted">Switch authentication mode to Token / API key or Auto-detect before saving a static token.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
-      </div>`);
+      unavailableLabels.push("Token / API key");
     }
   } else if (probe.kind === "oauth_discovered") {
     banner ??= { kind: "success", message: probe.message };
-    oauthDetailsHtml = renderOAuthSummaryDetails(probe.oauth);
-    options.push(
-      canUseOAuth
-        ? `
+    oauthDetailsHtml = renderOAuthSummaryBar(probe.oauth);
+    if (canUseOAuth) {
+      options.push(`
       <div class="option-card option-card-primary">
         <h3>Automatic OAuth 2.0 (${escapeHtml(probe.oauth.registrationMethod.toUpperCase())})</h3>
-        <p class="muted">This authorization server supports automatic client setup. Review scopes and continue to authorize.</p>
+        <p class="muted">This authorization server supports automatic client setup. Continue to authorize.</p>
         <div><a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Continue with OAuth 2.0</a></div>
-      </div>`
-        : `
-      <div class="option-card option-card-primary">
-        <h3>Automatic OAuth 2.0 (${escapeHtml(probe.oauth.registrationMethod.toUpperCase())})</h3>
-        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to authorize with OAuth 2.0.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a></div>
-      </div>`,
-    );
-    options.push(
-      canUseToken
-        ? `
+      </div>`);
+    } else {
+      unavailableLabels.push(`Automatic OAuth 2.0 (${probe.oauth.registrationMethod.toUpperCase()})`);
+    }
+    if (canUseToken) {
+      options.push(`
       <div class="option-card">
         <h3>Use a token / API key instead</h3>
         <p class="muted">Switch to static token authentication if your server accepts API keys.</p>
         <div><a href="/setup/integrations/${encodedId}/token" class="btn btn-ghost">Enter token or API key</a></div>
-      </div>`
-        : `
-      <div class="option-card">
-        <h3>Use a token / API key instead</h3>
-        <p class="muted">Switch authentication mode to Token / API key or Auto-detect to enter a static token.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
-      </div>`,
-    );
+      </div>`);
+    } else {
+      unavailableLabels.push("Token / API key");
+    }
   } else if (probe.kind === "manual_credentials_required") {
     banner ??= { kind: "warn", message: probe.message };
-    oauthDetailsHtml = `${renderOAuthSummaryDetails(probe.oauth)}${renderCallbackUrlBox(input.callbackUrl)}`;
-    options.push(`
+    oauthDetailsHtml = renderOAuthSummaryBar(probe.oauth, {
+      open: true,
+      extraHtml: renderCallbackUrlBox(input.callbackUrl),
+    });
+    if (canUseOAuth) {
+      options.push(`
       <div class="option-card option-card-primary">
         <h3>Pre-registered OAuth credentials</h3>
-        <p class="muted">${canUseOAuth ? "Select a reusable OAuth profile or enter your client ID and optional secret." : `This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to configure OAuth credentials.`}</p>
+        <p class="muted">Reuse a saved OAuth profile or enter your client ID and optional secret.</p>
         <div class="button-row">
-          ${canUseOAuth ? `<a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Set up OAuth credentials</a>` : `<a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a>`}
+          <a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Set up OAuth credentials</a>
           <a href="/setup/integrations/profiles" class="btn btn-secondary">Manage OAuth profiles</a>
         </div>
       </div>`);
+    } else {
+      unavailableLabels.push("Pre-registered OAuth credentials");
+    }
   } else if (probe.kind === "token_required") {
     banner ??= { kind: "warn", message: probe.message };
-    options.push(
-      canUseToken
-        ? `
+    if (canUseToken) {
+      options.push(`
       <div class="option-card option-card-primary">
         <h3>Token / API key</h3>
         <p class="muted">Enter a bearer token or validated custom authentication header. Saved values are never shown again.</p>
         <div><a href="/setup/integrations/${encodedId}/token" class="btn btn-primary">Enter token or API key</a></div>
-      </div>`
-        : `
-      <div class="option-card option-card-primary">
-        <h3>Token / API key</h3>
-        <p class="muted">This connection currently uses ${escapeHtml(renderAuthModeLabel(connection.authMode))}. Switch mode in Edit connection to enter a token or API key.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-primary">Switch mode in Edit connection</a></div>
-      </div>`,
-    );
-    options.push(
-      canUseOAuth
-        ? `
+      </div>`);
+    } else {
+      unavailableLabels.push("Token / API key");
+    }
+    if (canUseOAuth) {
+      options.push(`
       <div class="option-card">
         <h3>Configure OAuth 2.0 manually</h3>
         <p class="muted">If metadata was not advertised, supply issuer and endpoint overrides on the OAuth setup screen.</p>
         <div><a href="/setup/integrations/${encodedId}/oauth" class="btn btn-secondary">Try OAuth 2.0</a></div>
-      </div>`
-        : `
-      <div class="option-card">
-        <h3>Configure OAuth 2.0 manually</h3>
-        <p class="muted">Switch authentication mode to OAuth 2.0 or Auto-detect to supply manual OAuth overrides.</p>
-        <div><a href="/setup/integrations/${encodedId}/edit" class="btn btn-ghost">Switch mode in Edit connection</a></div>
-      </div>`,
-    );
+      </div>`);
+    } else {
+      unavailableLabels.push("OAuth 2.0");
+    }
   } else {
     banner ??= { kind: "error", message: probe.message };
     options.push(`
@@ -527,6 +559,11 @@ export function renderAuthSelectionHtml(input: {
         </div>
       </div>`);
   }
+
+  const unavailableNote =
+    unavailableLabels.length > 0
+      ? `<p class="inline-note">${escapeHtml(unavailableLabels.join(" and "))} ${unavailableLabels.length === 1 ? "is" : "are"} hidden while authentication mode is set to <strong>${escapeHtml(renderAuthModeLabel(connection.authMode))}</strong>. <a href="/setup/integrations/${encodedId}/edit">Change auth mode</a></p>`
+      : "";
 
   return renderPageShell({
     title: `Authentication · ${connection.name} · Wear OS Capture`,
@@ -545,8 +582,11 @@ export function renderAuthSelectionHtml(input: {
         ${renderIntegrationStatusBadge(connection.status)}
       </div>
       ${renderNotice(banner)}
-      ${oauthDetailsHtml ? `<section class="card card-full card-stack"><h2>Discovery details</h2>${oauthDetailsHtml}</section>` : ""}
-      <div class="stack-actions">${options.join("")}</div>
+      ${oauthDetailsHtml}
+      <div class="stack-actions">
+        ${options.join("")}
+        ${unavailableNote}
+      </div>
     `,
   });
 }
@@ -641,52 +681,93 @@ export function renderOAuthSetupHtml(input: {
           ? "profile"
           : "manual");
 
-  const defaultScopes =
-    draft.scopes ??
-    (connection.scopes.length > 0
-      ? connection.scopes.join(" ")
-      : oauthSummary?.scopesSupported.join(" ") ?? "");
+  const hasDiscoveredScopes = Boolean(oauthSummary && oauthSummary.scopesSupported.length > 0);
+  const hasExplicitScopes = draft.scopes !== undefined || connection.scopes.length > 0;
+  const scopesAutopopulated = hasDiscoveredScopes && !hasExplicitScopes;
+  const scopesFieldValue = hasExplicitScopes
+    ? (draft.scopes ?? connection.scopes.join(" "))
+    : "";
 
   const selectedProfileId = draft.oauthProfileId ?? connection.oauthProfileId ?? "";
-  const openAdvanced = Boolean(
-    !oauthSummary ||
-      !oauthSummary.authorizationUrl ||
-      !oauthSummary.tokenUrl ||
-      draft.issuer ||
+  const missingDiscoveredUrls = Boolean(
+    oauthSummary && (!oauthSummary.authorizationUrl || !oauthSummary.tokenUrl),
+  );
+  const hasExplicitEndpointOverrides = Boolean(
+    draft.issuer ||
       draft.authorizationUrl ||
       draft.tokenUrl ||
       connection.authorizationUrl ||
       connection.tokenUrl,
   );
+  const openAdvanced = Boolean(
+    (!oauthSummary && !draft.clientMode) || missingDiscoveredUrls || hasExplicitEndpointOverrides,
+  );
 
-  const profileOptions = matchingProfiles.length
-    ? matchingProfiles
-        .map((profile) => {
-          const selected = profile.id === selectedProfileId ? " selected" : "";
-          const secretLabel = profile.hasClientSecret ? "secret saved" : "public client";
-          return `<option value="${escapeHtml(profile.id)}"${selected}>${escapeHtml(profile.name)} (${escapeHtml(profile.clientIdMasked)} · ${secretLabel})</option>`;
-        })
-        .join("")
-    : "";
+  const profileOptions = matchingProfiles
+    .map((profile) => {
+      const selected = profile.id === selectedProfileId ? " selected" : "";
+      const secretLabel = profile.hasClientSecret ? "secret saved" : "public client";
+      return `<option value="${escapeHtml(profile.id)}"${selected}>${escapeHtml(profile.name)} (${escapeHtml(profile.clientIdMasked)} · ${secretLabel})</option>`;
+    })
+    .join("");
+
+  const createProfileHref = effectiveIssuer
+    ? `/setup/integrations/profiles/new?issuer=${encodeURIComponent(effectiveIssuer)}`
+    : "/setup/integrations/profiles/new";
 
   const mismatchHint =
     otherProfiles.length > 0 && effectiveIssuer
       ? `<span class="field-hint">${otherProfiles.length} saved ${otherProfiles.length === 1 ? "profile belongs" : "profiles belong"} to a different issuer and cannot be reused here.</span>`
       : "";
 
+  const profilePanelBody =
+    matchingProfiles.length > 0
+      ? `
+        <label class="field">
+          <span>Saved OAuth profile</span>
+          <select name="oauth_profile_id">
+            <option value="">— Select an OAuth profile —</option>
+            ${profileOptions}
+          </select>
+          ${mismatchHint}
+        </label>`
+      : `
+        <p class="inline-note">No saved profiles match ${effectiveIssuer ? `<span class="mono">${escapeHtml(effectiveIssuer)}</span>` : "this issuer"} yet. Enter credentials below or <a href="${escapeHtml(createProfileHref)}">create an OAuth profile</a>.</p>
+        ${mismatchHint}`;
+
   const anonNote = input.anonymousListingSucceeded
     ? '<div class="notice notice-warn" role="status">This server allowed anonymous tool listing, but you can still authorize with OAuth 2.0 to invoke protected tools.</div>'
     : "";
 
-  const autoCard = autoAvailable && oauthSummary
-    ? `<label class="radio-card">
-        <input type="radio" name="client_mode" value="auto"${defaultMode === "auto" ? " checked" : ""} />
-        <span>
-          <span class="radio-card-title">Automatic client setup (${escapeHtml(oauthSummary.registrationMethod.toUpperCase())})</span>
-          <span class="radio-card-desc">Use discovered ${oauthSummary.registrationMethod === "cimd" ? "client metadata document identification" : "dynamic client registration"}.</span>
-        </span>
-      </label>`
-    : "";
+  const autoPanel =
+    autoAvailable && oauthSummary
+      ? `
+        <div class="choice-panel">
+          <label class="choice-panel-header">
+            <input type="radio" name="client_mode" value="auto"${defaultMode === "auto" ? " checked" : ""} />
+            <span>
+              <span class="radio-card-title">Automatic client setup (${escapeHtml(oauthSummary.registrationMethod.toUpperCase())})</span>
+              <span class="radio-card-desc">Uses ${oauthSummary.registrationMethod === "cimd" ? "client metadata document identification" : "dynamic client registration"} — no client ID or secret needed.</span>
+            </span>
+          </label>
+        </div>`
+      : "";
+
+  const scopesFieldHtml = `
+    <label class="field">
+      <span>Requested scopes (space-separated)</span>
+      <input type="text" name="scopes" value="${escapeHtml(scopesFieldValue)}" placeholder="${escapeHtml(oauthSummary?.scopesSupported.join(" ") || "openid email https://www.googleapis.com/auth/tasks")}" />
+      <span class="field-hint">${scopesAutopopulated ? "Leave blank to request the discovered scopes shown above." : "Google Workspace MCP credentials stay separate from your harness Google sign-in."}</span>
+    </label>`;
+
+  const advancedSummaryLabel = scopesAutopopulated
+    ? "Customize scopes & endpoint overrides (optional)"
+    : "Advanced OAuth endpoint overrides (optional)";
+
+  const discoveredEndpointsNote =
+    oauthSummary && !missingDiscoveredUrls && !draft.issuer
+      ? `<span class="field-hint">Using discovered issuer <span class="mono">${escapeHtml(oauthSummary.issuer)}</span> and advertised endpoints. Only fill these in to override.</span>`
+      : "";
 
   return renderPageShell({
     title: `OAuth 2.0 setup · ${connection.name} · Wear OS Capture`,
@@ -706,78 +787,73 @@ export function renderOAuthSetupHtml(input: {
       </div>
       ${renderNotice(input.notice)}
       ${anonNote}
-      ${oauthSummary ? `<section class="card card-full card-stack"><h2>Discovered metadata</h2>${renderOAuthSummaryDetails(oauthSummary)}</section>` : ""}
+      ${oauthSummary ? renderOAuthSummaryBar(oauthSummary) : ""}
       <section class="card card-stack">
-        ${renderCallbackUrlBox(input.callbackUrl)}
         <form method="post" action="/setup/integrations/${encodedId}/oauth" class="stack-form">
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-          <fieldset class="field">
-            <legend>OAuth client credentials</legend>
-            <div class="stack-actions">
-              ${autoCard}
-              <label class="radio-card">
-                <input type="radio" name="client_mode" value="profile"${defaultMode === "profile" ? " checked" : ""} />
-                <span>
-                  <span class="radio-card-title">Use a reusable OAuth profile</span>
-                  <span class="radio-card-desc">Reuse issuer-bound client credentials across connections while keeping grants and scopes separate.</span>
-                </span>
-              </label>
-              <label class="radio-card">
-                <input type="radio" name="client_mode" value="manual"${defaultMode === "manual" ? " checked" : ""} />
-                <span>
-                  <span class="radio-card-title">Enter pre-registered client credentials</span>
-                  <span class="radio-card-desc">Provide a client ID and optional secret (for example, a Google Cloud OAuth client).</span>
-                </span>
-              </label>
+          <div class="form-section form-section-first">
+            <h2 class="form-section-title">OAuth client</h2>
+            <div class="choice-list">
+              ${autoPanel}
+              <div class="choice-panel">
+                <label class="choice-panel-header">
+                  <input type="radio" name="client_mode" value="profile"${defaultMode === "profile" ? " checked" : ""} />
+                  <span>
+                    <span class="radio-card-title">Reuse a saved OAuth profile</span>
+                    <span class="radio-card-desc">Share an issuer-bound client ID &amp; secret across connections while keeping grants separate.</span>
+                  </span>
+                </label>
+                <div class="choice-panel-body">
+                  ${profilePanelBody}
+                </div>
+              </div>
+              <div class="choice-panel">
+                <label class="choice-panel-header">
+                  <input type="radio" name="client_mode" value="manual"${defaultMode === "manual" ? " checked" : ""} />
+                  <span>
+                    <span class="radio-card-title">Enter pre-registered client credentials</span>
+                    <span class="radio-card-desc">Provide a client ID and optional secret (for example, a Google Cloud OAuth client).</span>
+                  </span>
+                </label>
+                <div class="choice-panel-body">
+                  ${renderCallbackUrlBox(input.callbackUrl)}
+                  <div class="setup-grid setup-grid-tight">
+                    <label class="field">
+                      <span>Client ID</span>
+                      <input type="text" name="client_id" value="${escapeHtml(draft.clientId ?? "")}" autocomplete="off" placeholder="client-id.apps.googleusercontent.com" />
+                    </label>
+                    <label class="field">
+                      <span>Client secret (optional)</span>
+                      <input type="password" name="client_secret" value="" autocomplete="new-password" placeholder="Leave blank for public client" />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>Save as reusable profile (optional)</span>
+                    <input type="text" name="save_profile_name" value="${escapeHtml(draft.saveProfileName ?? "")}" maxlength="120" placeholder="Google Workspace MCP" />
+                  </label>
+                </div>
+              </div>
             </div>
-          </fieldset>
-
-          <label class="field">
-            <span>Saved OAuth profile (when using a profile)</span>
-            <select name="oauth_profile_id">
-              <option value="">— Select an OAuth profile —</option>
-              ${profileOptions}
-            </select>
-            ${matchingProfiles.length === 0 ? '<span class="field-hint">No matching profiles yet. Enter manual credentials below or <a href="/setup/integrations/profiles/new">create an OAuth profile</a>.</span>' : ""}
-            ${mismatchHint}
-          </label>
-
-          <div class="setup-grid">
-            <label class="field">
-              <span>Client ID (when manual)</span>
-              <input type="text" name="client_id" value="${escapeHtml(draft.clientId ?? "")}" autocomplete="off" placeholder="client-id.apps.googleusercontent.com" />
-            </label>
-            <label class="field">
-              <span>Client secret (optional, when manual)</span>
-              <input type="password" name="client_secret" value="" autocomplete="new-password" placeholder="Leave blank for public client" />
-            </label>
           </div>
 
-          <label class="field">
-            <span>Save manual credentials as reusable profile name (optional)</span>
-            <input type="text" name="save_profile_name" value="${escapeHtml(draft.saveProfileName ?? "")}" maxlength="120" placeholder="Google Workspace MCP" />
-          </label>
-
-          <label class="field">
-            <span>Requested scopes (space-separated)</span>
-            <input type="text" name="scopes" value="${escapeHtml(defaultScopes)}" placeholder="openid email https://www.googleapis.com/auth/tasks" />
-            <span class="field-hint">Google Workspace MCP credentials stay separate from your harness Google sign-in.</span>
-          </label>
+          ${scopesAutopopulated ? "" : `<div class="form-section">${scopesFieldHtml}</div>`}
 
           <details class="advanced-details"${openAdvanced ? " open" : ""}>
-            <summary>Advanced OAuth endpoint overrides</summary>
+            <summary>${escapeHtml(advancedSummaryLabel)}</summary>
             <div class="stack-form">
+              ${scopesAutopopulated ? scopesFieldHtml : ""}
+              ${discoveredEndpointsNote}
               <label class="field">
-                <span>Authorization issuer URL</span>
-                <input type="url" name="issuer" value="${escapeHtml(effectiveIssuer)}" placeholder="https://accounts.google.com" />
+                <span>Authorization issuer override</span>
+                <input type="url" name="issuer" value="${escapeHtml(draft.issuer ?? "")}" placeholder="${escapeHtml(effectiveIssuer || "https://accounts.google.com")}" />
               </label>
               <label class="field">
                 <span>Authorization URL override</span>
-                <input type="url" name="authorization_url" value="${escapeHtml(draft.authorizationUrl ?? connection.authorizationUrl ?? "")}" placeholder="https://accounts.google.com/o/oauth2/v2/auth" />
+                <input type="url" name="authorization_url" value="${escapeHtml(draft.authorizationUrl ?? connection.authorizationUrl ?? "")}" placeholder="${escapeHtml(oauthSummary?.authorizationUrl || "https://accounts.google.com/o/oauth2/v2/auth")}" />
               </label>
               <label class="field">
                 <span>Token URL override</span>
-                <input type="url" name="token_url" value="${escapeHtml(draft.tokenUrl ?? connection.tokenUrl ?? "")}" placeholder="https://oauth2.googleapis.com/token" />
+                <input type="url" name="token_url" value="${escapeHtml(draft.tokenUrl ?? connection.tokenUrl ?? "")}" placeholder="${escapeHtml(oauthSummary?.tokenUrl || "https://oauth2.googleapis.com/token")}" />
               </label>
             </div>
           </details>
@@ -974,18 +1050,18 @@ export function renderConnectionDetailHtml(input: {
             <dt>Credentials</dt>
             <dd>${escapeHtml(credentialLabel)}</dd>
           </div>
-          <div class="kv-row">
+          ${connection.authMode === "oauth" || connection.authMode === "auto" || profile ? `<div class="kv-row">
             <dt>OAuth profile</dt>
             <dd>${profile ? `<a href="/setup/integrations/profiles/${encodeURIComponent(profile.id)}">${escapeHtml(profile.name)}</a> <span class="muted mono">(${escapeHtml(profile.clientIdMasked)})</span>` : '<span class="muted">None attached</span>'}</dd>
-          </div>
-          <div class="kv-row">
+          </div>` : ""}
+          ${connection.authMode === "oauth" || connection.authMode === "auto" || connection.issuer ? `<div class="kv-row">
             <dt>Authorization issuer</dt>
             <dd class="mono">${escapeHtml(connection.issuer ?? "Not set")}</dd>
-          </div>
-          <div class="kv-row">
+          </div>` : ""}
+          ${connection.authMode === "oauth" || connection.authMode === "auto" || connection.scopes.length > 0 ? `<div class="kv-row">
             <dt>Requested scopes</dt>
             <dd>${renderScopeChips(connection.scopes)}</dd>
-          </div>
+          </div>` : ""}
           <div class="kv-row">
             <dt>Tools</dt>
             <dd>${escapeHtml(renderToolCountLabel(connection))} (catalog rev ${connection.catalogRevision})</dd>
@@ -1004,7 +1080,6 @@ export function renderConnectionDetailHtml(input: {
       <section class="card card-stack">
         <h2>Actions</h2>
         <div class="button-row">
-          <a href="/setup/integrations/${encodedId}/tools" class="btn btn-primary">Manage tools</a>
           <a href="/setup/integrations/${encodedId}/edit" class="btn btn-secondary">Edit connection</a>
           <form method="post" action="/setup/integrations/${encodedId}/refresh" class="inline-form">
             <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
@@ -1032,13 +1107,15 @@ export function renderEditConnectionHtml(input: {
   const encodedId = encodeURIComponent(connection.id);
   const selectedAuth: McpAuthMode = draft.authMode ?? connection.authMode;
   const selectedProfileId = draft.oauthProfileId ?? connection.oauthProfileId ?? "";
-
-  const profileOptions = profiles
-    .map((profile) => {
-      const selected = profile.id === selectedProfileId ? " selected" : "";
-      return `<option value="${escapeHtml(profile.id)}"${selected}>${escapeHtml(profile.name)} — ${escapeHtml(profile.issuer)} (${escapeHtml(profile.clientIdMasked)})</option>`;
-    })
-    .join("");
+  const effectiveIssuer = draft.issuer ?? connection.issuer ?? null;
+  const profileOptions = renderProfileSelectOptions(profiles, selectedProfileId, effectiveIssuer);
+  const openAdvanced = Boolean(
+    draft.issuer ||
+      draft.authorizationUrl ||
+      draft.tokenUrl ||
+      connection.authorizationUrl ||
+      connection.tokenUrl,
+  );
 
   return renderPageShell({
     title: `Edit ${connection.name} · Integrations · Wear OS Capture`,
@@ -1056,59 +1133,70 @@ export function renderEditConnectionHtml(input: {
         </div>
       </div>
       ${renderNotice(input.notice)}
-      <div class="notice notice-warn" role="status">Changing the endpoint, auth mode, issuer, scopes, OAuth profile, header name, or OAuth URLs revokes the existing credential grant. Changing the endpoint or auth mode also clears the tool catalog.</div>
+      <div class="notice notice-warn" role="status">Renaming is safe. Changing the endpoint, auth mode, issuer, scopes, OAuth profile, header name, or OAuth URLs resets the saved credential grant (and endpoint or auth mode changes clear the tool catalog).</div>
       <section class="card card-stack">
-        <form method="post" action="/setup/integrations/${encodedId}/edit" class="stack-form">
+        <form method="post" action="/setup/integrations/${encodedId}/edit" class="stack-form mode-scoped-form">
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-          <label class="field">
-            <span>Connection name</span>
-            <input type="text" name="name" value="${escapeHtml(draft.name ?? connection.name)}" maxlength="120" required />
-          </label>
-          <label class="field">
-            <span>HTTPS MCP endpoint URL</span>
-            <input type="url" name="endpoint_url" value="${escapeHtml(draft.endpointUrl ?? connection.endpointUrl)}" required />
-          </label>
-          <label class="field">
-            <span>Authentication mode</span>
-            <select name="auth_mode">
-              <option value="auto"${selectedAuth === "auto" ? " selected" : ""}>Auto-detect</option>
-              <option value="none"${selectedAuth === "none" ? " selected" : ""}>None</option>
-              <option value="token"${selectedAuth === "token" ? " selected" : ""}>Token / API key</option>
-              <option value="oauth"${selectedAuth === "oauth" ? " selected" : ""}>OAuth 2.0</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>OAuth profile (for OAuth / Auto)</span>
-            <select name="oauth_profile_id">
-              <option value="">None (automatic or manual)</option>
-              ${profileOptions}
-            </select>
-          </label>
-          <label class="field">
-            <span>Requested scopes (space-separated)</span>
-            <input type="text" name="scopes" value="${escapeHtml(draft.scopes ?? connection.scopes.join(" "))}" />
-          </label>
-          <label class="field">
-            <span>Custom auth header name (for Token mode)</span>
-            <input type="text" name="custom_header_name" value="${escapeHtml(draft.customHeaderName ?? connection.customHeaderName ?? "")}" placeholder="Leave blank for Authorization: Bearer" />
-          </label>
-          <details class="advanced-details"${(draft.issuer ?? connection.issuer ?? "") || (draft.authorizationUrl ?? connection.authorizationUrl ?? "") || (draft.tokenUrl ?? connection.tokenUrl ?? "") ? " open" : ""}>
-            <summary>Advanced OAuth settings</summary>
-            <div class="stack-form">
-              <label class="field">
-                <span>Authorization issuer URL</span>
-                <input type="url" name="issuer" value="${escapeHtml(draft.issuer ?? connection.issuer ?? "")}" />
-              </label>
-              <label class="field">
-                <span>Authorization URL override</span>
-                <input type="url" name="authorization_url" value="${escapeHtml(draft.authorizationUrl ?? connection.authorizationUrl ?? "")}" />
-              </label>
-              <label class="field">
-                <span>Token URL override</span>
-                <input type="url" name="token_url" value="${escapeHtml(draft.tokenUrl ?? connection.tokenUrl ?? "")}" />
-              </label>
-            </div>
-          </details>
+          <div class="form-section form-section-first">
+            <h2 class="form-section-title">Connection</h2>
+            <label class="field">
+              <span>Connection name</span>
+              <input type="text" name="name" value="${escapeHtml(draft.name ?? connection.name)}" maxlength="120" required />
+            </label>
+            <label class="field">
+              <span>HTTPS MCP endpoint URL</span>
+              <input type="url" name="endpoint_url" value="${escapeHtml(draft.endpointUrl ?? connection.endpointUrl)}" required />
+            </label>
+          </div>
+          <div class="form-section">
+            <fieldset class="field">
+              <legend class="form-section-title">Authentication mode</legend>
+              <div class="auth-mode-grid">
+                ${renderAuthModeRadio("auto", selectedAuth, "Auto-detect", "Probe tools and discover OAuth metadata automatically.")}
+                ${renderAuthModeRadio("none", selectedAuth, "None", "Connect without credentials to a public MCP server.")}
+                ${renderAuthModeRadio("token", selectedAuth, "Token / API key", "Send a bearer token or validated custom auth header.")}
+                ${renderAuthModeRadio("oauth", selectedAuth, "OAuth 2.0", "Discover metadata or use a reusable OAuth profile.")}
+              </div>
+            </fieldset>
+          </div>
+          <div class="form-section only-token">
+            <h2 class="form-section-title">Token settings</h2>
+            <label class="field">
+              <span>Custom auth header name</span>
+              <input type="text" name="custom_header_name" value="${escapeHtml(draft.customHeaderName ?? connection.customHeaderName ?? "")}" placeholder="Leave blank for Authorization: Bearer" />
+            </label>
+          </div>
+          <div class="form-section only-oauth">
+            <h2 class="form-section-title">OAuth settings</h2>
+            <label class="field">
+              <span>OAuth profile</span>
+              <select name="oauth_profile_id">
+                <option value="">None (automatic or manual)</option>
+                ${profileOptions}
+              </select>
+            </label>
+            <label class="field">
+              <span>Requested scopes (space-separated)</span>
+              <input type="text" name="scopes" value="${escapeHtml(draft.scopes ?? connection.scopes.join(" "))}" placeholder="Leave blank to use discovered scopes" />
+            </label>
+            <details class="advanced-details"${openAdvanced ? " open" : ""}>
+              <summary>Advanced OAuth settings</summary>
+              <div class="stack-form">
+                <label class="field">
+                  <span>Authorization issuer URL</span>
+                  <input type="url" name="issuer" value="${escapeHtml(draft.issuer ?? connection.issuer ?? "")}" />
+                </label>
+                <label class="field">
+                  <span>Authorization URL override</span>
+                  <input type="url" name="authorization_url" value="${escapeHtml(draft.authorizationUrl ?? connection.authorizationUrl ?? "")}" />
+                </label>
+                <label class="field">
+                  <span>Token URL override</span>
+                  <input type="url" name="token_url" value="${escapeHtml(draft.tokenUrl ?? connection.tokenUrl ?? "")}" />
+                </label>
+              </div>
+            </details>
+          </div>
           <div class="button-row">
             <button type="submit" class="btn btn-primary">Save changes</button>
             <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Cancel</a>
@@ -1393,12 +1481,20 @@ export function renderOAuthProfilesListHtml(input: {
       <div class="page-header">
         <div>
           <h1>OAuth profiles</h1>
-          <p class="subtitle">Reusable client credentials bound to an issuer. Each connection retains its own authorization grant and scopes.</p>
+          <p class="subtitle">Saved OAuth clients (ID &amp; secret) bound to an issuer. Each connection retains its own authorization grant and scopes.</p>
         </div>
         <a href="/setup/integrations/profiles/new" class="btn btn-primary btn-sm">+ New OAuth profile</a>
       </div>
       ${renderNotice(input.notice)}
-      <section class="card card-full">${renderCallbackUrlBox(input.callbackUrl)}</section>
+      <details class="meta-details">
+        <summary>
+          <span class="meta-details-label"><strong>Harness OAuth callback URL</strong></span>
+          <span class="meta-details-toggle">Show</span>
+        </summary>
+        <div class="meta-details-body">
+          ${renderCallbackUrlBox(input.callbackUrl)}
+        </div>
+      </details>
       ${input.profiles.length === 0 ? emptyHtml : `<div class="profile-list">${listHtml}</div>`}
     `,
   });
@@ -1411,6 +1507,7 @@ export function renderOAuthProfileFormHtml(input: {
   mode: "create" | "edit";
   profile?: OAuthProfileView;
   dependentCount?: number;
+  dependentConnections?: Array<{ id: string; name: string }>;
   callbackUrl: string | null;
   draft?: { name?: string; issuer?: string; clientId?: string };
   notice?: IntegrationNotice;
@@ -1422,9 +1519,22 @@ export function renderOAuthProfileFormHtml(input: {
   const heading = isEdit ? `Edit ${input.profile!.name}` : "New OAuth profile";
   const submitLabel = isEdit ? "Save profile" : "Create profile";
 
+  const dependentCount = input.dependentCount ?? input.dependentConnections?.length ?? 0;
+  const dependentLinksHtml =
+    isEdit && input.dependentConnections && input.dependentConnections.length > 0
+      ? `<ul class="inline-list">${input.dependentConnections
+          .map((conn) => `<li><a href="/setup/integrations/${encodeURIComponent(conn.id)}">${escapeHtml(conn.name)}</a></li>`)
+          .join("")}</ul>`
+      : "";
+
   const warningHtml = isEdit
-    ? `<div class="notice notice-warn" role="status">Changing the issuer, client ID, or client secret atomically revokes active grants on ${(input.dependentCount ?? 0) === 1 ? "1 dependent connection" : `${input.dependentCount ?? 0} dependent connections`}.</div>`
+    ? `<div class="notice notice-warn" role="status">Changing the issuer, client ID, or client secret atomically revokes active grants on ${dependentCount === 1 ? "1 dependent connection" : `${dependentCount} dependent connections`}.</div>`
     : "";
+
+  const usedByHtml =
+    isEdit && dependentLinksHtml
+      ? `<div class="field"><span>Used by</span>${dependentLinksHtml}</div>`
+      : "";
 
   const currentCredsHtml = isEdit
     ? `<div class="meta">Saved client ID: <span class="mono">${escapeHtml(input.profile!.clientIdMasked)}</span> · ${input.profile!.hasClientSecret ? "Secret saved" : "No client secret saved"}</div>`
@@ -1476,6 +1586,7 @@ export function renderOAuthProfileFormHtml(input: {
       <section class="card card-full card-stack">
         ${renderCallbackUrlBox(input.callbackUrl)}
         ${currentCredsHtml}
+        ${usedByHtml}
         <form method="post" action="${action}" class="stack-form">
           <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
           <label class="field">
