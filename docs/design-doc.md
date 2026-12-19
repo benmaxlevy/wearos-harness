@@ -250,7 +250,7 @@ worker/
 ## 4. Part 2: Wear OS App (`wear-app/`)
 
 * **Targets:** `minSdk = 30`, `targetSdk = 34`, `compileSdk = 35` · Kotlin + Jetpack Compose for Wear OS · OkHttp · WorkManager · Room (`wearos_harness.db`, **version 4**) · Android Keystore encrypted device credential storage (`KeystoreDeviceCredentialStore`).
-* **Configuration:** Only `WORKER_BASE_URL` in gitignored root `local.properties` (copied from `local.properties.example`). Never embed API keys in the APK.
+* **Configuration:** Only `WORKER_BASE_URL` in gitignored `wear-app/local.properties` (copied from `wear-app/local.properties.example`). Never embed API keys in the APK.
 
 ### 4.1 Room Schema (`wearos_harness.db`, version `4`)
 * **`pending_captures` (`PendingCaptureEntity`):**
@@ -284,7 +284,7 @@ The endpoint editor accepts input through the system keyboard, validates a base 
 
 * **Automated local suite (zero live external calls):**
   * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked `fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
-  * `wear-app/`: `:wear-app:testDebugUnitTest :wear-app:assembleDebug` (JUnit + MockWebServer).
+  * `wear-app/`: `./gradlew testDebugUnitTest assembleDebug` (JUnit + MockWebServer).
 * **Separate manual live checks:** live Google Tasks/Calendar MCP, live non-Google HTTPS MCP server, deployed Worker egress check, and physical Galaxy Watch Ultra verification. See [Section 7.5](#75-pending-manual-live-checks).
 
 ---

@@ -49,10 +49,12 @@ This applies migrations `0001_setup_auth.sql` through `0008_gemini_token_usage.s
 
 ### 3. Open the Android Project in Android Studio
 
-1. Open the **repository root** (`wearos-harness`), **not** the `wear-app/` subfolder.
-2. In **Settings (`Ctrl+Alt+S`) → Build, Execution, Deployment → Build Tools → Gradle**, set **Gradle JDK** to a JDK between **Java 1.8 and 22** (e.g., **JDK 21** — Gradle 8.9 does not run on Java 25).
-3. Copy [`local.properties.example`](local.properties.example) to `local.properties` at the repo root and include your Android SDK path and `WORKER_BASE_URL` (see Option A or Option B below).
+1. Open the **`wear-app/`** directory as a standalone Android Studio project.
+2. In **Settings (`Ctrl+Alt+S`) → Build, Execution, Deployment → Build Tools → Gradle**, set **Gradle JDK** to a JDK between **Java 17 and 22** (e.g., **JDK 21** — Gradle 8.9 does not run on Java 25).
+3. Copy [`wear-app/local.properties.example`](wear-app/local.properties.example) to `wear-app/local.properties` and include your Android SDK path and `WORKER_BASE_URL` (see Option A or Option B below).
 4. Run **File → Sync Project with Gradle Files**.
+
+If upgrading an existing checkout, move your previous root `local.properties` into `wear-app/` to preserve your SDK path and endpoint.
 
 ---
 
@@ -72,7 +74,7 @@ This applies migrations `0001_setup_auth.sql` through `0008_gemini_token_usage.s
      ```
      *(The debug port on the main **Wireless debugging** screen differs from the pairing port.)*
 3. **Configure `WORKER_BASE_URL` for a physical watch:**
-   - Set `WORKER_BASE_URL=http://localhost:8787` in root `local.properties`, re-sync Gradle, and forward port `8787`:
+   - Set `WORKER_BASE_URL=http://localhost:8787` in `wear-app/local.properties`, re-sync Gradle, and forward port `8787`:
      ```bash
      adb reverse tcp:8787 tcp:8787
      ```
@@ -96,20 +98,19 @@ adb devices -l
 adb reverse tcp:8787 tcp:8787
 adb reverse --list
 
-# 4. Ensure root local.properties points at your Linux SDK and localhost Worker
+# 4. Ensure wear-app/local.properties points at your Linux SDK and localhost Worker
 #    sdk.dir=/home/<USER>/Android/Sdk
 #    WORKER_BASE_URL=http://localhost:8787
 
-# 5. Build, install, and launch the app (requires JDK 1.8–22, e.g. JDK 21)
-#    (If `gradlew` isn't executable, use `sh gradlew` or `chmod +x gradlew`;
-#     if `gradle-wrapper.jar` is missing, run `gradle` 8.9 instead of `./gradlew`.)
-./gradlew :wear-app:installDebug
+# 5. Build, install, and launch the app (requires JDK 17–22, e.g. JDK 21)
+cd wear-app
+./gradlew installDebug
 adb shell am start -n com.wearosharness/.ui.CaptureActivity
 ```
 
-- If you already built the APK with `./gradlew :wear-app:assembleDebug`, install it directly with:
+- If you already built the APK with `./gradlew assembleDebug`, install it directly from `wear-app/` with:
   ```bash
-  adb install -r wear-app/build/outputs/apk/debug/wear-app-debug.apk
+  adb install -r build/outputs/apk/debug/wear-app-debug.apk
   ```
 - Because `adb reverse` tunnels over the ADB connection itself, you do not need to open port `8787` in your Linux firewall (e.g. `ufw`).
 - Remove the port forward later with `adb reverse --remove tcp:8787` (or `adb reverse --remove-all`).
@@ -118,7 +119,7 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
 
 1. Open **Device Manager** → **+** → **Create Virtual Device** → **Wear OS** → **Wear OS Large Round**.
 2. Download and select a **Wear OS** system image (for example, **API 34 / Wear OS 5**, x86_64).
-3. Set `WORKER_BASE_URL=http://10.0.2.2:8787` in root `local.properties` (this is also the default in `local.properties.example`).
+3. Set `WORKER_BASE_URL=http://10.0.2.2:8787` in `wear-app/local.properties` (this is also the default in `local.properties.example`).
 
 ---
 
@@ -153,6 +154,6 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
   ```
 - **Wear OS App (JUnit + MockWebServer):**
   ```bash
-  ./gradlew :wear-app:testDebugUnitTest :wear-app:assembleDebug
+  cd wear-app
+  ./gradlew testDebugUnitTest assembleDebug
   ```
-  *(If `gradle-wrapper.jar` is unavailable locally, invoke Gradle 8.9 directly or run from Android Studio with JDK 21.)*

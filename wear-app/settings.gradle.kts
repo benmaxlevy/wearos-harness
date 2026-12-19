@@ -14,5 +14,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "wearos-harness"
-include(":wear-app")
+rootProject.name = "wear-app"

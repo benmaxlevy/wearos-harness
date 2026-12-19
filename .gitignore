@@ -6,6 +6,7 @@ worker/.dev.vars.*
 !worker/.dev.vars.example
 local.properties
 .gradle/
+.kotlin/
 build/
 wear-app/build/
 .idea/
