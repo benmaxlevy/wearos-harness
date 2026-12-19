@@ -52,18 +52,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.offset
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.LinkOff
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
@@ -481,7 +471,7 @@ private fun CaptureScreenContent(
             onBack = if (state.conversationId != null) onHistory else onHistoryBack,
             headerTitle = "History",
             subtitle = "Check your connection",
-            icon = Icons.Rounded.LinkOff,
+            icon = WearIcons.LinkOff,
             iconTint = WearPalette.Warning,
         )
         is CaptureState.ConversationUnavailable -> HistoryMessage(
@@ -489,7 +479,7 @@ private fun CaptureScreenContent(
             action = "Back to list",
             onAction = onHistory,
             onBack = onHistory,
-            icon = Icons.Rounded.History,
+            icon = WearIcons.History,
             iconTint = WearPalette.TextSecondary,
             showHeaderBack = false,
         )
@@ -571,7 +561,7 @@ private fun ReadyScreen(
         spacing = (4 * scale).dp,
     ) {
         WearCircleButton(
-            icon = Icons.Filled.Mic,
+            icon = WearIcons.Mic,
             contentDescription = "Tap to speak",
             onClick = onStartRecording,
             size = (64 * scale).dp,
@@ -591,7 +581,7 @@ private fun ReadyScreen(
                 text = if (state.isSyncingQueued) "Sending…" else "Retry queued (${state.pendingCount})",
                 onClick = onRetryQueued,
                 enabled = !state.isSyncingQueued,
-                icon = if (state.isSyncingQueued) null else Icons.Rounded.Sync,
+                icon = if (state.isSyncingQueued) null else WearIcons.Sync,
                 contentColor = if (state.isSyncingQueued) null else WearPalette.Warning,
                 leadingContent = if (state.isSyncingQueued) {
                     {
@@ -620,7 +610,7 @@ private fun ReadyScreen(
             WearPillButton(
                 text = "Reconnect (${state.pausedAuthCount})",
                 onClick = onOpenPausedReconnect,
-                icon = Icons.Rounded.Link,
+                icon = WearIcons.Link,
                 modifier = Modifier.widthIn(min = (124 * scale).dp),
             )
         }
@@ -628,7 +618,7 @@ private fun ReadyScreen(
         WearPillButton(
             text = "History",
             onClick = onHistory,
-            icon = Icons.Rounded.History,
+            icon = WearIcons.History,
             showUnreadDot = state.hasUnread,
             contentDescriptionOverride = if (state.hasUnread) "History, unread answers" else "History",
             modifier = Modifier.widthIn(min = (124 * scale).dp),
@@ -798,7 +788,7 @@ private fun RecordingScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Mic,
+                    imageVector = WearIcons.Mic,
                     contentDescription = "Recording",
                     tint = WearPalette.TextPrimary,
                     modifier = Modifier.size((29 * scale).dp),
@@ -940,7 +930,7 @@ private fun AnswerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                Icons.Rounded.Language,
+                                WearIcons.Language,
                                 contentDescription = "Web search used",
                                 modifier = Modifier.size((14 * scale).dp),
                                 tint = WearPalette.Primary,
@@ -1064,7 +1054,7 @@ private fun AnswerScreen(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.Language,
+                            WearIcons.Language,
                             contentDescription = "Web search used",
                             modifier = Modifier.size((18 * scale).dp),
                             tint = WearPalette.Primary,
@@ -1083,7 +1073,7 @@ private fun AnswerScreen(
             }
         }
         WearCircleButton(
-            icon = Icons.Filled.Mic,
+            icon = WearIcons.Mic,
             contentDescription = "Follow-up",
             onClick = onMic,
             size = (54 * scale).dp,
@@ -1226,7 +1216,7 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
             onBack = onBack,
             headerTitle = "History",
             subtitle = "Ask your first question",
-            actionIcon = Icons.Filled.Mic,
+            actionIcon = WearIcons.Mic,
         )
         return
     }
@@ -1276,7 +1266,7 @@ private fun HistoryScreen(state: CaptureState.HistoryList, onBack: () -> Unit, o
                             )
                         }
                         Icon(
-                            Icons.Rounded.ChevronRight,
+                            WearIcons.ChevronRight,
                             contentDescription = "Open conversation",
                             tint = WearPalette.TextSecondary,
                         )
@@ -1495,7 +1485,7 @@ private fun QueuedOfflineScreen(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.LinkOff,
+                imageVector = WearIcons.LinkOff,
                 contentDescription = "Saved offline",
                 tint = WearPalette.Warning,
                 modifier = Modifier.size((26 * scale).dp),
@@ -1582,7 +1572,7 @@ private fun ReconnectIntegrationScreen(
             modifier = Modifier.size((40 * scale).dp).background(WearPalette.Surface, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Link, contentDescription = "Reconnect ${state.providerName}", tint = WearPalette.Warning, modifier = Modifier.size((20 * scale).dp))
+            Icon(WearIcons.Link, contentDescription = "Reconnect ${state.providerName}", tint = WearPalette.Warning, modifier = Modifier.size((20 * scale).dp))
         }
         Text(
             text = "Reconnect ${state.providerName}",
@@ -1741,7 +1731,7 @@ private fun NoIntegrationsScreen(state: CaptureState.NoIntegrations, onClose: ()
             modifier = Modifier.size((42 * scale).dp).background(WearPalette.Surface, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Link, contentDescription = "Integrations", tint = WearPalette.Warning, modifier = Modifier.size((22 * scale).dp))
+            Icon(WearIcons.Link, contentDescription = "Integrations", tint = WearPalette.Warning, modifier = Modifier.size((22 * scale).dp))
         }
         Text("No integrations", fontSize = (18 * scale).sp, fontWeight = FontWeight.Medium, color = WearPalette.TextPrimary, textAlign = TextAlign.Center)
         Text(
@@ -1770,7 +1760,7 @@ private fun ReconnectGoogleScreen(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.Link,
+                imageVector = WearIcons.Link,
                 contentDescription = "Reconnect Google",
                 tint = WearPalette.Warning,
                 modifier = Modifier.size((22 * scale).dp),
