@@ -1102,3 +1102,46 @@ Use the existing voice recording interaction for general questions, personal-dat
     - Startup 35 ms haptic buzz does not falsely trip `SPEAKING`.
     - 2 s pause auto-sends; 4 s silence auto-cancels; brief mid-sentence pause resumes cleanly.
     - Manual tap-to-send, Cancel, and relaunch-to-stop immediately override auto-send with no leaked audio files or open `AudioRecord`.
+
+---
+
+## Wave 15 — Lazy MCP Tool Loading and Gemini Token Usage
+
+Implement on `feat/context-optimization` using Luna subagents and the review/feedback loop in `docs/agent-workflow.md`. The current five-turn execution budget and 25-second deadline take precedence over the historical three-turn limit. All provider requests in tests use mocks.
+
+### `WKR-032` — Lazy MCP Tool Loading
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-029`, `WKR-030`
+- **Scope:** `worker/src/agent.ts`, `worker/src/tools.ts`, `worker/src/integrations/schema.ts`, `worker/src/types/`, relevant Worker tests and shared test fixtures.
+- **Summary:** Give Gemini a compact, integration-agnostic tool catalog and expose full typed function declarations only after it selects tools with a local `load_tools` function.
+- **Implementation Details:**
+  1. Continue building the existing user-scoped, validated dynamic catalog from D1. Create compact prompt entries grouped by connection, each with the existing stable function name, a bounded one-line description (approximately 100 characters), and permission/read-only hints. Treat external descriptions as untrusted data.
+  2. Declare `load_tools` with a required array of stable function names. Initially expose only this function when eligible tools exist, plus optional Google Search. Validate arguments and resolve names against the current catalog. Return loaded names or a bounded error; add the matching original Gemini declarations to subsequent requests. No provider-specific cases or extra MCP requests.
+  3. Keep loaded tools for the capture. Allow selection of multiple tools and later discovery. Calls to MCP tools must have been exposed on that request. Reject malformed or unexposed calls before dispatching any fresh mutations. Preserve existing typed validation, permissions, live catalog checks, Search behavior, and MCP execution summaries.
+  4. Allow at most two discovery turns in addition to the existing five execution/final turns, with the original 25-second deadline. Handle exhaustion without claiming success for discovery alone.
+  5. Use existing Gemini turn journals and function-response IDs to reconstruct discovery and preserve invocation step keys across approval/retry. Support existing journals from before lazy loading; replay previously completed invocations safely while enforcing current permissions for new calls. Never record discovery as an MCP action or request approval for discovery.
+- **Acceptance Criteria:**
+  - [ ] With any arbitrary enabled MCP server, the first Gemini request contains only compact metadata and the loader declaration, with no remote function schemas. With no eligible tools, omit the loader.
+  - [ ] Requested declarations appear on the next turn; unrelated schemas never appear. Unknown, malformed, denied, or unavailable selections cannot execute MCP actions.
+  - [ ] General answers need one model request. Multi-tool selection batches in one discovery turn. Dependent lookups, mixed integrations, audio, and Search continue working.
+  - [ ] Retry and local/server approval replay reconstruct loaded tools without extra model calls or duplicate writes, including legacy in-progress captures and catalog changes.
+  - [ ] Discovery is bounded, no-op discovery cannot produce false success, and the deadline remains enforced.
+  - [ ] Worker typecheck and full mocked suite pass; tests assert initial request shape and selected schemas.
+
+### `WKR-033` — Persist Gemini Token Usage per Capture
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-032`
+- **Scope:** `worker/migrations/0008_gemini_token_usage.sql`, `worker/src/agent.ts`, `worker/src/types/gemini.ts`, relevant Worker tests and migration/reset fixtures.
+- **Summary:** Track actual Gemini prompt and total token counts per user and capture in D1.
+- **Implementation Details:**
+  1. Add a small durable table keyed by `(user_id, client_capture_id)`, with `user_id` referencing users, and integer `prompt_tokens` and `total_tokens` counters. Use an atomic additive upsert for each freshly received Gemini response with valid usage metadata. Store no request content or credentials.
+  2. Extend the existing Gemini response type for optional `usageMetadata.promptTokenCount` and `usageMetadata.totalTokenCount`. Accumulate actual reported counts across discovery, tool and final-answer turns, including responses issued before approvals or terminal errors. A freshly regenerated model response counts as another actual request; journal replay performs no increment.
+  3. Missing or invalid token fields must not invent usage. Keep unrelated captures and accounts isolated. Preserve normal capture behavior when metadata is absent.
+- **Acceptance Criteria:**
+  - [ ] Migration applies to existing D1 data; prior captures remain readable. Usage survives temporary capture-state expiration and is removed with the owning user.
+  - [ ] Counts match the sum of reported usage across multiple real model responses, including discovery.
+  - [ ] Cached Gemini responses, approval continuation, and cached capture responses do not double-count. Newly issued responses are counted.
+  - [ ] Missing metadata is tolerated; counts are isolated by capture and user.
+  - [ ] Worker typecheck and full mocked suite pass.
