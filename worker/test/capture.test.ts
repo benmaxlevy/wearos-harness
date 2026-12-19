@@ -11,6 +11,7 @@ import {
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
 import { McpExecutionError } from "../src/integrations/dispatcher";
+import { UpstreamError } from "../src/utils/http";
 import { createMockD1 } from "./helpers/mockD1";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
@@ -187,6 +188,35 @@ it("classifies generic reads, errors, and confirmed writes accurately", async ()
     confirmed_action_count: 1,
     outcome: "completed",
   });
+});
+it("returns a distinct rate limit error and retains partial writes on replay", async () => {
+  vi.mocked(runCaptureAgent).mockRejectedValueOnce(new UpstreamError(429, "gemini"));
+  const limited = await post();
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toMatchObject({
+    error: "ai_rate_limited", display_summary: "AI rate limit reached",
+  });
+
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "hello", actions: [], display_summary: "", display_subtitle: "",
+    failure: new UpstreamError(429, "gemini"),
+    mcpActions: [{
+      invocationId: "inv-rate", connectionId: "conn-1", connectionName: "Remote",
+      toolName: "write", isReadOnly: false, isError: false, summary: "Write confirmed",
+      truncated: false, undoAvailable: false,
+    }],
+  });
+  const partial = await post();
+  expect(partial.status).toBe(429);
+  const result = await partial.json();
+  expect(result).toMatchObject({
+    error: "ai_rate_limited", outcome: "partial", confirmed_action_count: 1,
+    display_summary: "Some changes completed", display_subtitle: "AI rate limit reached",
+  });
+  const replay = await post();
+  expect(replay.status).toBe(429);
+  expect(await replay.json()).toEqual(result);
+  expect(runCaptureAgent).toHaveBeenCalledTimes(2);
 });
 it("keeps a partial capture awaiting connection authorization resumable under its original ID", async () => {
   const summary = { invocationId: "inv-1", connectionId: "conn-1", connectionName: "Remote", toolName: "write", isReadOnly: false, isError: false, summary: "Write confirmed", truncated: false, undoAvailable: false as const };

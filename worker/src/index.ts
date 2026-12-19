@@ -82,7 +82,8 @@ const displayErrors = {
   approval_unavailable: "Confirmation needed",
   google_policy_block: "Blocked by provider policy",
   write_outcome_unknown: "Check integration before retrying",
-  upstream_error: "Upstream error",
+  upstream_error: "Service unavailable",
+  ai_rate_limited: "AI rate limit reached",
   answer_unavailable: "Could not finish answer",
   search_replay_unavailable: "Search result expired",
   search_mixed_unavailable: "Try search and action separately",
@@ -115,6 +116,9 @@ function errorResponse(error: unknown): ApiErrorResponse {
       ...(error.toolName ? { tool_name: error.toolName } : {}),
     };
   }
+  if (error instanceof UpstreamError && error.service === "gemini" && error.status === 429) {
+    return { error: "ai_rate_limited", display_summary: displayErrors.ai_rate_limited };
+  }
   const code =
     error instanceof UpstreamError &&
     (error.service === "search_replay_unavailable" ||
@@ -126,7 +130,8 @@ function errorResponse(error: unknown): ApiErrorResponse {
   return { error: code, display_summary: displayErrors[code] };
 }
 
-function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 410 | 502 {
+function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 410 | 429 | 502 {
+  if (code === "ai_rate_limited") return 429;
   if (code === "invalid_arguments") return 400;
   if (code === "legacy_integration_removed") return 410;
   if (
@@ -176,6 +181,7 @@ function savedCaptureResponse(
     row.response_status === 403 ||
     row.response_status === 409 ||
     row.response_status === 410 ||
+    row.response_status === 429 ||
     row.response_status === 502
       ? row.response_status
       : prior.error
@@ -594,7 +600,9 @@ app.post("/v1/capture", async (c) => {
         ...(failure.tool_name ? { tool_name: failure.tool_name } : {}),
       }),
       display_summary: formatDisplaySummary(displaySummary),
-      display_subtitle: formatDisplaySubtitle(result.display_subtitle),
+      display_subtitle: formatDisplaySubtitle(
+        outcome === "partial" ? failure?.display_summary ?? "Integration error" : result.display_subtitle,
+      ),
     };
     const response: CaptureResponse = {
       ...persistedResponse,

@@ -772,7 +772,7 @@ class CaptureController(
 
             is QueueSyncOutcome.RetryLater -> {
                 enqueueBackgroundSync()
-                _state.value = CaptureState.QueuedOffline(uuidProvider())
+                _state.value = CaptureState.QueuedOffline(uuidProvider(), formatQueueSyncError(sync.message))
                 _state.value
             }
         }
@@ -961,7 +961,11 @@ class CaptureController(
                     val message = response.displaySummary.ifBlank { "Integration error" }
                     queueManager.markPermanentFailure(clientCaptureId, audioFilePath, message)
                     lastPendingCount = queueManager.pendingCountForActiveUser()
-                    _state.value = CaptureState.Error(message)
+                    val connection = response.mcpActions.firstOrNull { it.isError }?.connectionName
+                    _state.value = CaptureState.Error(
+                        message,
+                        detail = connection?.takeIf { it.isNotBlank() }?.let { "Affected service: $it" },
+                    )
                     return _state.value
                 } else {
                     queueManager.markUploaded(clientCaptureId, audioFilePath)
@@ -1085,7 +1089,8 @@ class CaptureController(
                 lastPendingCount = queueManager.pendingCountForActiveUser()
                 val partial = outcome.partialCapture
                 val hasPartialWrites = partial != null && (
-                    partial.actions.isNotEmpty() || partial.mcpActions.any { !it.isReadOnly && !it.isError }
+                    (partial.confirmedActionCount ?: 0) > 0 ||
+                        partial.actions.isNotEmpty() || partial.mcpActions.any { !it.isReadOnly && !it.isError }
                     )
                 val isGenericDenial = outcome.errorCode == "approval_denied" && (
                     outcome.connectionName != null ||
@@ -1116,7 +1121,8 @@ class CaptureController(
                     CaptureState.Confirmed(
                         partial.captureId,
                         "Some changes completed",
-                        outcome.displaySummary,
+                        if (outcome.errorCode == "ai_rate_limited") "AI rate limit reached"
+                        else partial.displaySubtitle.ifBlank { outcome.displaySummary },
                         "partial",
                         partial.confirmedActionCount,
                         partial.mcpActions,
@@ -1124,13 +1130,16 @@ class CaptureController(
                         clientCaptureId,
                     )
                 } else {
-                    CaptureState.Error(outcome.displaySummary)
+                    CaptureState.Error(
+                        outcome.displaySummary,
+                        detail = captureErrorDetail(outcome.errorCode, outcome.connectionName),
+                    )
                 }
             }
 
             is CaptureApiOutcome.RetryableError -> {
                 enqueueBackgroundSync()
-                _state.value = CaptureState.QueuedOffline(clientCaptureId)
+                _state.value = CaptureState.QueuedOffline(clientCaptureId, formatQueueSyncError(outcome.message))
             }
         }
         return _state.value
@@ -1167,6 +1176,13 @@ class CaptureController(
 internal fun formatQueueSyncError(message: String): String {
     val normalized = message.lowercase()
     return when {
+        normalized == "ai rate limit reached" -> "AI rate limit reached"
+        normalized.contains("rate limit") -> "Rate limit reached"
+        normalized == "integration unavailable" -> "Integration unavailable"
+        normalized == "tool unavailable" -> "Tool unavailable"
+        normalized == "could not finish answer" -> "Could not finish answer"
+        normalized == "service unavailable" || normalized == "server unavailable" ||
+            normalized == "upstream error" || normalized.startsWith("server error") -> "Service unavailable"
         normalized.contains("unable to resolve host") ||
             normalized.contains("unknownhost") ||
             normalized.contains("offline") ||

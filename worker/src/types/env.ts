@@ -48,6 +48,7 @@ export type ErrorCode =
   | "undo_unavailable"
   | "legacy_integration_removed"
   | "upstream_error"
+  | "ai_rate_limited"
   | "not_found";
 export type ApiErrorResponse = {
   error: ErrorCode;

@@ -226,3 +226,11 @@ fun formatConfirmedSubtitle(state: CaptureState.Confirmed): String? = when {
     state.mcpActions.isNotEmpty() -> formatActionLine(state.mcpActions.first())
     else -> null
 }
+
+internal fun captureErrorDetail(errorCode: String, connectionName: String?): String? = when (errorCode) {
+    "ai_rate_limited", "upstream_error", "answer_unavailable" -> "Try again shortly."
+    "connection_unavailable", "tool_unavailable", "request_rejected", "invalid_arguments" ->
+        connectionName?.takeIf { it.isNotBlank() }?.let { "Affected service: $it" }
+    "connection_disabled", "tool_denied" -> "Check permissions in browser setup."
+    else -> null
+}

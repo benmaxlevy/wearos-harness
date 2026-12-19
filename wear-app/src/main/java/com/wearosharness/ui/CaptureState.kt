@@ -105,6 +105,7 @@ sealed interface CaptureState {
 
     data class QueuedOffline(
         val clientCaptureId: String,
+        val reason: String? = null,
     ) : CaptureState
 
     data class ReconnectIntegration(
@@ -119,5 +120,6 @@ sealed interface CaptureState {
     data class Error(
         val message: String,
         val canRetryLink: Boolean = false,
+        val detail: String? = null,
     ) : CaptureState
 }

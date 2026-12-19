@@ -633,6 +633,7 @@ private fun CaptureScreenContent(
         is CaptureState.NoIntegrations -> NoIntegrationsScreen(state, onClose)
 
         is CaptureState.QueuedOffline -> QueuedOfflineScreen(
+            state = state,
             onAutoFinish = onClose,
             onVibrate = onVibrate,
         )
@@ -1398,6 +1399,7 @@ private fun ConfirmedScreen(
     BackHandler(onBack = onClose)
     val breakdown = analyzeConfirmedActions(state.actions, state.mcpActions)
     val isMultiple = breakdown.isMultiple
+    val isPartial = state.outcome == "partial"
     val scale = rememberWatchScale()
     val hapticKey = state.clientCaptureId.ifBlank { state.captureId }
     val scroll = androidx.compose.runtime.key(hapticKey) { rememberScrollState() }
@@ -1405,7 +1407,7 @@ private fun ConfirmedScreen(
     val focus = remember { FocusRequester() }
     LaunchedEffect(hapticKey) {
         if (shouldVibrate) {
-            onVibrate(longArrayOf(0, 35, 60, 35))
+            onVibrate(if (isPartial) longArrayOf(0, 40, 50, 40, 50, 40) else longArrayOf(0, 35, 60, 35))
             onHapticPlayed()
         }
         focus.requestFocus()
@@ -1432,19 +1434,20 @@ private fun ConfirmedScreen(
             Box(
                 modifier = Modifier
                     .size(((if (isMultiple) 40 else 44) * scale).dp)
-                    .background(WearPalette.SuccessSurface, CircleShape),
+                    .background(if (isPartial) WearPalette.Surface else WearPalette.SuccessSurface, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    Icons.Filled.Check,
-                    contentDescription = "Confirmed",
-                    tint = WearPalette.Success,
+                    if (isPartial) Icons.Filled.Close else Icons.Filled.Check,
+                    contentDescription = if (isPartial) "Partially completed" else "Confirmed",
+                    tint = if (isPartial) WearPalette.Warning else WearPalette.Success,
                     modifier = Modifier.size(((if (isMultiple) 22 else 24) * scale).dp),
                 )
             }
-            if (isMultiple) {
+            if (isPartial || isMultiple) {
                 Text(
-                    text = "${state.confirmedActionCount ?: breakdown.totalConfirmedCount} actions completed",
+                    text = if (isPartial) "Some changes completed"
+                    else "${state.confirmedActionCount ?: breakdown.totalConfirmedCount} actions completed",
                     fontSize = (17 * scale).sp,
                     fontWeight = FontWeight.Medium,
                     color = WearPalette.TextPrimary,
@@ -1463,6 +1466,14 @@ private fun ConfirmedScreen(
                         formatActionLine(action),
                         fontSize = (13 * scale).sp,
                         color = WearPalette.Success,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                if (isPartial) {
+                    Text(
+                        state.displaySubtitle.ifBlank { "Could not finish request" },
+                        fontSize = (13 * scale).sp,
+                        color = WearPalette.Warning,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -1520,12 +1531,13 @@ private fun ConfirmedScreen(
 
 @Composable
 private fun QueuedOfflineScreen(
+    state: CaptureState.QueuedOffline,
     onAutoFinish: () -> Unit,
     onVibrate: (LongArray) -> Unit,
 ) {
-    LaunchedEffect(Unit) {
+    LaunchedEffect(state) {
         onVibrate(longArrayOf(0, 45))
-        delay(2_000L)
+        delay(if (state.reason == null) 2_000L else 4_000L)
         onAutoFinish()
     }
     val scale = rememberWatchScale()
@@ -1538,20 +1550,21 @@ private fun QueuedOfflineScreen(
         ) {
             Icon(
                 imageVector = WearIcons.LinkOff,
-                contentDescription = "Saved offline",
+                contentDescription = "Capture queued",
                 tint = WearPalette.Warning,
                 modifier = Modifier.size((26 * scale).dp),
             )
         }
         Text(
-            text = "Saved offline",
+            text = state.reason ?: "Saved offline",
             fontSize = (19 * scale).sp,
             fontWeight = FontWeight.Medium,
             color = WearPalette.TextPrimary,
             textAlign = TextAlign.Center,
         )
         Text(
-            text = "Will send when connected",
+            text = if (state.reason == null || state.reason == "Still offline") "Will send when connected"
+            else "Saved. Will retry automatically.",
             fontSize = (13 * scale).sp,
             color = WearPalette.TextSecondary,
             textAlign = TextAlign.Center,
@@ -1766,6 +1779,14 @@ private fun ErrorScreen(
             color = WearPalette.TextPrimary,
             textAlign = TextAlign.Center,
         )
+        state.detail?.let {
+            Text(
+                text = it,
+                fontSize = (13 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
         Spacer(modifier = Modifier.height((4 * scale).dp))
         if (state.canRetryLink) {
             WearPillButton(

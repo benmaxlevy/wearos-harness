@@ -133,7 +133,7 @@ class QueuedRetryFlowTest {
         assertEquals(1, server.requestCount)
         assertEquals(1, result.pendingCount)
         assertFalse(result.isSyncingQueued)
-        assertEquals("Can’t reach server", result.queueSyncError)
+        assertEquals("Service unavailable", result.queueSyncError)
     }
 
     @Test
@@ -297,7 +297,7 @@ class QueuedRetryFlowTest {
         val done = controller.state.value as CaptureState.Ready
         assertFalse(done.isSyncingQueued)
         assertEquals(1, done.pendingCount)
-        assertEquals("Can’t reach server", done.queueSyncError)
+        assertEquals("Service unavailable", done.queueSyncError)
     }
 
     @Test
@@ -504,6 +504,9 @@ class QueuedRetryFlowTest {
         assertEquals("Still offline", formatQueueSyncError("java.net.UnknownHostException: host"))
         assertEquals("Still offline", formatQueueSyncError("Device is offline"))
         assertEquals("Still offline", formatQueueSyncError("Network error"))
+        assertEquals("AI rate limit reached", formatQueueSyncError("AI rate limit reached"))
+        assertEquals("Service unavailable", formatQueueSyncError("Service unavailable"))
+        assertEquals("Integration unavailable", formatQueueSyncError("Integration unavailable"))
         assertEquals("Timed out", formatQueueSyncError("Read timed out"))
         assertEquals("Timed out", formatQueueSyncError("timeout"))
         assertEquals("Can’t reach server", formatQueueSyncError("HTTP 503 Service Unavailable"))

@@ -73,6 +73,18 @@ class WorkerApiClientContractTest {
         assertEquals("User declined", denied.message)
     }
 
+    @Test fun distinguishesRateLimitsFromPartialWrites() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":"ai_rate_limited","display_summary":"AI rate limit reached"}"""))
+        val queued = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-1") as CaptureApiOutcome.RetryableError
+        assertEquals("AI rate limit reached", queued.message)
+
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":"ai_rate_limited","display_summary":"Some changes completed","display_subtitle":"AI rate limit reached","capture_id":"cap-partial","outcome":"partial","confirmed_action_count":1}"""))
+        val partial = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-1") as CaptureApiOutcome.PermanentError
+        assertEquals("ai_rate_limited", partial.errorCode)
+        assertEquals(1, partial.partialCapture?.confirmedActionCount)
+        assertEquals("AI rate limit reached", partial.partialCapture?.displaySubtitle)
+    }
+
     @Test fun parsesLegacyResponseAndConversationGenericMetadata() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap-legacy","client_capture_id":"client-legacy","transcript":"Buy milk",

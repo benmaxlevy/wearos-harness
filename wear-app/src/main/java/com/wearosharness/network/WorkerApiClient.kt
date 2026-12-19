@@ -417,7 +417,9 @@ class WorkerApiClient(
                             )
                         } else {
                             CaptureApiOutcome.RetryableError(
-                                json?.optString("display_summary").nonBlankOr("Server error (${response.code})"),
+                                json?.optString("display_summary").nonBlankOr(
+                                    if (response.code == 429) "Rate limit reached" else "Server error (${response.code})",
+                                ),
                             )
                         }
                     }
