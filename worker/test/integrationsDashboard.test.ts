@@ -562,7 +562,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     const secretRefresh = "oauth-rt-secret-88888";
     const manualClientSecret = "google-client-secret-66666";
 
-    let toolsMode: "ok" | "step_up" | "down" = "ok";
+    let toolsMode: "ok" | "step_up" | "invalid_token" | "down" = "ok";
     let dcrSupported = true;
     let cimdSupported = false;
     let lastRevokedBody = "";
@@ -596,6 +596,12 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
           const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
           if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
           if (rpc.method === "tools/list") {
+            if (toolsMode === "invalid_token") {
+              return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { cacheScope: "public", resultType: "complete", tools: [] } }, {
+                status: 401,
+                headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' },
+              });
+            }
             return modernToolsListResponse(rpc.id, [
               { name: "list_calendar", description: "Lists events", inputSchema: { type: "object" } },
             ]);
@@ -704,6 +710,20 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(cbStepUpHtml).toContain("Additional scopes required");
     expect(cbStepUpHtml).toContain("tools.admin");
     expect(cbStepUpHtml).not.toContain(secretAccess);
+
+    toolsMode = "invalid_token";
+    const startInvalid = await req(
+      `/setup/integrations/${dcrConn.id}/oauth`,
+      formBody({ csrf_token: user.csrf, client_mode: "auto", scopes: "tools.read" }),
+      user.jar,
+    );
+    const invalidState = new URL(startInvalid.headers.get("Location")!).searchParams.get("state")!;
+    const cbInvalid = await req(`/setup/integrations/oauth/callback?code=invalid&state=${encodeURIComponent(invalidState)}`, {}, user.jar);
+    const invalidHtml = await cbInvalid.text();
+    expect(invalidHtml).toContain("Authorization required");
+    expect(invalidHtml).toContain("HTTP 401, invalid_token");
+    expect(invalidHtml).not.toContain("Additional scopes required");
+    expect(invalidHtml).not.toContain("resultType");
 
     // 3. Authorized, discovery unverified (500 on tools/list)
     toolsMode = "down";

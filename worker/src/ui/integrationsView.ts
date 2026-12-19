@@ -903,21 +903,23 @@ export function renderConsentOutcomeHtml(input: {
 
   if (outcome.kind === "authorization_required") {
     const encodedId = encodeURIComponent(outcome.connection.id);
+    const needsScopes = outcome.requiredScopes.length > 0;
+    const heading = needsScopes ? "Additional scopes required" : "Authorization required";
     return renderPageShell({
-      title: `Additional scopes required · ${outcome.connection.name} · Wear OS Capture`,
+      title: `${heading} · ${outcome.connection.name} · Wear OS Capture`,
       nav: input.nav,
       narrow: true,
       body: `
         <section class="card card-stack">
           <div class="outcome-icon outcome-warn" aria-hidden="true">!</div>
           <div>
-            <h1>Additional scopes required</h1>
-            <p class="subtitle">${escapeHtml(outcome.connection.name)} authorized, but tool discovery needs more permissions.</p>
+            <h1>${heading}</h1>
+            <p class="subtitle">${escapeHtml(outcome.connection.name)} ${needsScopes ? "authorized, but tool discovery needs more permissions." : "completed OAuth, but the server rejected authorization during tool discovery."}</p>
           </div>
           <div class="notice notice-warn" role="status">${escapeHtml(outcome.message)}</div>
           ${outcome.requiredScopes.length > 0 ? `<div><p class="meta">Requested scopes:</p>${renderScopeChips(outcome.requiredScopes)}</div>` : ""}
           <div class="button-row">
-            <a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">Authorize required scopes</a>
+            <a href="/setup/integrations/${encodedId}/oauth" class="btn btn-primary">${needsScopes ? "Authorize required scopes" : "Authorize again"}</a>
             <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Connection details</a>
             <a href="/setup/integrations" class="btn btn-ghost">Back to integrations</a>
           </div>

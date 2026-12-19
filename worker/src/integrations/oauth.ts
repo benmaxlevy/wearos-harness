@@ -701,6 +701,15 @@ export async function discoverAndSaveCatalog(input: {
         requiredScopes: [],
       };
     }
+    if (challenge?.error === "invalid_token") {
+      return {
+        ok: false,
+        code: "authorization_required",
+        message: `The MCP server rejected the access token (HTTP ${challenge.status}, invalid_token). Check the OAuth client configuration and authorize again.`,
+        status: challenge.status,
+        requiredScopes: [],
+      };
+    }
     if (error instanceof McpClientError) {
       return {
         ok: false,
