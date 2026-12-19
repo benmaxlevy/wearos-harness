@@ -461,6 +461,17 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     expect(refSiblingConv.ok).toBe(false);
     if (!refSiblingConv.ok) expect(refSiblingConv.failure.reason).toBe("unsupported_combinator");
     expect(validateMcpArguments(refSiblingSchema, { n: 5 }).ok).toBe(false);
+    // Annotation siblings like readOnly/deprecated alongside $ref (used by Google Tasks MCP) are accepted.
+    const refAnnotationSchema = {
+      type: "object",
+      $defs: { attachment: { type: "object", properties: { url: { type: "string" } } } },
+      properties: {
+        source: { $ref: "#/$defs/attachment", description: "Output only", readOnly: true },
+        legacy: { $ref: "#/$defs/attachment", deprecated: true },
+      },
+    };
+    expect(convertMcpInputSchemaToGemini(refAnnotationSchema).ok).toBe(true);
+    expect(validateMcpArguments(refAnnotationSchema, { source: { url: "https://example.com" } }).ok).toBe(true);
     // Nullable enum alignment across conversion and validation.
     for (const enumSchema of [
       { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b", null] } } },

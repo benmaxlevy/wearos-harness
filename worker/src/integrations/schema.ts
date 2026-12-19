@@ -47,7 +47,7 @@ const UNSUPPORTED_COMBINATORS = [
   "propertyNames",
 ] as const;
 
-const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable"]);
+const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable", "readOnly", "deprecated"]);
 
 const SENSITIVE_KEY_PATTERN =
   /(^|_)(token|secret|password|passwd|pwd|api_?key|access_?key|private_?key|client_?secret|authorization|auth_?header|auth_?token|cookie|set_?cookie|credential|credentials|bearer|ssn|cvv|card_?number)(_|$)/i;
