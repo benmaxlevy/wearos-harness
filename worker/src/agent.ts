@@ -275,7 +275,6 @@ export async function runCaptureAgent(
             "empty_transcript",
             "no_integrations",
           ].includes(status) ||
-          (status === "no_integrations" && allDeclarations.length > 0) ||
           typeof parsed.transcript !== "string" ||
           typeof parsed.display_summary !== "string" ||
           typeof parsed.display_subtitle !== "string" ||
@@ -285,10 +284,7 @@ export async function runCaptureAgent(
             captureId: fallbackCaptureId,
             turn,
             finishReason,
-            reason:
-              status === "no_integrations" && allDeclarations.length > 0
-                ? "no_integrations_with_declarations"
-                : "invalid_response_shape",
+            reason: "invalid_response_shape",
             status: typeof status === "string" ? status : typeof status,
             declaredTools: allDeclarations.length,
             hasTranscript: typeof parsed.transcript === "string",

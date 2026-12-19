@@ -165,20 +165,20 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(result.actions).toEqual([]);
   });
 
-  it("reports an integration-required request with no enabled tools and rejects it when tools exist", async () => {
+  it("reports an integration-required request with no matching tools whether or not other tools exist", async () => {
     const bareUser = `usr_bare_${seq}`;
     await ensureTestUser(db, bareUser);
     createRoutingFetch([reply({ text: JSON.stringify({ status: "no_integrations", transcript: "Add a task", display_summary: "No integrations", display_subtitle: "" }) })]);
     expect(await runCaptureAgent(env, bareUser, input)).toMatchObject({ status: "no_integrations", actions: [] });
 
-    createRoutingFetch([reply({ text: JSON.stringify({ status: "no_integrations", transcript: "Add a task", display_summary: "No integrations", display_subtitle: "" }) })]);
-    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ status: 502, service: "gemini" });
+    createRoutingFetch([reply({ text: JSON.stringify({ status: "no_integrations", transcript: "Check the weather", display_summary: "No weather integration", display_subtitle: "" }) })]);
+    expect(await runCaptureAgent(env, userId, input)).toMatchObject({ status: "no_integrations", actions: [] });
   });
 
   it("does not journal invalid Gemini responses so retries can recover", async () => {
     const { journal, store } = makeMemoryJournal();
     createRoutingFetch([
-      reply({ text: JSON.stringify({ status: "no_integrations", transcript: "q", display_summary: "None", display_subtitle: "" }) }),
+      reply({ text: JSON.stringify({ status: "unknown_status", transcript: "q", display_summary: "None", display_subtitle: "" }) }),
     ]);
     await expect(runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-bad-${seq}` }, journal)).rejects.toMatchObject({ status: 502, service: "gemini" });
     expect(store.has("gemini-0")).toBe(false);
