@@ -868,3 +868,95 @@ Use the existing voice recording interaction for general questions, personal-dat
   - [x] Manual tap-to-send, Cancel, and relaunch-to-stop immediately override auto-send/cancel.
   - [x] Figma `Wear OS` page updated (`30:58`, `30:68`, `30:79`, `30:91`).
   - [x] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes (63/63 unit tests passed).
+
+---
+
+## Wave 13 — Pure Dynamic MCP, D1-Only State & Conversational Undo
+
+### `DES-002` — Update Figma for Reply-First Results (No One-Tap Undo)
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Target:** Existing Figma file [Wear OS Harness — Voice Assistant](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO) (`Wear OS` page `0:1` and `Dashboard` page `14:43`).
+- **Summary:** Update watch result and history screens to remove one-tap Undo buttons, partial/mixed Undo indicators, and `"Cannot undo"` labels, elevating **Reply** so users can conversationally ask to undo (`"undo that"`). Remove `"· Cannot be undone"` copy on Dashboard history views if shown.
+- **Acceptance Criteria:**
+  - [ ] Watch result frames on the `Wear OS` page (`0:1`) reflect clean action/answer/history states without one-tap Undo buttons or `"Cannot undo"` / `"Undo unavailable"` badges, and keep **Reply** prominent.
+  - [ ] Obsolete Undo-only states (e.g. Partial Undo, Undo-in-progress) are marked deprecated or removed cleanly without leaving broken layouts.
+  - [ ] Dashboard history frame(s) on `14:43` (if showing action rows) omit `"· Cannot be undone"`.
+  - [ ] All updated frames pass screenshot visual inspection (no clipped text, no overlap, matching existing design language).
+
+### `WKR-029` — Remove Google Adapter & Move to Pure Dynamic MCP
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Scope:** `worker/src/agent.ts`, `worker/src/tools.ts`, `worker/src/sinks/*` (delete), `worker/src/integrations/dispatcher.ts`, `worker/src/integrations/schema.ts` (verify/adjust only if Google MCP schemas need it), `worker/src/mcp.ts`, `worker/src/ui/historyView.ts`, `worker/src/types/*`, related tests.
+- **Summary:** Drop the hardcoded Google Tasks/Calendar adapter, `suppressedRemoteTools`, `cache:gtasks:mcp:lists:*`, `Available task lists: [...]` prompt injection, and dead `ApprovalRequired`/`GoogleActionError` classes. Run all enabled user integrations (including Google Tasks & Calendar) directly through the dynamic MCP tool catalog and dispatcher.
+- **Implementation Details:**
+  1. Replace `resolveGoogleAdapterConnections()` in `agent.ts` with `listEnabledCatalogToolsForUser(env.DB, userId)` directly so all enabled remote tools (including `list_task_lists`) are exposed to Gemini.
+  2. Delete `worker/src/sinks/googleAdapter.ts`, `worker/src/sinks/googleTasks.ts`, `worker/src/sinks/googleCalendar.ts`, and `TOOL_DECLARATIONS` / adapter-only prompt rules in `worker/src/tools.ts`.
+  3. Simplify `buildSystemPrompt()` to generic MCP + recording-time/timezone anchoring rules (preserving `recordedAt` / `timezone` / local wall time for delayed watch uploads) with no hardcoded Google routing, no adapter parameter names, and no injected task-list array.
+  4. Raise `runCaptureAgent`'s bounded turn cap from `3` to `5` (still bounded by `AGENT_TIME_BUDGET_MS = 25_000`) so multi-step discovery (`list_task_lists` → `list_tasks` → `update_task` → final JSON) finishes reliably.
+  5. Remove `executeAdapterMcpTool`, `replayExistingAdapterInvocation`, `REMOVED_KEEP_TOOLS`, `ADAPTER_TOOL_SERVICE`, `TaskUpdateInterrupted`, and dead `ApprovalRequired` / `GoogleActionError` classes and branches.
+  6. Remove the `" · Cannot be undone"` suffix from `worker/src/ui/historyView.ts`.
+  7. Keep `actions: []` and `mcp_actions: [...]` on capture responses for clean backward compatibility with existing watch/history shapes (or omit obsolete Undo count fields cleanly).
+- **Acceptance Criteria:**
+  - [ ] No files remain under `worker/src/sinks/` and zero references to `cache:gtasks:mcp:lists:*`, `TOOL_DECLARATIONS`, `ApprovalRequired`, or `GoogleActionError` remain in `worker/src/`.
+  - [ ] Google Tasks/Calendar MCP connections are discovered and invoked purely through `buildDynamicToolCatalog()` + `dispatchDynamicMcpTool()`, including `list_task_lists`.
+  - [ ] Agent loop supports up to 5 turns within the 25 s deadline.
+  - [ ] `npm run typecheck && npm test` passes in `worker/`.
+
+### `WKR-030` — Remove One-Tap Undo & Migrate All Capture State to D1 (Drop `PIPELINE_KV`)
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-029`
+- **Scope:** `worker/migrations/0007_capture_workflow.sql`, `worker/src/db.ts`, `worker/src/index.ts`, `worker/src/agent.ts`, `worker/src/history-routes.ts`, `worker/src/oidc.ts`, `worker/src/mcp.ts`, `worker/src/undo.ts` (delete), `worker/src/types/env.ts`, `worker/src/types/capture.ts`, `worker/src/types/history.ts`, `worker/wrangler.toml`, `worker/test/*` (delete `mockKv.ts`, `undo*.test.ts`, `e2e/legacyUndo.e2e.test.ts`, `legacyCaptureMigration.test.ts`, `sinks/*.test.ts`).
+- **Summary:** Remove `DELETE /v1/capture/:capture_id` and all KV-backed Undo/fallback/journal/cache state. Persist capture idempotency, in-flight claims, non-replayable search guards, and Gemini turn memos in D1 (`0007_capture_workflow.sql`), use D1 `conversation_turns` exclusively for follow-up context, replace KV JWKS caching with direct `fetch()` (or tiny per-isolate in-memory TTL cache), and remove the `PIPELINE_KV` binding entirely.
+- **Implementation Details:**
+  1. Add `worker/migrations/0007_capture_workflow.sql`:
+     - `capture_state`: `(user_id, client_capture_id)` PK, `capture_id`, `fingerprint`, `search_nonreplayable`, `response_json`, `response_status`, `created_at`, `expires_at` (with `idx_capture_state_expires_at`).
+     - `capture_journal_steps`: `(user_id, client_capture_id, step_key)` PK, `value_json`, `expires_at` (FK cascading to `capture_state` or `users`, with `idx_capture_steps_expires_at`).
+  2. Add strongly consistent D1 helpers in `worker/src/db.ts` (using `primaryD1()`), including atomic capture claim (`INSERT ... ON CONFLICT DO NOTHING`), `search_nonreplayable` marker, step memo get/put, and `response_json` save (plus opportunistic pruning of expired rows).
+  3. Update `POST /v1/capture`:
+     - Make `DB: D1Database` required on `Env` (remove `if (c.env.DB)` fallbacks on capture/auth routes where safe).
+     - Remove `context:` KV reads/writes — use D1 `getHistoryContext()` exclusively.
+     - Check D1 `getSavedHistoryResponse()` and `capture_state.response_json` for idempotent replay; persist `response_json` on `capture_state` only for non-history completions (`no_changes`, 0-action failures, mid-execution `threadDeleted`) and never persist grounded `search_suggestions_html`.
+     - Replace KV `approval-<id>` check with D1 `mcp_execution_invocations` (handling consumed/denied approval IDs accurately so replays return the right error rather than a false 404).
+     - Replace `inFlight` Set reliance with D1-aware claim guard (still keeping fast isolate-local guard if helpful).
+     - Remove `DELETE /v1/capture/:capture_id`, `worker/src/undo.ts`, and `getUndoProgress()` calls in `history-routes.ts`.
+  4. Update `worker/src/oidc.ts`: remove `env.PIPELINE_KV` JWKS cache; keep RS256 verification using Google's certs endpoint (with optional tiny module-level in-memory TTL cache of 5m).
+  5. Remove `[[kv_namespaces]]` (`PIPELINE_KV`) from `worker/wrangler.toml`, remove `PIPELINE_KV` from `worker/src/types/env.ts`, remove `worker/src/mcp.ts` (if empty after dropping `Journal`, `ApprovalRequired`, `GoogleActionError`), and delete `worker/test/helpers/mockKv.ts`.
+- **Acceptance Criteria:**
+  - [ ] Zero references to `PIPELINE_KV`, `KVNamespace`, or `mockKv` remain in `worker/`.
+  - [ ] `DELETE /v1/capture/:capture_id` is removed (returns 404).
+  - [ ] Follow-up context comes exclusively from D1 `conversation_turns`; deleted threads return 404 with no KV fallback.
+  - [ ] Idempotent replay works from D1 for history turns, grounded search metadata (without `search_suggestions_html`), `no_changes`, 0-action failures, and mid-execution deleted threads.
+  - [ ] Grounded turns still mark `search_nonreplayable` in D1 and never regenerate writes on retry.
+  - [ ] Local Miniflare D1 applies migrations `0001`–`0007` cleanly and `npm run typecheck && npm test` passes in `worker/`.
+
+### `WEAR-012` — Remove One-Tap Undo UI & Make Reply Primary on Watch
+
+- **Status:** `DONE` (manual watch verification pending)
+- **Depends on:** `DES-002`, `WKR-030`
+- **Scope:** `wear-app/src/main/java/com/wearosharness/network/WorkerApiClient.kt`, `ui/CaptureState.kt`, `ui/CaptureController.kt`, `ui/CaptureDisplayHelpers.kt`, `ui/CaptureActivity.kt`, `res/values/strings.xml`, `wear-app/src/test/*`.
+- **Summary:** Remove one-tap Undo networking, states, buttons, mixed/partial Undo hints, and `"Cannot undo"` labels from the Wear OS app, keeping **Reply** easy to reach on action, answer, and history-turn screens so users can say `"undo that"`.
+- **Implementation Details:**
+  1. Remove `undoCapture`, `UndoApiOutcome`, and Undo-only DTO fields/parsers from `WorkerApiClient.kt`.
+  2. Remove `Undoing`, `Undone`, `PartialUndo` (and Undo flags/banners/error fields) from `CaptureState.kt`, `CaptureController.kt`, and `CaptureDisplayHelpers.kt`.
+  3. Update `CaptureActivity.kt` result and history-turn screens to match the updated `DES-002` Figma frames: remove Undo buttons and `"Cannot undo"` / `"Undo unavailable"` noise, keep **Reply** prominent.
+  4. Preserve recording, auto-send, relaunch-to-stop, approval/declined, reconnect, offline retry, pairing, and history flows.
+  5. Update `TestFakes.kt` and unit tests; remove Undo-only tests.
+- **Acceptance Criteria:**
+  - [ ] Zero references to `undoCapture`, `UndoApiOutcome`, `PartialUndo`, `Undoing`, or `Undone` remain in `wear-app/src/`.
+  - [ ] Action, answer, and history-turn screens display results cleanly with a prominent **Reply** control for conversational follow-ups.
+  - [ ] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes.
+
+### `WKR-031` — Docs & End-to-End Verification for Wave 13
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-029`, `WKR-030`, `WEAR-012`
+- **Scope:** `README.md`, `docs/design-doc.md`, `docs/agent-workflow.md`, `docs/tickets.md`.
+- **Summary:** Update architecture, deployment, and runbook docs to reflect pure dynamic MCP, D1-only storage (`0001`–`0007`, no `PIPELINE_KV`), and conversational Undo. Run full Worker and Wear verification suites and record results.
+- **Acceptance Criteria:**
+  - [ ] Docs no longer instruct creating/binding `PIPELINE_KV`, deploying Google adapters, or using `DELETE /v1/capture/:capture_id`.
+  - [ ] Full Worker (`npm run typecheck && npm test`) and Wear (`:wear-app:testDebugUnitTest :wear-app:assembleDebug`) checks pass on `fix/google-kv-cleanup`.
+  - [ ] All Wave 13 tickets marked `DONE` (with separate note for manual live watch / Google MCP checks).

@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { executeAdapterMcpTool } from "../src/integrations/dispatcher";
+import { dispatchDynamicMcpTool } from "../src/integrations/dispatcher";
+import { listEnabledCatalogToolsForUser } from "../src/integrations/registry";
+import { buildDynamicToolCatalog } from "../src/integrations/schema";
 import type { Env } from "../src/types/env";
 import { createMockD1 } from "./helpers/mockD1";
 import { ensureTestUser, seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoogleConnections";
 import { mockFetch } from "./helpers/mockFetch";
-import { mockKv } from "./helpers/mockKv";
 import { mockMcp } from "./helpers/mockMcp";
 
 const endpoint = "https://tasksmcp.googleapis.com/mcp/v1";
@@ -26,7 +27,6 @@ async function testSetup() {
   const userId = `mcp_user_${seq}`;
   await ensureTestUser(db, userId);
   const env: Env = {
-    PIPELINE_KV: mockKv(),
     DB: db,
     GEMINI_MODEL: "test",
     GEMINI_API_KEY: "key",
@@ -34,20 +34,26 @@ async function testSetup() {
     GOOGLE_CLIENT_SECRET: "csecret",
     INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
   };
-  const seeded = await seedGoogleMcpConnection({
+  await seedGoogleMcpConnection({
     db,
     env,
     userId,
     service: "tasks",
     accessToken: "per-user",
   });
-  return { env, userId, connectionId: seeded.connection.id };
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const findBinding = (toolName: string) => {
+    const binding = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
+    if (!binding) throw new Error(`Missing binding for ${toolName}`);
+    return binding;
+  };
+  return { env, userId, findBinding };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("executes adapter calls over generic SDK SSE responses using the user connection token", async () => {
-  const { env, userId, connectionId } = await testSetup();
+it("executes dynamic MCP calls over generic SDK SSE responses using the user connection token", async () => {
+  const { env, userId, findBinding } = await testSetup();
   const mock = mockFetch([
     {
       method: "POST",
@@ -94,59 +100,52 @@ it("executes adapter calls over generic SDK SSE responses using the user connect
     },
   ]);
 
-  const res = await executeAdapterMcpTool<{ tasks: unknown[] }>({
+  const res = await dispatchDynamicMcpTool({
     env,
     userId,
-    connectionId,
     clientCaptureId: "cap-sse",
-    stepKey: "step-0:list_tasks",
-    toolName: "list_tasks",
+    stepKey: "tool-0-0",
+    binding: findBinding("list_tasks"),
     args: {},
-    isReadOnly: true,
   });
-  expect(res.value).toEqual({ tasks: [] });
+  expect(res.summary.isError).toBe(false);
+  expect(res.response.result).toBe('{"tasks":[]}');
   mock.assertCalls(2);
 });
 
 it.each([
-  [{ error: { code: -32021, message: "Elicitation capability required" } }, "approval_unavailable"],
-  [{ error: { code: -32602, message: "Invalid params" } }, "request_rejected"],
-  [{ result: { resultType: "complete", content: [], isError: true, _meta: { "google.com/error": { details: [{ reason: "AdminPolicyBlock" }] } } } }, "google_policy_block"],
-  [{ result: { resultType: "complete", content: [{ type: "text", text: "Invalid task" }], isError: true } }, "request_rejected"],
-])("surfaces JSON-RPC and tool-level errors via generic SDK without replaying the write", async (payload, code) => {
-  const { env, userId, connectionId } = await testSetup();
+  [{ error: { code: -32021, message: "Elicitation capability required" } }, "approval_unavailable", true],
+  [{ error: { code: -32602, message: "Invalid params" } }, "request_rejected", true],
+  [{ result: { resultType: "complete", content: [], isError: true, _meta: { "google.com/error": { details: [{ reason: "AdminPolicyBlock" }] } } } }, "google_policy_block", true],
+  [{ result: { resultType: "complete", content: [{ type: "text", text: "Invalid task" }], isError: true } }, null, false],
+])("surfaces JSON-RPC and tool-level errors via generic SDK without replaying the write", async (payload, code, throws) => {
+  const { env, userId, findBinding } = await testSetup();
   const mock = mockFetch([
     mockMcp("tasks", ({ id }) => Response.json({ jsonrpc: "2.0", id, ...payload })),
   ]);
-  await expect(
-    executeAdapterMcpTool({
+  const invoke = () =>
+    dispatchDynamicMcpTool({
       env,
       userId,
-      connectionId,
       clientCaptureId: `cap-err-${seq}`,
-      stepKey: "step-0:delete_task",
-      toolName: "delete_task",
+      stepKey: "tool-0-0",
+      binding: findBinding("delete_task"),
       args: { taskId: "task" },
-      isReadOnly: false,
-    }),
-  ).rejects.toMatchObject({ code });
-  await expect(
-    executeAdapterMcpTool({
-      env,
-      userId,
-      connectionId,
-      clientCaptureId: `cap-err-${seq}`,
-      stepKey: "step-0:delete_task",
-      toolName: "delete_task",
-      args: { taskId: "task" },
-      isReadOnly: false,
-    }),
-  ).rejects.toMatchObject({ code });
+    });
+  if (throws) {
+    await expect(invoke()).rejects.toMatchObject({ code });
+    await expect(invoke()).rejects.toMatchObject({ code });
+  } else {
+    const first = await invoke();
+    expect(first.summary.isError).toBe(true);
+    const second = await invoke();
+    expect(second.summary.isError).toBe(true);
+  }
   mock.assertCalls(2);
 });
 
 it("rejects redirects without following them via safe outbound fetch", async () => {
-  const { env, userId, connectionId } = await testSetup();
+  const { env, userId, findBinding } = await testSetup();
   const mock = mockFetch([
     {
       method: "POST",
@@ -158,15 +157,13 @@ it("rejects redirects without following them via safe outbound fetch", async () 
     },
   ]);
   await expect(
-    executeAdapterMcpTool({
+    dispatchDynamicMcpTool({
       env,
       userId,
-      connectionId,
       clientCaptureId: "cap-redir",
-      stepKey: "step-0:list_tasks",
-      toolName: "list_tasks",
+      stepKey: "tool-0-0",
+      binding: findBinding("list_tasks"),
       args: {},
-      isReadOnly: true,
     }),
   ).rejects.toMatchObject({ code: "connection_unavailable" });
   mock.assertCalls(1);

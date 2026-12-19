@@ -11,9 +11,9 @@ import type {
 import { fetchJson, UpstreamError } from "./utils/http";
 
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
-const JWKS_CACHE_KEY = "cache:google:oidc:jwks";
-const JWKS_CACHE_TTL_SECONDS = 300;
+const JWKS_CACHE_TTL_MS = 300_000;
 const VALID_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+let cachedJwks: { value: GoogleJwksResponse; expiresAt: number } | null = null;
 
 /** Error thrown when an OIDC ID token fails structural, cryptographic, or claim verification. */
 export class OidcVerificationError extends Error {
@@ -67,22 +67,17 @@ function findMatchingJwk(jwks: GoogleJwksResponse | null, kid: string): GoogleJw
   );
 }
 
-async function resolveSigningJwk(env: Env, kid: string): Promise<GoogleJwk> {
-  const cached = env.PIPELINE_KV
-    ? await env.PIPELINE_KV.get<GoogleJwksResponse>(JWKS_CACHE_KEY, "json")
-    : null;
-  const cachedKey = findMatchingJwk(cached, kid);
-  if (cachedKey) return cachedKey;
+async function resolveSigningJwk(kid: string): Promise<GoogleJwk> {
+  if (cachedJwks && cachedJwks.expiresAt > Date.now()) {
+    const cachedKey = findMatchingJwk(cachedJwks.value, kid);
+    if (cachedKey) return cachedKey;
+  }
 
   const fresh = await fetchJson<GoogleJwksResponse>(GOOGLE_JWKS_URL, undefined, "google_oidc");
   if (!fresh || !Array.isArray(fresh.keys)) {
     throw new UpstreamError(502, "google_oidc");
   }
-  if (env.PIPELINE_KV) {
-    await env.PIPELINE_KV.put(JWKS_CACHE_KEY, JSON.stringify(fresh), {
-      expirationTtl: JWKS_CACHE_TTL_SECONDS,
-    });
-  }
+  cachedJwks = { value: fresh, expiresAt: Date.now() + JWKS_CACHE_TTL_MS };
   const freshKey = findMatchingJwk(fresh, kid);
   if (!freshKey) {
     throw new OidcVerificationError(400, "Unrecognized ID token signing key");
@@ -149,7 +144,7 @@ export async function verifyGoogleIdToken(
     throw new OidcVerificationError(400, "Unsupported ID token algorithm or missing key ID");
   }
 
-  const jwk = await resolveSigningJwk(env, header.kid);
+  const jwk = await resolveSigningJwk(header.kid);
   let cryptoKey: CryptoKey;
   try {
     cryptoKey = await crypto.subtle.importKey(

@@ -5,7 +5,6 @@ import { saveHistoryTurn } from "../src/history";
 import type { Env } from "../src/types/env";
 import { createMockD1 } from "./helpers/mockD1";
 import { ensureTestUser } from "./helpers/mockGoogleConnections";
-import { mockKv } from "./helpers/mockKv";
 
 let db: D1Database;
 let dispose: () => Promise<void>;
@@ -13,7 +12,7 @@ let dispose: () => Promise<void>;
 beforeAll(async () => { ({ db, dispose } = await createMockD1()); });
 afterAll(async () => { await dispose?.(); });
 
-it("replays an action-only generic MCP result from durable history after the KV response is gone", async () => {
+it("replays an action-only generic MCP result from durable history in D1", async () => {
   const userId = "generic_history_user";
   const token = "generic_history_watch";
   const captureId = "550e8400-e29b-41d4-a716-446655440099";
@@ -34,7 +33,7 @@ it("replays an action-only generic MCP result from durable history after the KV 
     userId, clientCaptureId: captureId, question: transcript, createdAt: "2026-12-15T22:33:00Z",
     actions: [], fingerprint, responseJson: JSON.stringify(response),
   });
-  const env = { PIPELINE_KV: mockKv(), DB: db } as Env;
+  const env = { DB: db } as Env;
   const retry = await app.request("/v1/capture", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Idempotency-Key": captureId },
@@ -42,5 +41,4 @@ it("replays an action-only generic MCP result from durable history after the KV 
   }, env);
   expect(retry.status).toBe(200);
   expect(await retry.json()).toEqual(response);
-  expect(await env.PIPELINE_KV.get(`idem:${userId}:${captureId}`)).toBeNull();
 });

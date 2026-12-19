@@ -13,8 +13,7 @@ import {
 } from "../src/integrations/registry";
 import type { Env } from "../src/types/env";
 import type { IntegrationCryptoEnv } from "../src/types/integrations";
-import { createMockD1 } from "./helpers/mockD1";
-import { mockKv } from "./helpers/mockKv";
+import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 import { createMockOidcSigner } from "./helpers/mockOidc";
 
 const ORIGIN = "https://harness.example.com";
@@ -121,7 +120,6 @@ function modernToolsListResponse(
 }
 
 describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
-  let kv: KVNamespace;
   let db: D1Database;
   let disposeD1: () => Promise<void>;
   let env: Env;
@@ -130,6 +128,9 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
 
   beforeAll(async () => {
     signer = await createMockOidcSigner("kid-wkr024");
+    const d1 = await createMockD1();
+    db = d1.db;
+    disposeD1 = d1.dispose;
   });
 
   beforeEach(async () => {
@@ -139,13 +140,9 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
         a.length === b.length && a.every((v, i) => v === b[i]),
     });
 
-    kv = mockKv();
-    const d1 = await createMockD1();
-    db = d1.db;
-    disposeD1 = d1.dispose;
+    await resetMockD1(db);
 
     env = {
-      PIPELINE_KV: kv,
       DB: db,
       GEMINI_MODEL: "gemini-3.5-flash-lite",
       GOOGLE_SIGNIN_REDIRECT_URI: `${ORIGIN}/setup/callback`,
@@ -166,11 +163,11 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    await disposeD1();
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     vi.restoreAllMocks();
+    await disposeD1();
   });
 
   async function req(

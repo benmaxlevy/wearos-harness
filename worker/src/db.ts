@@ -1,4 +1,5 @@
 
+import type { CaptureStateRow } from "./types/capture";
 import type {
   DeviceAuthRow,
   DeviceRow,
@@ -387,4 +388,198 @@ export async function revokeDeviceForUser(
     .bind(input.nowIso, input.deviceId, input.userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
+}
+
+/** Atomically claims a capture row and lease (or takes over an expired lease) after pruning expired entries. */
+export async function claimCaptureState(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    captureId: string;
+    fingerprint: string;
+    leaseToken: string;
+    leaseUntil: string;
+    nowIso: string;
+    expiresAt: string;
+  },
+): Promise<{ row: CaptureStateRow; claimed: boolean }> {
+  await db.batch([
+    db.prepare("DELETE FROM capture_journal_steps WHERE expires_at <= ?").bind(input.nowIso),
+    db.prepare("DELETE FROM capture_state WHERE expires_at <= ?").bind(input.nowIso),
+    db
+      .prepare(
+        `INSERT INTO capture_state (
+           user_id, client_capture_id, capture_id, fingerprint,
+           search_nonreplayable, search_block_json, response_json, response_status,
+           in_flight_until, lease_token, created_at, expires_at
+         )
+         VALUES (?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)
+         ON CONFLICT(user_id, client_capture_id) DO UPDATE SET
+           in_flight_until = excluded.in_flight_until,
+           lease_token = excluded.lease_token,
+           expires_at = MAX(capture_state.expires_at, excluded.expires_at)
+         WHERE capture_state.fingerprint = excluded.fingerprint
+           AND capture_state.response_json IS NULL
+           AND (capture_state.in_flight_until IS NULL OR capture_state.in_flight_until <= ?)`,
+      )
+      .bind(
+        input.userId,
+        input.clientCaptureId,
+        input.captureId,
+        input.fingerprint,
+        input.leaseUntil,
+        input.leaseToken,
+        input.nowIso,
+        input.expiresAt,
+        input.nowIso,
+      ),
+  ]);
+
+  const row = await getCaptureState(db, input.userId, input.clientCaptureId, input.nowIso);
+  if (!row) {
+    throw new Error("Failed to claim capture state");
+  }
+  return { row, claimed: row.lease_token === input.leaseToken };
+}
+
+/** Releases an active capture lease only when owned by the matching lease token. */
+export async function releaseCaptureLease(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  leaseToken: string,
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE capture_state
+       SET in_flight_until = NULL,
+           lease_token = NULL
+       WHERE user_id = ? AND client_capture_id = ? AND lease_token = ?`,
+    )
+    .bind(userId, clientCaptureId, leaseToken)
+    .run();
+}
+
+/** Loads an unexpired capture state row from primary D1. */
+export async function getCaptureState(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  nowIso: string,
+): Promise<CaptureStateRow | null> {
+  return primaryD1(db)
+    .prepare(
+      `SELECT * FROM capture_state
+       WHERE user_id = ? AND client_capture_id = ? AND expires_at > ?`,
+    )
+    .bind(userId, clientCaptureId, nowIso)
+    .first<CaptureStateRow>();
+}
+
+/** Marks a capture as grounded/non-replayable so retries cannot regenerate writes. */
+export async function markCaptureSearchNonreplayable(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    blockJson?: string | null;
+    expiresAt: string;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE capture_state
+       SET search_nonreplayable = 1,
+           search_block_json = COALESCE(?, search_block_json),
+           expires_at = MAX(expires_at, ?)
+       WHERE user_id = ? AND client_capture_id = ?`,
+    )
+    .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId)
+    .run();
+}
+
+/** Persists a non-history capture completion response for idempotent replay. */
+export async function saveCaptureResponse(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    responseJson: string;
+    responseStatus: number;
+    expiresAt: string;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE capture_state
+       SET response_json = ?,
+           response_status = ?,
+           expires_at = MAX(expires_at, ?)
+       WHERE user_id = ? AND client_capture_id = ?`,
+    )
+    .bind(
+      input.responseJson,
+      input.responseStatus,
+      input.expiresAt,
+      input.userId,
+      input.clientCaptureId,
+    )
+    .run();
+}
+
+/** Reads an unexpired capture journal step memo from primary D1. */
+export async function getCaptureJournalStep<T>(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  stepKey: string,
+  nowIso: string,
+): Promise<T | null> {
+  const row = await primaryD1(db)
+    .prepare(
+      `SELECT value_json FROM capture_journal_steps
+       WHERE user_id = ? AND client_capture_id = ? AND step_key = ? AND expires_at > ?`,
+    )
+    .bind(userId, clientCaptureId, stepKey, nowIso)
+    .first<{ value_json: string }>();
+  if (!row) return null;
+  return JSON.parse(row.value_json) as T;
+}
+
+/** Upserts a capture journal step memo in D1 and extends parent expiry so child rows are not cascade-pruned early. */
+export async function putCaptureJournalStep(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    stepKey: string;
+    value: unknown;
+    expiresAt: string;
+  },
+): Promise<void> {
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE capture_state
+         SET expires_at = MAX(expires_at, ?)
+         WHERE user_id = ? AND client_capture_id = ?`,
+      )
+      .bind(input.expiresAt, input.userId, input.clientCaptureId),
+    db
+      .prepare(
+        `INSERT INTO capture_journal_steps (user_id, client_capture_id, step_key, value_json, expires_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, client_capture_id, step_key) DO UPDATE SET
+           value_json = excluded.value_json,
+           expires_at = excluded.expires_at`,
+      )
+      .bind(
+        input.userId,
+        input.clientCaptureId,
+        input.stepKey,
+        JSON.stringify(input.value),
+        input.expiresAt,
+      ),
+  ]);
 }

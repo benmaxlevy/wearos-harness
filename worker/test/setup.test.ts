@@ -3,9 +3,8 @@ import { sha256Hex } from "../src/auth";
 import { app } from "../src/index";
 import type { Env } from "../src/types/env";
 import type { SetupUserRow } from "../src/types/setup";
-import { createMockD1 } from "./helpers/mockD1";
+import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 import { mockFetch } from "./helpers/mockFetch";
-import { mockKv } from "./helpers/mockKv";
 import { createMockOidcSigner } from "./helpers/mockOidc";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -60,7 +59,6 @@ function extractCsrfToken(html: string, actionPath: string): string {
 }
 
 describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent removed)", () => {
-  let kv: KVNamespace;
   let db: D1Database;
   let disposeD1: () => Promise<void>;
   let env: Env;
@@ -68,6 +66,9 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
 
   beforeAll(async () => {
     signer = await createMockOidcSigner("kid-primary");
+    const d1 = await createMockD1();
+    db = d1.db;
+    disposeD1 = d1.dispose;
   });
 
   beforeEach(async () => {
@@ -77,13 +78,9 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
         a.length === b.length && a.every((v, i) => v === b[i]),
     });
 
-    kv = mockKv();
-    const d1 = await createMockD1();
-    db = d1.db;
-    disposeD1 = d1.dispose;
+    await resetMockD1(db);
 
     env = {
-      PIPELINE_KV: kv,
       DB: db,
       GEMINI_MODEL: "gemini-3.5-flash-lite",
       GOOGLE_SIGNIN_REDIRECT_URI: "https://example.test/setup/callback",
@@ -104,11 +101,11 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    await disposeD1();
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     vi.restoreAllMocks();
+    await disposeD1();
   });
 
   async function req(
@@ -432,11 +429,35 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
   });
 
   it("refreshes cached JWKS on key rotation and returns 503 if DB is unconfigured", async () => {
-    // Seed stale JWKS in KV cache
-    await kv.put(
-      "cache:google:oidc:jwks",
-      JSON.stringify({ keys: [{ kty: "RSA", kid: "old-kid", alg: "RS256", n: "abc", e: "AQAB" }] }),
-    );
+    const firstSigner = await createMockOidcSigner("kid-old");
+    const firstJar = new CookieJar();
+    const firstStart = await req("/setup/signin", {}, firstJar);
+    const firstAuthUrl = new URL(firstStart.headers.get("Location")!);
+    const firstState = firstAuthUrl.searchParams.get("state")!;
+    const firstNonce = firstAuthUrl.searchParams.get("nonce")!;
+    const firstToken = await firstSigner.signIdToken({
+      iss: "accounts.google.com",
+      aud: env.GOOGLE_CLIENT_ID,
+      sub: "sub-owner",
+      email: "owner@example.com",
+      nonce: firstNonce,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+    const firstFetch = mockFetch([
+      {
+        method: "POST",
+        url: TOKEN_URL,
+        response: Response.json({
+          access_token: "oidc-access-1",
+          expires_in: 3600,
+          id_token: firstToken,
+        }),
+      },
+      { method: "GET", url: JWKS_URL, response: () => firstSigner.jwksResponse() },
+    ]);
+    expect((await req(`/setup/callback?code=c1&state=${encodeURIComponent(firstState)}`, {}, firstJar)).status).toBe(302);
+    firstFetch.assertCalls(2);
+
     const rotatedSigner = await createMockOidcSigner("kid-rotated");
     const jar = new CookieJar();
     const start = await req("/setup/signin", {}, jar);
@@ -469,7 +490,7 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
     fetch.assertCalls(2);
 
     // Missing DB returns 503 cleanly on /setup
-    const noDbEnv = { ...env, DB: undefined };
+    const noDbEnv = { ...env, DB: undefined as unknown as D1Database };
     const noDbRes = await app.request("https://example.test/setup", {}, noDbEnv);
     expect(noDbRes.status).toBe(503);
   });

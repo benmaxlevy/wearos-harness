@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSession, upsertUserByGoogleSub } from "../src/db";
 import { sha256Hex } from "../src/auth";
 import { app } from "../src/index";
@@ -38,8 +38,7 @@ import {
   OutboundPolicyError,
   createSafeOutboundFetch,
 } from "../src/utils/outbound";
-import { createMockD1 } from "./helpers/mockD1";
-import { mockKv } from "./helpers/mockKv";
+import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 
 function makeBase64Key(fillByte: number): string {
   const bytes = new Uint8Array(32).fill(fillByte);
@@ -86,7 +85,6 @@ function modernDiscoverResponse(id: unknown) {
 
 function makeMockEnv(db: D1Database, overrides?: Partial<Env>): Env {
   return {
-    PIPELINE_KV: mockKv(),
     DB: db,
     GEMINI_MODEL: "gemini-2.5-flash",
     GEMINI_API_KEY: "test-gemini-key",
@@ -258,10 +256,18 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
   let userB: string;
   let sessionB: string;
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     const mock = await createMockD1();
     db = mock.db;
     dispose = mock.dispose;
+  });
+
+  afterAll(async () => {
+    await dispose();
+  });
+
+  beforeEach(async () => {
+    await resetMockD1(db);
     env = makeMockEnv(db);
     cryptoEnv = { INTEGRATION_ENCRYPTION_KEY: KEY_V1 };
 
@@ -276,7 +282,6 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await dispose();
   });
 
   describe("auto-detect probe", () => {

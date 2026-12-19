@@ -1,15 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { app } from "../../src/index";
 import { sha256Hex } from "../../src/auth";
-import { setToolPermission } from "../../src/integrations/registry";
+import { listEnabledCatalogToolsForUser, setToolPermission } from "../../src/integrations/registry";
+import { buildDynamicToolCatalog } from "../../src/integrations/schema";
 import type { Env } from "../../src/types/env";
 import type { CaptureResponse } from "../../src/types/capture";
-import type { UndoEntry } from "../../src/types/sinks";
 import { createMockD1 } from "../helpers/mockD1";
 import { ensureTestUser, seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "../helpers/mockGoogleConnections";
-import { mockKv } from "../helpers/mockKv";
 import { mockMcp, type MockCall } from "../helpers/mockMcp";
-import { eventInstant } from "../../src/utils/time";
 import { mockFetch } from "../helpers/mockFetch";
 
 const id = "550e8400-e29b-41d4-a716-446655440000";
@@ -33,15 +31,8 @@ let key: string;
 let parts: unknown[][];
 let requests: Array<{ tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] }>;
 let mutations: string[];
-let tasksList: Record<string, unknown>[];
-let event: Record<string, unknown>;
-let eventsList: Record<string, unknown>[];
-let created: Set<string>;
 let tokenRequests: string[];
 let taskBearer: string | null;
-let deletedTask: Record<string, unknown> | null;
-let deletedEvent: Record<string, unknown> | null;
-let restoring: boolean;
 let approvalTool: string | undefined;
 let approvalCalls: MockCall[];
 let dropCreateResponse: boolean;
@@ -76,37 +67,6 @@ function maybeAsk(rpc: MockCall) {
       },
     },
   });
-}
-
-function eventFields(args: Record<string, unknown>, previous?: Record<string, unknown>) {
-  const start = args.startTime as string | undefined;
-  const end = args.endTime as string | undefined;
-  const zone = (args.timeZone as string) ?? "UTC";
-  const asInstant = (date: string) => new Date(eventInstant(date, zone)).toISOString();
-  const oldStart = (previous?.start as { dateTime: string })?.dateTime;
-  const oldEnd = (previous?.end as { dateTime: string })?.dateTime;
-  return {
-    ...previous,
-    ...(args.summary !== undefined && { summary: args.summary }),
-    ...(typeof args.description === "string" && args.description !== "" && { description: args.description }),
-    ...(args.description === "" && { description: null }),
-    ...(args.location !== undefined && { location: args.location }),
-    ...(args.attendees !== undefined && { attendees: args.attendees }),
-    ...(args.overrideReminders !== undefined && { overrideReminders: args.overrideReminders }),
-    ...(args.useDefaultReminders !== undefined && { useDefaultReminders: args.useDefaultReminders }),
-    ...(start && { start: { dateTime: asInstant(start) } }),
-    ...(end
-      ? { end: { dateTime: asInstant(end) } }
-      : start && oldStart && oldEnd
-        ? {
-            end: {
-              dateTime: new Date(
-                Date.parse(asInstant(start)) + Date.parse(oldEnd) - Date.parse(oldStart),
-              ).toISOString(),
-            },
-          }
-        : {}),
-  };
 }
 
 async function provision(userId: string, revoked = false): Promise<string> {
@@ -151,7 +111,13 @@ async function connectGoogle(
     expiresAt: options.expiresAt,
     permissions: options.calendarPermissions,
   });
-  return { tasks, calendar };
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const fn = (toolName: string) => {
+    const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
+    if (!match) throw new Error(`Missing tool ${toolName}`);
+    return match.functionName;
+  };
+  return { tasks, calendar, fn };
 }
 
 function capture(token = key, captureId = id, headers = {}, transcript = "hello") {
@@ -193,7 +159,6 @@ beforeEach(async () => {
   });
   userSeq += 1;
   env = {
-    PIPELINE_KV: mockKv(),
     DB: db,
     GOOGLE_CLIENT_ID: "client",
     GOOGLE_CLIENT_SECRET: "client-secret",
@@ -204,37 +169,11 @@ beforeEach(async () => {
   parts = [];
   requests = [];
   mutations = [];
-  created = new Set();
   tokenRequests = [];
   taskBearer = null;
-  restoring = false;
   approvalTool = undefined;
   approvalCalls = [];
   dropCreateResponse = false;
-  deletedTask = {
-    id: "old-task",
-    title: "Task to delete",
-    description: "Remember",
-    taskListId: "list",
-  };
-  tasksList = [deletedTask];
-  deletedEvent = {
-    id: "old-event",
-    summary: "Dentist",
-    start: { dateTime: "2026-12-16T10:00:00Z" },
-    end: { dateTime: "2026-12-16T11:00:00Z" },
-    location: "Office",
-    attendees: [{ email: "a@example.com" }],
-  };
-  event = {
-    id: "existing-event",
-    summary: "Dentist",
-    start: { dateTime: "2026-12-16T10:00:00Z" },
-    end: { dateTime: "2026-12-16T11:00:00Z" },
-    location: "Office",
-    attendees: [{ email: "a@example.com" }],
-  };
-  eventsList = [event];
   mockFetch([
     {
       method: "POST",
@@ -255,99 +194,44 @@ beforeEach(async () => {
       method: "POST",
       url: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
       response: async (r) => {
-        requests.push((await r.json()) as (typeof requests)[0]);
-        const next = parts.shift();
-        if (!next) throw new Error("Unexpected Gemini call");
-        return reply(...next);
+        requests.push((await r.json()) as { tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] });
+        return reply(...(parts.shift() ?? [final]));
       },
     },
-    mockMcp("tasks", (rpc, request) => {
+    mockMcp("tasks", (rpc, r) => {
+      taskBearer = r.headers.get("Authorization");
+      const challenge = maybeAsk(rpc);
+      if (challenge) return challenge;
       const { name, arguments: args } = rpc.params;
-      taskBearer = request.headers.get("authorization");
-      const approval = maybeAsk(rpc);
-      if (approval) return approval;
       switch (name) {
         case "list_task_lists":
           return { taskLists: [{ id: "list", title: "My Tasks" }] };
         case "list_tasks":
-          return { tasks: tasksList };
-        case "get_task":
-          return deletedTask;
+          return { tasks: [] };
         case "create_task":
           mutations.push("task:create");
-          created.add("task");
-          if (dropCreateResponse) throw new Error("socket closed after the write");
-          return { id: "task", ...args };
-        case "update_task":
-          mutations.push("task:patch");
-          deletedTask = { ...deletedTask, ...args };
-          return deletedTask;
-        case "complete_task":
-          mutations.push("task:complete");
-          deletedTask = { ...deletedTask, completed: true };
-          return deletedTask;
+          if (dropCreateResponse) throw new Error("network lost");
+          return { id: "task", title: args.title, taskListId: "list" };
         case "delete_task":
-          if (args.taskId === "old-task") {
-            mutations.push("task:remove");
-            deletedTask = { ...deletedTask, deleted: true };
-          } else {
-            mutations.push("task:delete");
-            created.delete("task");
-          }
+          mutations.push("task:delete");
           return { id: args.taskId, deleted: true };
-        case "undelete_task":
-          mutations.push("task:restore");
-          deletedTask = { ...deletedTask, deleted: false };
-          return deletedTask;
         default:
           throw new Error("Unexpected Tasks tool " + name);
       }
     }),
     mockMcp("calendar", (rpc) => {
-      const { name, arguments: args, inputResponses } = rpc.params;
-      const approval = maybeAsk(rpc);
-      if (approval) return approval;
-      if (
-        inputResponses?.approval_choice &&
-        (inputResponses.approval_choice as { action: string }).action === "decline"
-      ) {
-        return json({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          result: {
-            resultType: "complete",
-            isError: true,
-            content: [{ type: "text", text: "Action canceled. The user declined the confirmation request." }],
-          },
-        });
-      }
+      const challenge = maybeAsk(rpc);
+      if (challenge) return challenge;
+      const { name, arguments: args } = rpc.params;
       switch (name) {
         case "list_events":
-          return { events: restoring ? (deletedEvent ? [deletedEvent] : []) : eventsList };
-        case "get_event":
-          return args.eventId === "old-event" ? deletedEvent : event;
+          return { events: [] };
         case "create_event":
-          if (restoring) {
-            mutations.push("event:restore");
-            deletedEvent = { id: "new-event", ...eventFields(args) };
-            return deletedEvent;
-          }
           mutations.push("event:create");
-          created.add("event");
-          return { id: "event", ...eventFields(args) };
+          return { id: "event", summary: args.summary };
         case "delete_event":
-          if (args.eventId === "old-event") {
-            mutations.push("event:remove");
-            deletedEvent = null;
-          } else {
-            mutations.push("event:delete");
-            created.delete("event");
-          }
+          mutations.push("event:delete");
           return { id: args.eventId, status: "cancelled" };
-        case "update_event":
-          mutations.push("event:patch");
-          event = eventFields(args, event);
-          return event;
         default:
           throw new Error("Unexpected Calendar tool " + name);
       }
@@ -388,17 +272,18 @@ it("answers general questions for a fresh user with zero integrations and minima
   expect(requests[0]?.tools).toBeUndefined();
 });
 
-it("persists and replays an action-only capture from durable history after the KV response expires", async () => {
-  await connectGoogle(userA());
+it("persists and replays a dynamic MCP action capture from D1 history", async () => {
+  const { fn } = await connectGoogle(userA());
   parts.push(
-    [call("create_task", { title: "Buy milk" })],
+    [call(fn("create_task"), { title: "Buy milk" })],
     [{ text: JSON.stringify({ status: "ok", transcript: "Buy milk", display_summary: "Task created", display_subtitle: "" }) }],
   );
   const first = await capture();
   expect(first.status).toBe(201);
-  const original = await first.json() as CaptureResponse;
-  expect(original.actions).toHaveLength(1);
-  await env.PIPELINE_KV.delete(`idem:${userA()}:${id}`);
+  const original = (await first.json()) as CaptureResponse;
+  expect(original.actions).toEqual([]);
+  expect(original.mcp_actions).toHaveLength(1);
+  expect(original.undo_available).toBe("unavailable");
 
   const retry = await capture();
   expect(retry.status).toBe(200);
@@ -406,187 +291,54 @@ it("persists and replays an action-only capture from durable history after the K
   expect(requests).toHaveLength(2);
   const history = await app.request(`/v1/conversations/${id}`, { headers: { Authorization: `Bearer ${key}` } }, env);
   expect(history.status).toBe(200);
-  expect(await history.json()).toMatchObject({ turns: [{ actions: [{ title: "Buy milk" }] }] });
-});
-
-it("moves a Calendar event preserving untouched fields, then restores its snapshot on Undo", async () => {
-  await connectGoogle(userA());
-  parts.push(
-    [call("list_events", { query: "Dentist" })],
-    [
-      call("update_event", {
-        event_id: "existing-event",
-        start_iso: "2026-12-17T10:00:00Z",
-        description: "New detail",
-      }),
-    ],
-    [final],
-  );
-  const response = await capture();
-  expect(response.status).toBe(201);
-  const result = (await response.json()) as CaptureResponse;
-  expect(event.start).toMatchObject({ dateTime: "2026-12-17T10:00:00.000Z" });
-  expect(event.end).toMatchObject({ dateTime: "2026-12-17T11:00:00.000Z" });
-  expect(event.description).toBe("New detail");
-  expect(event.location).toBe("Office");
-  expect(event.attendees).toEqual([{ email: "a@example.com" }]);
-
-  const undoRes = await app.request(
-    `/v1/capture/${result.capture_id}`,
-    { method: "DELETE", headers: { Authorization: `Bearer ${key}` } },
-    env,
-  );
-  expect(undoRes.status).toBe(200);
-  expect(event.start).toMatchObject({ dateTime: "2026-12-16T10:00:00.000Z" });
-  expect(event.location).toBe("Office");
-  expect(event.description).toBeNull();
-  expect(event.attendees).toEqual([{ email: "a@example.com" }]);
-});
-
-it.each([0, 1, 2])("guards task deletion with %i lookup matches", async (count) => {
-  await connectGoogle(userA());
-  tasksList = Array.from({ length: count }, (_, i) => ({
-    id: i ? "other-task" : "old-task",
-    title: "Task to delete",
-    taskListId: "list",
-  }));
-  parts.push(
-    [call("list_tasks", { query: "Task to delete" })],
-    [call("delete_task", { task_id: "old-task", list_id: "list" })],
-  );
-  if (count === 1) parts.push([final]);
-  const response = await capture();
-  expect(response.status).toBe(count === 0 ? 404 : count === 1 ? 201 : 409);
-  if (count !== 1) {
-    expect(mutations).toEqual([]);
-    expect(await response.json()).toMatchObject({
-      error: count === 0 ? "target_not_found" : "ambiguous_target",
-    });
-    return;
-  }
-  const result = (await response.json()) as CaptureResponse;
-  expect(deletedTask).toMatchObject({ deleted: true });
-  expect(
-    (
-      await app.request(
-        `/v1/capture/${result.capture_id}`,
-        { method: "DELETE", headers: { Authorization: `Bearer ${key}` } },
-        env,
-      )
-    ).status,
-  ).toBe(200);
-  expect(deletedTask).toMatchObject({ deleted: false });
-  expect(mutations).toEqual(["task:remove", "task:restore"]);
-});
-
-it("undeletes a task and recreates a deleted event in reverse order only once", async () => {
-  await connectGoogle(userA());
-  restoring = true;
-  parts.push(
-    [call("list_tasks", { query: "Task to delete" }), call("list_events", { query: "Dentist" })],
-    [
-      call("delete_task", { task_id: "old-task", list_id: "list" }),
-      call("delete_event", { event_id: "old-event" }),
-    ],
-    [final],
-  );
-  const response = await capture();
-  expect(response.status).toBe(201);
-  const result = (await response.json()) as CaptureResponse;
-  const entries = await env.PIPELINE_KV.get<UndoEntry[]>(`undo:${userA()}:${result.capture_id}`, "json");
-  const undo = () =>
-    app.request(
-      `/v1/capture/${result.capture_id}`,
-      { method: "DELETE", headers: { Authorization: `Bearer ${key}` } },
-      env,
-    );
-  const start = mutations.length;
-  expect((await undo()).status).toBe(200);
-  expect(mutations.slice(start)).toEqual(
-    entries!.map((e) => (e.domain === "tasks" ? "task:restore" : "event:restore")).reverse(),
-  );
-  const writes = mutations.length;
-  expect((await undo()).status).toBe(200);
-  expect(mutations).toHaveLength(writes);
+  expect(await history.json()).toMatchObject({ turns: [{ actions: [], mcp_actions: [{ toolName: "create_task" }] }] });
 });
 
 it("refreshes an expired per-connection OAuth grant transparently without deployment tokens", async () => {
-  await connectGoogle(userA(), {
+  const { fn } = await connectGoogle(userA(), {
     expiresAt: new Date(Date.now() - 10_000).toISOString(),
     accessToken: "expired-access",
     refreshToken: "conn-refresh",
   });
-  parts.push([call("create_task", { title: "Task", list_name: "My Tasks" })], [final]);
+  parts.push([call(fn("create_task"), { title: "Task" })], [final]);
   expect((await capture()).status).toBe(201);
   expect(new URLSearchParams(tokenRequests[0]).get("grant_type")).toBe("refresh_token");
   expect(new URLSearchParams(tokenRequests[0]).get("refresh_token")).toBe("conn-refresh");
   expect(taskBearer).toBe("Bearer refreshed");
-  expect(await env.PIPELINE_KV.get(`oauth:google:refresh_token:${userA()}`)).toBeNull();
 });
 
-it("retains an adapter's refreshed grant through upstream approval and retry", async () => {
-  await connectGoogle(userA(), { expiresAt: new Date(Date.now() - 10_000).toISOString() });
-  approvalTool = "create_task";
-  parts.push([call("create_task", { title: "Trash" })], [final]);
-  const pending = await capture();
-  expect(pending.status).toBe(409);
-  const { approval } = (await pending.json()) as { approval: { id: string } };
-  const done = await capture(key, id, { "X-Approval-Id": approval.id, "X-Approval-Decision": "allow_once" });
-  expect(done.status).toBe(201);
-  expect(mutations).toEqual(["task:create"]);
-  expect(tokenRequests).toHaveLength(1);
-});
-
-it("asks separately before a task status write and retains the confirmed field change when declined", async () => {
-  await connectGoogle(userA(), { tasksPermissions: { complete_task: "ask" } });
-  parts.push(
-    [call("list_tasks", { query: "Task to delete" })],
-    [call("update_task", { task_id: "old-task", list_id: "list", title: "Changed", status: "completed" })],
-  );
-  const pending = await capture();
-  expect(pending.status).toBe(409);
-  const body = (await pending.json()) as { approval: { id: string }; actions: unknown[] };
-  expect(body).toMatchObject({ approval: { source: "local_permission", tool: "complete_task" }, actions: [{ op: "update" }] });
-  expect(mutations).toEqual(["task:patch"]);
-  const denied = await capture(key, id, { "X-Approval-Id": body.approval.id, "X-Approval-Decision": "deny" });
-  expect(denied.status).toBe(403);
-  const rejected = (await denied.json()) as CaptureResponse;
-  expect(rejected).toMatchObject({ error: "approval_denied", actions: [{ op: "update" }] });
-  expect(mutations).toEqual(["task:patch"]);
-  const undoEntries = await env.PIPELINE_KV.get<UndoEntry[]>(`undo:${userA()}:${rejected.capture_id}`, "json");
-  expect(undoEntries).toHaveLength(1);
-});
-
-it("rejects missing, invalid and inactive credentials on both routes", async () => {
+it("rejects missing, invalid and inactive credentials on /v1/capture and removes DELETE /v1/capture/:id", async () => {
   const inactive = await provision(userA(), true);
   for (const token of ["", "invalid", inactive]) {
-    for (const method of ["POST", "DELETE"]) {
-      const response = await app.request(
-        method === "POST" ? "/v1/capture" : "/v1/capture/cap_missing",
-        { method, headers: token ? { Authorization: `Bearer ${token}` } : {} },
-        env,
-      );
-      expect(response.status).toBe(401);
-    }
+    const response = await app.request(
+      "/v1/capture",
+      { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {} },
+      env,
+    );
+    expect(response.status).toBe(401);
   }
+  expect(
+    (await app.request("/v1/capture/cap_missing", { method: "DELETE", headers: { Authorization: `Bearer ${key}` } }, env)).status,
+  ).toBe(404);
 });
 
-it("creates across Tasks and Calendar, caches per user, isolates accounts, and undoes in reverse order", async () => {
-  await connectGoogle(userA());
+it("creates across Tasks and Calendar dynamically, caches per user, and isolates accounts", async () => {
+  const { fn } = await connectGoogle(userA());
   parts.push(
     [
-      call("create_task", { title: "Task", list_name: "My Tasks" }),
-      call("create_event", { summary: "Event", start_iso: "2026-12-16T10:00:00Z" }),
+      call(fn("create_task"), { title: "Task" }),
+      call(fn("create_event"), { summary: "Event", startTime: "2026-12-16T10:00:00Z" }),
     ],
     [final],
   );
   const first = await capture();
   expect(first.status).toBe(201);
   const result = (await first.json()) as CaptureResponse;
-  expect(result.actions).toHaveLength(2);
+  expect(result.actions).toEqual([]);
+  expect(result.mcp_actions).toHaveLength(2);
+  expect(result.confirmed_action_count).toBe(2);
   const count = requests.length;
   const writes = mutations.length;
-  expect(created.size).toBe(2);
 
   const retry = await capture();
   expect(retry.status).toBe(200);
@@ -595,54 +347,28 @@ it("creates across Tasks and Calendar, caches per user, isolates accounts, and u
   expect(mutations).toHaveLength(writes);
 
   const other = await provision(userB());
-  expect(
-    (
-      await app.request(
-        `/v1/capture/${result.capture_id}`,
-        { method: "DELETE", headers: { Authorization: `Bearer ${other}` } },
-        env,
-      )
-    ).status,
-  ).toBe(404);
   parts.push([final]);
   const second = await capture(other);
   expect(second.status).toBe(201);
   expect(((await second.json()) as CaptureResponse).capture_id).not.toBe(result.capture_id);
-
-  const entries = await env.PIPELINE_KV.get<UndoEntry[]>(`undo:${userA()}:${result.capture_id}`, "json");
-  const before = mutations.length;
-  const undo = () =>
-    app.request(
-      `/v1/capture/${result.capture_id}`,
-      { method: "DELETE", headers: { Authorization: `Bearer ${key}` } },
-      env,
-    );
-  expect((await undo()).status).toBe(200);
-  const expected = entries!.map((e) => (e.domain === "tasks" ? "task:delete" : "event:delete")).reverse();
-  expect(mutations.slice(before)).toEqual(expected);
-  expect(created.size).toBe(0);
-  expect((await undo()).status).toBe(200);
-  expect(mutations.slice(before)).toEqual(expected);
 });
 
-it("enforces Deny, local Ask, and Google server elicitation independently on adapter tools", async () => {
-  const { calendar } = await connectGoogle(userA(), {
+it("enforces Deny, local Ask, and Google server elicitation independently on dynamic MCP tools", async () => {
+  const { calendar, fn } = await connectGoogle(userA(), {
     calendarPermissions: { delete_event: "deny", create_event: "ask", list_events: "allow" },
   });
-  restoring = true;
+  const createEventFn = fn("create_event");
   // 1. Deny hides delete_event from Gemini declarations
-  parts.push([call("delete_event", { event_id: "old-event" })]);
-  const deniedCached = await capture(key, "550e8400-e29b-41d4-a716-446655440011");
-  expect(deniedCached.status).toBe(403);
-  expect(await deniedCached.json()).toMatchObject({ error: "tool_denied" });
+  const declaredRes = await capture(key, "550e8400-e29b-41d4-a716-446655440011");
+  expect(declaredRes.status).toBe(201);
   const declaredNames = requests[0]?.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
-  expect(declaredNames).not.toContain("delete_event");
-  expect(declaredNames).toContain("create_event");
+  expect(declaredNames.some((n) => n.includes("delete_event"))).toBe(false);
+  expect(declaredNames).toContain(createEventFn);
 
   // 2. Ask pauses locally BEFORE hitting Google, then Allow once triggers Google server elicitation independently
   approvalTool = "create_event";
   const askCapId = "550e8400-e29b-41d4-a716-446655440012";
-  parts.push([call("create_event", { summary: "Dinner", start_iso: "tomorrowT19:00:00" })], [final]);
+  parts.push([call(createEventFn, { summary: "Dinner" })], [final]);
   const localPending = await capture(key, askCapId);
   expect(localPending.status).toBe(409);
   const localBody = (await localPending.json()) as {
@@ -685,15 +411,15 @@ it("enforces Deny, local Ask, and Google server elicitation independently on ada
   expect(done.status).toBe(201);
   expect(approvalCalls).toHaveLength(2);
   expect(approvalCalls[1]?.params.arguments).toEqual(approvalCalls[0]?.params.arguments);
-  expect(mutations).toEqual(["event:restore"]);
+  expect(mutations).toEqual(["event:create"]);
 });
 
 it("cancels pending Ask approval when tool permission changes to Deny", async () => {
-  const { calendar } = await connectGoogle(userA(), {
+  const { calendar, fn } = await connectGoogle(userA(), {
     calendarPermissions: { create_event: "ask" },
   });
   const capId = "550e8400-e29b-41d4-a716-446655440013";
-  parts.push([call("create_event", { summary: "Dinner", start_iso: "+5m" })]);
+  parts.push([call(fn("create_event"), { summary: "Dinner" })]);
   const pending = await capture(key, capId);
   expect(pending.status).toBe(409);
   const { approval } = (await pending.json()) as { approval: { id: string } };
@@ -732,13 +458,13 @@ it("accepts watch audio and rejects oversized uploads", async () => {
   });
 });
 
-it("resumes a pending capture and a pending Undo only after explicit Google approval", async () => {
-  await connectGoogle(userA());
+it("resumes a pending capture only after explicit approval and rejects foreign approval IDs", async () => {
+  const { fn } = await connectGoogle(userA());
   approvalTool = "create_event";
   parts.push(
     [
-      call("create_task", { title: "Trash", scheduled_iso: "tomorrowT19:00:00" }),
-      call("create_event", { summary: "Dinner", start_iso: "tomorrowT19:00:00", popup_reminder_minutes: 5 }),
+      call(fn("create_task"), { title: "Trash" }),
+      call(fn("create_event"), { summary: "Dinner" }),
     ],
     [final],
   );
@@ -758,33 +484,16 @@ it("resumes a pending capture and a pending Undo only after explicit Google appr
   expect(approved.status).toBe(201);
   expect(approvalCalls[1]?.params.arguments).toEqual(approvalCalls[0]?.params.arguments);
   const complete = (await approved.json()) as CaptureResponse;
-  expect(complete.actions.map((action) => action.backend)).toEqual(["mcp", "mcp"]);
+  expect(complete.mcp_actions).toHaveLength(2);
   expect(mutations).toEqual(["task:create", "event:create"]);
   expect((await capture(key, id, headers)).status).toBe(200);
   expect(requests).toHaveLength(2);
-
-  approvalTool = "delete_event";
-  const undo = (extra = {}) =>
-    app.request(`/v1/capture/${complete.capture_id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${key}`, ...extra },
-    }, env);
-  const pendingUndo = await undo();
-  expect(pendingUndo.status).toBe(409);
-  const undoBody = (await pendingUndo.json()) as { approval: { id: string } };
-  expect(undoBody).toMatchObject({ error: "approval_required", undone: false });
-  expect((await undo(headers)).status).toBe(404);
-  expect(created.size).toBe(2);
-  const approvedUndo = await undo({ "X-Approval-Id": undoBody.approval.id, "X-Approval-Decision": "allow_once" });
-  expect(await approvedUndo.json()).toMatchObject({ undone: true, reverted_count: 2 });
-  expect(created.size).toBe(0);
-  expect(await (await undo()).json()).toMatchObject({ undone: true, reverted_count: 0 });
 });
 
 it("reports denial without performing the write or asking Gemini to retry it", async () => {
-  await connectGoogle(userA());
+  const { fn } = await connectGoogle(userA());
   approvalTool = "create_event";
-  parts.push([call("create_event", { summary: "Dinner", start_iso: "+5m" })]);
+  parts.push([call(fn("create_event"), { summary: "Dinner" })]);
   const pending = await capture();
   const { approval } = (await pending.json()) as { approval: { id: string } };
   const denied = await capture(key, id, { "X-Approval-Id": approval.id, "X-Approval-Decision": "deny" });
@@ -793,12 +502,21 @@ it("reports denial without performing the write or asking Gemini to retry it", a
   expect((await capture()).status).toBe(403);
   expect(requests).toHaveLength(1);
   expect(mutations).toEqual([]);
+
+  // After capture_state expires/is deleted, durable mcp_invocation_approvals still
+  // lets the consumed/denied approval ID pass validation and return 403 approval_denied.
+  await db.prepare("DELETE FROM capture_state WHERE user_id = ? AND client_capture_id = ?").bind(userA(), id).run();
+  parts.push([call(fn("create_event"), { summary: "Dinner" })]);
+  const afterExpiry = await capture(key, id, { "X-Approval-Id": approval.id, "X-Approval-Decision": "allow_once" });
+  expect(afterExpiry.status).toBe(403);
+  expect(await afterExpiry.json()).toMatchObject({ error: "approval_denied" });
+  expect(mutations).toEqual([]);
 });
 
 it("does not repeat an MCP write after a lost response", async () => {
-  await connectGoogle(userA());
+  const { fn } = await connectGoogle(userA());
   dropCreateResponse = true;
-  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })]);
+  parts.push([call(fn("create_task"), { title: "Trash" })]);
   for (let attempt = 0; attempt < 2; attempt++) {
     const response = await capture();
     expect(response.status).toBe(409);
@@ -809,61 +527,42 @@ it("does not repeat an MCP write after a lost response", async () => {
 });
 
 it("recovers capture result storage after a confirmed write without repeating it", async () => {
-  await connectGoogle(userA());
-  parts.push([call("create_task", { title: "Trash", scheduled_iso: "+5m" })], [final]);
-  const put = env.PIPELINE_KV.put.bind(env.PIPELINE_KV);
+  const { fn } = await connectGoogle(userA());
+  parts.push([call(fn("create_task"), { title: "Trash" })], [final]);
+  const originalDb = env.DB;
   let fail = true;
-  vi.spyOn(env.PIPELINE_KV, "put").mockImplementation(async (k, value, options) => {
-    if (fail && k.startsWith("idem:")) {
-      fail = false;
-      throw new Error("storage failure");
-    }
-    await put(k, value, options);
+  env.DB = new Proxy(originalDb, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (fail && sql.includes("INSERT OR IGNORE INTO conversation_turns")) {
+            fail = false;
+            throw new Error("storage failure");
+          }
+          return target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
   });
   try {
     expect((await capture()).status).toBe(502);
-    expect((await capture()).status).toBe(200);
+    expect((await capture()).status).toBe(201);
     expect((await capture()).status).toBe(200);
     expect(requests).toHaveLength(2);
     expect(mutations).toEqual(["task:create"]);
   } finally {
-    vi.mocked(env.PIPELINE_KV.put).mockRestore();
+    env.DB = originalDb;
   }
 });
 
-it("can Undo the completed part of a capture while another write waits for approval", async () => {
-  await connectGoogle(userA());
-  approvalTool = "create_event";
-  parts.push([
-    call("create_task", { title: "Trash", scheduled_iso: "+5m" }),
-    call("create_event", { summary: "Dinner", start_iso: "+8m" }),
-  ]);
-  const response = await capture();
-  const pending = (await response.json()) as { capture_id: string; approval: { id: string } };
-  expect(response.status).toBe(409);
-  expect(pending).toMatchObject({ actions: [{ domain: "tasks", external_id: "task", backend: "mcp" }] });
-  const undo = await app.request(
-    `/v1/capture/${pending.capture_id}`,
-    { method: "DELETE", headers: { Authorization: `Bearer ${key}` } },
-    env,
-  );
-  expect(await undo.json()).toMatchObject({ undone: true, reverted_count: 1 });
-  const declined = await capture(key, id, {
-    "X-Approval-Id": pending.approval.id,
-    "X-Approval-Decision": "allow_once",
-  });
-  expect(declined.status).toBe(409);
-  expect(await declined.json()).toMatchObject({ error: "capture_cancelled" });
-  expect(mutations).toEqual(["task:create", "task:delete"]);
-});
-
-it("replays the exact Calendar delete after the unique lookup and Google approval", async () => {
-  await connectGoogle(userA());
-  restoring = true;
+it("replays the exact Calendar delete after lookup and Google approval", async () => {
+  const { fn } = await connectGoogle(userA());
   approvalTool = "delete_event";
   parts.push(
-    [call("list_events", { query: "Dentist" })],
-    [call("delete_event", { event_id: "old-event" })],
+    [call(fn("list_events"), { query: "Dentist" })],
+    [call(fn("delete_event"), { eventId: "old-event" })],
     [final],
   );
   const pending = await capture();
@@ -878,6 +577,6 @@ it("replays the exact Calendar delete after the unique lookup and Google approva
   });
   expect(resumed.status).toBe(201);
   expect(requests).toHaveLength(3);
-  expect(mutations).toEqual(["event:remove"]);
+  expect(mutations).toEqual(["event:delete"]);
   expect(approvalCalls[0]?.params.arguments).toEqual(approvalCalls[1]?.params.arguments);
 });

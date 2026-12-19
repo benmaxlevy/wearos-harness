@@ -1,6 +1,5 @@
 export type Env = {
-  PIPELINE_KV: KVNamespace;
-  DB?: D1Database;
+  DB: D1Database;
   GEMINI_MODEL: string;
   GEMINI_SEARCH_ENABLED?: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;
@@ -27,13 +26,10 @@ export type ErrorCode =
   | "invalid_request"
   | "unauthorized"
   | "payload_too_large"
-  | "capture_cancelled"
   | "approval_required"
   | "approval_denied"
   | "approval_unavailable"
   | "google_policy_block"
-  | "google_authorization_required"
-  | "google_request_rejected"
   | "write_outcome_unknown"
   | "search_mixed_unavailable"
   | "search_replay_unavailable"
@@ -51,7 +47,6 @@ export type ErrorCode =
   | "request_rejected"
   | "undo_unavailable"
   | "legacy_integration_removed"
-  | "stale_capture"
   | "upstream_error"
   | "not_found";
 export type ApiErrorResponse = {

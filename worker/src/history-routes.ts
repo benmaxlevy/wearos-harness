@@ -1,7 +1,6 @@
 import { Hono } from 'hono';
 import type { Env, AppVariables } from './types/env';
 import { getConversation, listConversations } from './history';
-import { getUndoProgress } from './undo';
 
 type App = { Bindings: Env; Variables: AppVariables };
 export const historyRoutes = new Hono<App>();
@@ -29,13 +28,5 @@ historyRoutes.get('/conversations/:conversation_id', async c => {
   if (!c.env.DB) return c.json({error:'upstream_error',display_summary:'History unavailable'},503);
   const result = await getConversation(c.env.DB,c.get('userId'),c.req.param('conversation_id'));
   if (!result) return c.json({error:'not_found',display_summary:'Conversation not found'},404);
-  const userId = c.get('userId');
-  const turns = await Promise.all(result.turns.map(async (turn) => {
-    if (!turn.capture_id) return turn;
-    const progress = await getUndoProgress(c.env, userId, turn.capture_id);
-    return progress
-      ? { ...turn, ...progress }
-      : { ...turn, undo_available: "unavailable" as const, remaining_count: 0 };
-  }));
-  return c.json({ ...result, turns });
+  return c.json(result);
 });

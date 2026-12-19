@@ -4,7 +4,6 @@ import type {
   DynamicMcpExecutionSummary,
   ToolSchemaDiagnostic,
 } from "./integrations";
-import type { UndoEntry } from "./sinks";
 
 export type GeminiSchema = {
   type: string;
@@ -56,7 +55,6 @@ export type AgentInput = (
 };
 export type AgentResult = AgentFinalSummary & {
   actions: CaptureAction[];
-  undoEntries: UndoEntry[];
   mcpActions?: DynamicMcpExecutionSummary[];
   toolSchemaDiagnostics?: ToolSchemaDiagnostic[];
   failure?: unknown;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { upsertUserByGoogleSub } from "../src/db";
 import {
   IntegrationCryptoError,
@@ -38,7 +38,7 @@ import type {
   McpOAuthTransactionRow,
   OAuthProfileRow,
 } from "../src/types/integrations";
-import { createMockD1 } from "./helpers/mockD1";
+import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 
 function makeBase64Key(fillByte: number): string {
   const bytes = new Uint8Array(32).fill(fillByte);
@@ -84,10 +84,18 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
     expect(await isGrantRotation(db, userB, conn.id, original!.activeGrantId!, refreshed!.activeGrantId!)).toBe(false);
   });
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     const mock = await createMockD1();
     db = mock.db;
     dispose = mock.dispose;
+  });
+
+  afterAll(async () => {
+    await dispose();
+  });
+
+  beforeEach(async () => {
+    await resetMockD1(db);
     cryptoEnv = { INTEGRATION_ENCRYPTION_KEY: KEY_V1 };
 
     const a = await upsertUserByGoogleSub(db, {
@@ -102,10 +110,6 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
     });
     userA = a.user_id;
     userB = b.user_id;
-  });
-
-  afterEach(async () => {
-    await dispose();
   });
 
   describe("credential encryption and key versioning", () => {

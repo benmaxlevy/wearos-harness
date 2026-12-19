@@ -51,7 +51,7 @@ class FirstRunPairingAndCaptureTest {
     }
 
     @Test
-    fun firstRunWatch_linksPollsCapturesAndUndoesWithRuntimeCredential() = runTest {
+    fun firstRunWatch_linksPollsAndCapturesWithRuntimeCredential() = runTest {
         val controller = CaptureController(
             apiClient = apiClient,
             credentialStore = credentialStore,
@@ -188,20 +188,6 @@ class FirstRunPairingAndCaptureTest {
         assertTrue(multipartText.contains("America/New_York"))
         assertTrue(multipartText.contains("name=\"client_capture_id\""))
         assertTrue(multipartText.contains(captureIdUuid))
-
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"capture_id":"cap_99","undone":true,"reverted_count":1}"""),
-        )
-
-        val undone = controller.submitUndo("cap_99")
-        assertTrue(undone is CaptureState.Undone)
-
-        val undoReq = server.takeRequest()
-        assertEquals("DELETE", undoReq.method)
-        assertEquals("/v1/capture/cap_99", undoReq.path)
-        assertEquals("Bearer wk_runtime_token_1", undoReq.getHeader("Authorization"))
     }
 
     @Test

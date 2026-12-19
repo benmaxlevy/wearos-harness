@@ -1,13 +1,13 @@
 # wearos-harness
 
-Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS **MCP integrations** (including optional **Google Tasks** and **Google Calendar** adapters), backed by a Cloudflare Worker (`worker/`) and a standalone Jetpack Compose Wear OS app (`wear-app/`).
+Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS **MCP integrations** (including Google Tasks and Google Calendar via pure dynamic MCP), backed by a Cloudflare Worker (`worker/`) and a standalone Jetpack Compose Wear OS app (`wear-app/`).
 
 - Architecture, API contracts & runbook: [`docs/design-doc.md`](docs/design-doc.md)
 - Wave 11 MCP platform plan & spike findings: [`docs/custom-mcp-plan.md`](docs/custom-mcp-plan.md)
 - Implementation backlog & status: [`docs/tickets.md`](docs/tickets.md)
 - Agent workflow & engineering standards: [`docs/agent-workflow.md`](docs/agent-workflow.md)
 
-> **Google Keep removed:** The deployment Keep Bridge sidecar, Keep tools, and Keep configuration have been removed. Historical Keep history rows remain readable (display-only) and legacy Keep/REST Undo records fail explicitly with `410 legacy_integration_removed`.
+> **Wave 13 simplification:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0007`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Historical rows remain readable (display-only).
 
 ---
 
@@ -39,7 +39,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0006_grant_rotation_lineage.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0007_capture_workflow.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -136,7 +136,7 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
 
 ## Automated Tests
 
-- **Worker (TypeScript + Vitest, mocked KV/fetch + local Miniflare D1):**
+- **Worker (TypeScript + Vitest, mocked `fetch` + local Miniflare D1):**
   ```bash
   cd worker
   npm run typecheck

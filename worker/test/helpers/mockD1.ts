@@ -2,10 +2,41 @@ import { readdirSync, readFileSync } from "node:fs";
 import { Miniflare } from "miniflare";
 
 const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
-const MIGRATION_SQLS = readdirSync(MIGRATIONS_DIR)
+const MIGRATION_STATEMENTS = readdirSync(MIGRATIONS_DIR)
   .filter((name) => name.endsWith(".sql"))
   .sort()
-  .map((name) => readFileSync(new URL(name, MIGRATIONS_DIR), "utf8"));
+  .map((name) =>
+    readFileSync(new URL(name, MIGRATIONS_DIR), "utf8")
+      .split(";")
+      .map((stmt) => stmt.trim())
+      .filter(Boolean),
+  );
+
+const RESET_TABLES = [
+  "capture_journal_steps",
+  "capture_state",
+  "mcp_invocation_approvals",
+  "mcp_execution_invocations",
+  "mcp_grant_rotations",
+  "mcp_connection_tools",
+  "mcp_oauth_transactions",
+  "mcp_connection_secrets",
+  "mcp_connections",
+  "oauth_profiles",
+  "conversation_turns",
+  "conversations",
+  "deleted_conversation_captures",
+  "pairing_attempts",
+  "devices",
+  "oauth_transactions",
+  "sessions",
+  "rate_limits",
+  "users",
+];
+
+export async function resetMockD1(db: D1Database): Promise<void> {
+  await db.batch(RESET_TABLES.map((table) => db.prepare(`DELETE FROM ${table}`)));
+}
 
 export async function createMockD1(): Promise<{
   db: D1Database;
@@ -36,13 +67,9 @@ export async function createMockD1(): Promise<{
 
   try {
     const db = (await mf.getD1Database("DB")) as unknown as D1Database;
-    for (const sql of MIGRATION_SQLS) {
-      const statements = sql
-        .split(";")
-        .map((stmt) => stmt.trim())
-        .filter(Boolean);
-      for (const stmt of statements) {
-        await db.prepare(stmt).run();
+    for (const statements of MIGRATION_STATEMENTS) {
+      if (statements.length) {
+        await db.batch(statements.map((stmt) => db.prepare(stmt)));
       }
     }
     return {

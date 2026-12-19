@@ -7,7 +7,6 @@ import {
 } from "../../src/integrations/registry";
 import type {
   CatalogToolInput,
-  GoogleAdapterContext,
   IntegrationCryptoEnv,
   McpConnectionView,
   McpToolPermission,
@@ -48,7 +47,6 @@ export async function seedGoogleMcpConnection(input: {
 }): Promise<{
   connection: McpConnectionView;
   grantId: string | null;
-  context: GoogleAdapterContext;
 }> {
   const { db, env, userId, service } = input;
   const defaults = SERVICE_DEFAULTS[service];
@@ -109,17 +107,7 @@ export async function seedGoogleMcpConnection(input: {
     }
   }
 
-  const context: GoogleAdapterContext = {
-    connectionId: connection.id,
-    connectionName: connection.name,
-    endpointUrl: connection.endpointUrl,
-    endpointHost: connection.endpointHost,
-    grantId: connection.activeGrantId,
-    clientCaptureId: "test-capture",
-    stepPrefix: "step-0",
-  };
-
-  return { connection, grantId: connection.activeGrantId, context };
+  return { connection, grantId: connection.activeGrantId };
 }
 
 export async function ensureTestUser(db: D1Database, userId: string, nowIso = "2026-01-01T00:00:00Z") {

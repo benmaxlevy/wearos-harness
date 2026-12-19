@@ -52,12 +52,10 @@ sealed interface CaptureState {
         val text: String,
         val searchUsed: Boolean,
         val actionSummary: String?,
-        val canUndo: Boolean,
         val fromHistory: Boolean = false,
         val historyTurns: List<ConversationTurn> = emptyList(),
         val searchSourceCount: Int? = null,
         val conversationId: String? = null,
-        val undoAvailability: String? = null,
         val outcome: String? = null,
         val confirmedActionCount: Int? = null,
         val mcpActions: List<McpActionDto> = emptyList(),
@@ -68,18 +66,17 @@ sealed interface CaptureState {
         val captureId: String,
         val displaySummary: String,
         val displaySubtitle: String,
-        val undoAvailability: String? = null,
         val outcome: String? = null,
         val confirmedActionCount: Int? = null,
         val mcpActions: List<McpActionDto> = emptyList(),
         val actions: List<CaptureActionDto> = emptyList(),
+        val clientCaptureId: String = "",
     ) : CaptureState
 
     data class UnknownOutcome(
         val displaySummary: String,
         val captureId: String? = null,
         val confirmedActionCount: Int? = null,
-        val undoAvailability: String? = null,
         val actions: List<CaptureActionDto> = emptyList(),
         val mcpActions: List<McpActionDto> = emptyList(),
         val connectionName: String? = null,
@@ -90,37 +87,13 @@ sealed interface CaptureState {
         val providerName: String,
         val actionLabel: String,
         val displaySummary: String,
-        val partialCaptureId: String? = null,
         val completedSummary: String? = null,
-        val partialUndoAvailable: String? = null,
-        val partialActions: List<CaptureActionDto> = emptyList(),
-        val partialMcpActions: List<McpActionDto> = emptyList(),
     ) : CaptureState
 
     data class NoIntegrations(val setupUrl: String, val displaySummary: String) : CaptureState
 
-    data class PartialUndo(
-        val captureId: String,
-        val revertedCount: Int,
-        val remainingCount: Int,
-        val irreversibleCount: Int,
-        val displaySummary: String,
-        val revertedSummary: String? = null,
-        val irreversibleLabels: List<String> = emptyList(),
-    ) : CaptureState
-
-    data class Undoing(
-        val captureId: String,
-    ) : CaptureState
-
-    data class Undone(
-        val captureId: String,
-    ) : CaptureState
-
     data class ApprovalRequired(
         val approval: ApprovalPromptDto,
-        val pendingCaptureId: String?,
-        val isUndo: Boolean,
         val originalClientCaptureId: String?,
         val audioFilePath: String?,
         val mimeType: String?,
@@ -134,18 +107,11 @@ sealed interface CaptureState {
         val clientCaptureId: String,
     ) : CaptureState
 
-    data class ReconnectGoogle(
-        val setupUrl: String,
-        val displaySummary: String,
-        val partialCompletedSummary: String? = null,
-    ) : CaptureState
-
     data class ReconnectIntegration(
         val setupUrl: String,
         val providerName: String,
         val displaySummary: String,
         val retryClientCaptureId: String?,
-        val isUndo: Boolean = false,
         val connectionId: String? = null,
         val partialCompletedSummary: String? = null,
     ) : CaptureState

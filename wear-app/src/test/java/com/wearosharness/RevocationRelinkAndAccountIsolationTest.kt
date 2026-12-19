@@ -100,29 +100,6 @@ class RevocationRelinkAndAccountIsolationTest {
     }
 
     @Test
-    fun revokedDevice401OnUndo_pausesAuthAndPromptsRelink() = runTest {
-        val controller = CaptureController(
-            apiClient = apiClient,
-            credentialStore = credentialStore,
-            queueManager = queueManager,
-            scope = this,
-            readAudioBytes = audioFiles.reader,
-            deleteAudioFile = audioFiles.deleter,
-        )
-
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(401)
-                .setBody("""{"error":"unauthorized","display_summary":"Unauthorized"}"""),
-        )
-
-        val state = controller.submitUndo("cap_undo_1")
-        assertTrue(state is CaptureState.LinkRequired)
-        assertNull(credentialStore.getCredential())
-        assertTrue(credentialStore.isAuthPaused())
-    }
-
-    @Test
     fun relinkingSameAccount_resumesAndUploadsQueuedCapturesWithNewToken() = runTest {
         val controller = CaptureController(
             apiClient = apiClient,

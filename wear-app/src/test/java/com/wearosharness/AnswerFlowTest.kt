@@ -5,6 +5,7 @@ import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.network.WorkerApiClient
 import com.wearosharness.testutil.*
 import com.wearosharness.ui.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -36,7 +37,7 @@ class AnswerFlowTest {
             assertTrue(server.takeRequest().body.readUtf8().contains("previous_client_capture_id"))
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"google_authorization_required"}"""))
             val third = controller.beginRecording()!!; files.put("c")
-            assertTrue(controller.submitRecording(third.clientCaptureId, "c") is CaptureState.ReconnectGoogle)
+            assertTrue(controller.submitRecording(third.clientCaptureId, "c") is CaptureState.ReconnectIntegration)
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap3","answer":"Recovered"}"""))
             val recovered = controller.retryAfterGoogleReconnect() as CaptureState.Answer
             assertEquals("Recovered", recovered.text)
@@ -47,7 +48,7 @@ class AnswerFlowTest {
         } finally { server.shutdown() }
     }
 
-    @Test fun mixedAnswerUndoSearchEdgeCasesAndPendingCount() = runTest {
+    @Test fun mixedAnswerSearchEdgeCasesPendingCountAndReplyFromConfirmed() = runTest {
         val server = MockWebServer(); server.start()
         try {
             val api = WorkerApiClient(server.url("/").toString())
@@ -80,48 +81,145 @@ class AnswerFlowTest {
             controller.dismissHistory()
             assertEquals(1, (controller.state.value as CaptureState.Ready).pendingCount)
 
-            // Go online: mixed answer + action -> Undo keeps answer visible with canUndo=false & "Undone"
+            // Go online: mixed answer + action shows both and allows follow-up
             online = true
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_mix","transcript":"Schedule & answer","answer":"Two meetings.","search_used":true,"search_source_count":0,"actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"t1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
             val mixRec = controller.beginRecording()!!; files.put("mix")
             val mixed = controller.submitRecording(mixRec.clientCaptureId, "mix") as CaptureState.Answer
             assertTrue(mixed.searchUsed); assertNull(mixed.searchSourceCount)
-            assertTrue(mixed.canUndo); assertEquals("Reminder added", mixed.actionSummary)
+            assertEquals("Reminder added", mixed.actionSummary)
+            assertEquals("Two meetings.", mixed.text)
 
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_mix","undone":true,"reverted_count":1}"""))
-            val undone = controller.submitUndo("cap_mix") as CaptureState.Answer
-            assertFalse(undone.canUndo); assertEquals("Undone", undone.actionSummary)
-            assertEquals("Two meetings.", undone.text)
-
-            // Follow-up without count omits count while keeping searchUsed = true; cancel preserves undone state
+            // Follow-up without count omits count while keeping searchUsed = true
             controller.beginRecording(); controller.cancelRecording()
-            assertEquals(undone, controller.state.value)
+            assertEquals(mixed, controller.state.value)
 
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_fu1","answer":"Free after 2.","search_used":true}"""))
             val fu1 = controller.beginRecording()!!; files.put("fu1")
             val fu1Ans = controller.submitRecording(fu1.clientCaptureId, "fu1") as CaptureState.Answer
             assertTrue(fu1Ans.searchUsed); assertNull(fu1Ans.searchSourceCount)
 
-            // Action-only capture after dismissing answer -> Confirmed -> Undone
+            // Action-only capture after dismissing answer -> Confirmed carries clientCaptureId and supports Reply
             controller.dismissAnswer()
             assertTrue(controller.state.value is CaptureState.Ready)
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_act","transcript":"Buy milk","actions":[{"domain":"tasks","op":"create","title":"Buy milk","external_id":"t2","detail":"Tasks"}],"display_summary":"Task added","display_subtitle":"Buy milk"}"""))
             val actRec = controller.beginRecording()!!; files.put("act")
             assertFalse(actRec.isFollowUp)
-            assertTrue(controller.submitRecording(actRec.clientCaptureId, "act") is CaptureState.Confirmed)
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_act","undone":true,"reverted_count":1}"""))
-            assertTrue(controller.submitUndo("cap_act") is CaptureState.Undone)
+            val confirmed = controller.submitRecording(actRec.clientCaptureId, "act") as CaptureState.Confirmed
+            assertEquals(actRec.clientCaptureId, confirmed.clientCaptureId)
 
-            // Verify request chain: history list, mix (no prev), fu1 (prev=mix), act (no prev)
+            // Cancelling a Reply recording restores Confirmed; speaking "undo that" sends previous_client_capture_id
+            val cancelledReply = controller.beginRecording()!!
+            assertTrue(cancelledReply.isFollowUp)
+            controller.cancelRecording()
+            assertEquals(confirmed, controller.state.value)
+
+            val replyRec = controller.beginRecording()!!; files.put("reply")
+            assertTrue(replyRec.isFollowUp)
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"approval_required","display_summary":"Confirm","approval":{"id":"appr-reply","service":"tasks","tool":"delete_task","message":"Delete Buy milk?","question":"Approve?","allow_once":true}}"""))
+            val replyApproval = controller.submitRecording(replyRec.clientCaptureId, "reply") as CaptureState.ApprovalRequired
+            assertEquals(actRec.clientCaptureId, replyApproval.previousClientCaptureId)
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_reply","answer":"Removed Buy milk.","actions":[]}"""))
+            val replyAnswer = controller.submitApprovalDecision("allow_once") as CaptureState.Answer
+            assertEquals("Removed Buy milk.", replyAnswer.text)
+
+            // Verify request chain: history list, mix (no prev), fu1 (prev=mix), act (no prev), reply (prev=act), replay (prev=act)
             assertEquals("/v1/conversations?limit=20", server.takeRequest().path)
             val mixReq = server.takeRequest().body.readUtf8()
             assertFalse(mixReq.contains("previous_client_capture_id"))
-            server.takeRequest() // DELETE cap_mix
             val fu1Req = server.takeRequest().body.readUtf8()
             assertTrue(fu1Req.contains("previous_client_capture_id"))
             assertTrue(fu1Req.contains(mixRec.clientCaptureId))
             val actReq = server.takeRequest().body.readUtf8()
             assertFalse(actReq.contains("previous_client_capture_id"))
+            val replyReq = server.takeRequest().body.readUtf8()
+            assertTrue(replyReq.contains("previous_client_capture_id"))
+            assertTrue(replyReq.contains(actRec.clientCaptureId))
+            val replayReq = server.takeRequest()
+            assertEquals("allow_once", replayReq.getHeader("X-Approval-Decision"))
+            assertTrue(replayReq.body.readUtf8().contains(actRec.clientCaptureId))
+        } finally { server.shutdown() }
+    }
+
+    @Test fun replyFromConfirmedHandlesReconnectRelinkAuthAndEarlyExitClearing() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            var id = 0
+            var online = true
+            val controller = CaptureController(
+                api, store, queue, this,
+                uuidProvider = { "conf_${++id}" },
+                isOnlineProvider = { online },
+                readAudioBytes = files.reader,
+                deleteAudioFile = files.deleter,
+            )
+            controller.initialize()
+
+            // 1. Confirmed -> Reply -> GoogleAuthRequired -> retryAfterGoogleReconnect preserves previous_client_capture_id
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_c1","client_capture_id":"server_override_id","transcript":"Add task","actions":[{"domain":"tasks","op":"create","title":"Dentist","external_id":"t1","detail":"Tasks"}],"display_summary":"Task added","display_subtitle":"Dentist"}"""))
+            val firstRec = controller.beginRecording()!!; files.put("c1")
+            val firstConfirmed = controller.submitRecording(firstRec.clientCaptureId, "c1") as CaptureState.Confirmed
+            assertEquals(firstRec.clientCaptureId, firstConfirmed.clientCaptureId)
+
+            val reconnReply = controller.beginRecording()!!; files.put("r1")
+            assertTrue(reconnReply.isFollowUp)
+            server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"google_authorization_required","display_summary":"Reconnect Google"}"""))
+            assertTrue(controller.submitRecording(reconnReply.clientCaptureId, "r1") is CaptureState.ReconnectIntegration)
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_c2","transcript":"Undo that","actions":[],"display_summary":"Task removed","display_subtitle":"Dentist"}"""))
+            val secondConfirmed = controller.retryAfterGoogleReconnect() as CaptureState.Confirmed
+            assertEquals(reconnReply.clientCaptureId, secondConfirmed.clientCaptureId)
+            server.takeRequest()
+            assertTrue(server.takeRequest().body.readUtf8().contains(firstRec.clientCaptureId))
+            assertTrue(server.takeRequest().body.readUtf8().contains(firstRec.clientCaptureId))
+
+            // 2. Confirmed -> Reply -> QueuedOffline -> cancelRecording returns to Ready (does not resurrect Confirmed)
+            online = false
+            val offlineReply = controller.beginRecording()!!; files.put("off_r")
+            assertTrue(offlineReply.isFollowUp)
+            assertTrue(controller.submitRecording(offlineReply.clientCaptureId, "off_r") is CaptureState.QueuedOffline)
+            controller.cancelRecording()
+            assertTrue(controller.state.value is CaptureState.Ready)
+
+            // 3. Confirmed -> Reply -> empty audio -> cancelRecording returns to Ready (does not resurrect Confirmed)
+            online = true
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_c3","transcript":"Add note","actions":[],"display_summary":"Added","display_subtitle":"Note"}"""))
+            val rec3 = controller.beginRecording()!!; files.put("c3")
+            assertTrue(controller.submitRecording(rec3.clientCaptureId, "c3") is CaptureState.Confirmed)
+            val emptyReply = controller.beginRecording()!!
+            assertTrue(emptyReply.isFollowUp)
+            assertTrue(controller.submitRecording(emptyReply.clientCaptureId, "missing_audio") is CaptureState.Error)
+            controller.cancelRecording()
+            assertTrue(controller.state.value is CaptureState.Ready)
+
+            // 4. Confirmed -> Reply -> 401 UnauthorizedDevice clears previousConfirmed
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_c4","transcript":"Add event","actions":[],"display_summary":"Added","display_subtitle":"Event"}"""))
+            val rec4 = controller.beginRecording()!!; files.put("c4")
+            assertTrue(controller.submitRecording(rec4.clientCaptureId, "c4") is CaptureState.Confirmed)
+            val unauthReply = controller.beginRecording()!!; files.put("u4")
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"unauthorized","display_summary":"Unauthorized"}"""))
+            assertTrue(controller.submitRecording(unauthReply.clientCaptureId, "u4") is CaptureState.LinkRequired)
+            store.saveCredential(StoredDeviceCredential("token2", "user", "device", "Watch", "now"))
+            controller.initialize()
+            val after401 = controller.beginRecording()!!
+            assertFalse(after401.isFollowUp)
+            controller.cancelRecording()
+            assertTrue(controller.state.value is CaptureState.Ready)
+
+            // 5. Confirmed -> requestRelink clears previousConfirmed so next recording is fresh
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_c5","transcript":"Add event","actions":[],"display_summary":"Added","display_subtitle":"Event"}"""))
+            val rec5 = controller.beginRecording()!!; files.put("c5")
+            assertTrue(controller.submitRecording(rec5.clientCaptureId, "c5") is CaptureState.Confirmed)
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"display_summary":"Unavailable"}"""))
+            controller.requestRelink()
+            controller.state.first { it is CaptureState.LinkRequired && !it.isLoading }
+            store.saveCredential(StoredDeviceCredential("token3", "user", "device", "Watch", "now"))
+            controller.initialize()
+            val afterRelink = controller.beginRecording()!!
+            assertFalse(afterRelink.isFollowUp)
         } finally { server.shutdown() }
     }
 }

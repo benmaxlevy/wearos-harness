@@ -1,10 +1,17 @@
-import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { app } from "../src/index";
-import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
-import { mockKv } from "./helpers/mockKv";
+import { sha256Hex } from "../src/auth";
+import { claimCaptureState, getCaptureState, putCaptureJournalStep } from "../src/db";
+import { deleteConversation } from "../src/history";
+import {
+  createPendingApprovalInvocation,
+  denyPendingInvocation,
+  hasApprovalForCapture,
+} from "../src/integrations/journal";
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
 import { McpExecutionError } from "../src/integrations/dispatcher";
+import { createMockD1 } from "./helpers/mockD1";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
 const id = "550e8400-e29b-41d4-a716-446655440000";
@@ -14,6 +21,8 @@ const body = {
   timezone: "America/New_York",
   client_capture_id: id,
 };
+let db: D1Database;
+let dispose: () => Promise<void>;
 let env: Env;
 const original = Object.getOwnPropertyDescriptor(
   crypto.subtle,
@@ -34,17 +43,39 @@ const post = (payload: unknown = body, headers: Record<string, string> = {}) =>
     },
     env,
   );
+beforeAll(async () => {
+  ({ db, dispose } = await createMockD1());
+});
+afterAll(async () => {
+  await dispose?.();
+});
 beforeEach(async () => {
-  const devices = mockDeviceAuth();
-  env = { PIPELINE_KV: mockKv(), DB: devices.db } as Env;
-  await devices.add("token", "alice");
+  await db.batch([
+    db.prepare("DELETE FROM capture_journal_steps"),
+    db.prepare("DELETE FROM capture_state"),
+    db.prepare("DELETE FROM conversation_turns"),
+    db.prepare("DELETE FROM conversations"),
+    db.prepare("DELETE FROM deleted_conversation_captures"),
+    db.prepare("DELETE FROM devices"),
+    db.prepare("DELETE FROM users"),
+  ]);
+  await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('alice','sub_alice','2026','2026')").run();
+  await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('bob','sub_bob','2026','2026')").run();
+  await db.prepare("INSERT INTO devices(id,user_id,label,token_hash,created_at) VALUES('d_alice','alice','watch',?,'2026')").bind(await sha256Hex("token")).run();
+  await db.prepare("INSERT INTO devices(id,user_id,label,token_hash,created_at) VALUES('d_bob','bob','watch',?,'2026')").bind(await sha256Hex("bob-token")).run();
+  env = {
+    DB: db,
+    GEMINI_MODEL: "test",
+    GEMINI_API_KEY: "key",
+    GOOGLE_CLIENT_ID: "cid",
+    GOOGLE_CLIENT_SECRET: "csecret",
+  };
   vi.mocked(runCaptureAgent)
     .mockReset()
     .mockResolvedValue({
       status: "ok",
       transcript: "hello",
       actions: [],
-      undoEntries: [],
       display_summary: "s".repeat(90),
       display_subtitle: "t".repeat(60),
     });
@@ -59,9 +90,17 @@ afterEach(() => {
   else Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
   vi.restoreAllMocks();
 });
-it("rejects removed administrative routes and unknown credentials", async () => {
-  for (const [method, path] of [["POST", "/admin/keys"], ["POST", "/admin/migrate-owner"], ["GET", "/auth/login"], ["GET", "/auth/callback"], ["POST", "/setup/google/connect"], ["GET", "/setup/google/callback"]] as const) {
-    expect((await app.request(path, { method }, env)).status).toBe(404);
+it("rejects removed administrative and undo routes and unknown credentials", async () => {
+  for (const [method, path] of [
+    ["POST", "/admin/keys"],
+    ["POST", "/admin/migrate-owner"],
+    ["GET", "/auth/login"],
+    ["GET", "/auth/callback"],
+    ["POST", "/setup/google/connect"],
+    ["GET", "/setup/google/callback"],
+    ["DELETE", "/v1/capture/cap_any"],
+  ] as const) {
+    expect((await app.request(path, { method, headers: { Authorization: "Bearer token" } }, env)).status).toBe(404);
   }
   expect((await post(body, { Authorization: "Bearer unknown" })).status).toBe(401);
 });
@@ -83,8 +122,7 @@ it("validates JSON metadata and exact content type before calling the agent", as
   });
   expect(runCaptureAgent).not.toHaveBeenCalled();
 });
-it("creates bounded displays and caches per user with 24 hour snapshots", async () => {
-  const put = vi.spyOn(env.PIPELINE_KV, "put");
+it("creates bounded displays and caches non-history completions in D1 capture_state", async () => {
   const first = await post();
   expect(first.status).toBe(201);
   const result = (await first.json()) as {
@@ -94,60 +132,72 @@ it("creates bounded displays and caches per user with 24 hour snapshots", async 
   };
   expect(result.display_summary.length).toBeLessThanOrEqual(48);
   expect(result.display_subtitle.length).toBeLessThanOrEqual(32);
-  expect(put).toHaveBeenCalledWith(`undo:alice:${result.capture_id}`, "[]", {
-    expirationTtl: 86400,
-  });
-  expect(put).toHaveBeenCalledWith(`idem:alice:${id}`, expect.any(String), {
-    expirationTtl: 86400,
-  });
-  expect(await (await post()).json()).toEqual(result);
-  expect((await post()).status).toBe(200);
+  const row = await getCaptureState(db, "alice", id, new Date().toISOString());
+  expect(row?.capture_id).toBe(result.capture_id);
+  expect(row?.response_json).toBeTruthy();
+  const replay = await post();
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toEqual(result);
   expect(runCaptureAgent).toHaveBeenCalledTimes(1);
 });
 
-it("classifies generic reads, errors, and confirmed writes separately for Undo metadata", async () => {
+it("classifies generic reads, errors, and confirmed writes accurately", async () => {
   const summary = {
     invocationId: "inv-1", connectionId: "conn-1", connectionName: "Remote",
     toolName: "lookup", isReadOnly: true, isError: false, summary: "Read completed",
     truncated: false, undoAvailable: false as const,
   };
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: "ok", transcript: "hello", actions: [], undoEntries: [], mcpActions: [summary],
+    status: "ok", transcript: "hello", actions: [], mcpActions: [summary],
     display_summary: "Read completed", display_subtitle: "",
   });
   const readResponse = await post(body, { "Idempotency-Key": id });
-  expect(await readResponse.json()).toMatchObject({ undo_available: "unavailable", mcp_actions: [{ isReadOnly: true, isError: false }] });
-  const readCaptureId = (await env.PIPELINE_KV.get<{ capture_id: string }>(`idem:alice:${id}`, "json"))!.capture_id;
-  expect(await env.PIPELINE_KV.get(`undo-meta:alice:${readCaptureId}`, "json")).toMatchObject({ irreversible_count: 0 });
+  expect(await readResponse.json()).toMatchObject({
+    actions: [],
+    undo_available: "unavailable",
+    confirmed_action_count: 0,
+    outcome: "no_changes",
+    mcp_actions: [{ isReadOnly: true, isError: false }],
+  });
 
   const errorId = "550e8400-e29b-41d4-a716-446655440001";
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: "ok", transcript: "hello", actions: [], undoEntries: [],
+    status: "ok", transcript: "hello", actions: [],
     mcpActions: [{ ...summary, invocationId: "inv-2", isReadOnly: false, isError: true, summary: "Remote rejected" }],
     display_summary: "Remote rejected", display_subtitle: "",
   });
-  expect(await (await post({ ...body, client_capture_id: errorId }, { "Idempotency-Key": errorId })).json()).toMatchObject({ undo_available: "unavailable", outcome: "failed", confirmed_action_count: 0, mcp_actions: [{ isError: true }] });
+  expect(await (await post({ ...body, client_capture_id: errorId }, { "Idempotency-Key": errorId })).json()).toMatchObject({
+    actions: [],
+    undo_available: "unavailable",
+    outcome: "failed",
+    confirmed_action_count: 0,
+    mcp_actions: [{ isError: true }],
+  });
 
   const writeId = "550e8400-e29b-41d4-a716-446655440002";
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: "ok", transcript: "hello", actions: [], undoEntries: [],
+    status: "ok", transcript: "hello", actions: [],
     mcpActions: [{ ...summary, invocationId: "inv-3", isReadOnly: false, summary: "Remote write confirmed" }],
     display_summary: "Remote write confirmed", display_subtitle: "",
   });
   const writeResponse = await post({ ...body, client_capture_id: writeId }, { "Idempotency-Key": writeId });
-  const writeResult = await writeResponse.json() as { capture_id: string; undo_available: string };
-  expect(writeResult.undo_available).toBe("unavailable");
-  expect(await env.PIPELINE_KV.get(`undo-meta:alice:${writeResult.capture_id}`, "json")).toMatchObject({ irreversible_count: 1 });
+  expect(await writeResponse.json()).toMatchObject({
+    actions: [],
+    undo_available: "unavailable",
+    confirmed_action_count: 1,
+    outcome: "completed",
+  });
 });
 it("keeps a partial capture awaiting connection authorization resumable under its original ID", async () => {
   const summary = { invocationId: "inv-1", connectionId: "conn-1", connectionName: "Remote", toolName: "write", isReadOnly: false, isError: false, summary: "Write confirmed", truncated: false, undoAvailable: false as const };
-  const result = { status: "ok" as const, transcript: "hello", actions: [], undoEntries: [], mcpActions: [summary], display_summary: "Done", display_subtitle: "" };
+  const result = { status: "ok" as const, transcript: "hello", actions: [], mcpActions: [summary], display_summary: "Done", display_subtitle: "" };
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({ ...result, failure: new McpExecutionError("connection_authorization_required", "Reconnect another server", { connectionId: "conn-2", connectionName: "Second" }) }).mockResolvedValueOnce(result);
   const pending = await post();
   expect(pending.status).toBe(403);
   const pendingBody = await pending.json() as { capture_id: string };
-  expect(pendingBody).toMatchObject({ error: "connection_authorization_required", outcome: "partial", irreversible_count: 1 });
-  expect(await env.PIPELINE_KV.get(`idem:alice:${id}`)).toBeNull();
+  expect(pendingBody).toMatchObject({ error: "connection_authorization_required", outcome: "partial", confirmed_action_count: 1 });
+  const row = await getCaptureState(db, "alice", id, new Date().toISOString());
+  expect(row?.response_json).toBeNull();
   const resumed = await post();
   expect(resumed.status).toBe(201);
   expect(await resumed.json()).toMatchObject({ capture_id: pendingBody.capture_id, outcome: "completed", confirmed_action_count: 1 });
@@ -183,7 +233,6 @@ it.each([
     status,
     transcript: "",
     actions: [],
-    undoEntries: [],
     display_summary: "",
     display_subtitle: "",
   });
@@ -194,14 +243,30 @@ it.each([
     display_summary: summary,
   });
 });
-it("maps storage failures to 502", async () => {
-  vi.spyOn(env.PIPELINE_KV, "get").mockRejectedValueOnce(new Error("secret"));
-  const response = await post();
-  expect(response.status).toBe(502);
-  expect(JSON.stringify(await response.json())).not.toContain("secret");
+it("maps storage failures to 502 without leaking secrets", async () => {
+  const originalDb = env.DB;
+  env.DB = new Proxy(originalDb, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => {
+          if (query.includes("capture_state")) throw new Error("secret");
+          return target.prepare(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  try {
+    const response = await post();
+    expect(response.status).toBe(502);
+    expect(JSON.stringify(await response.json())).not.toContain("secret");
+  } finally {
+    env.DB = originalDb;
+  }
 });
 
-it("rejects an in-flight duplicate and serves its later retry from cache", async () => {
+it("rejects an in-flight duplicate and serves its later retry from D1 cache", async () => {
   let release!: () => void;
   let entered!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -214,7 +279,6 @@ it("rejects an in-flight duplicate and serves its later retry from cache", async
     status: "ok" as const,
     transcript: "hello",
     actions: [],
-    undoEntries: [],
     display_summary: "ok",
     display_subtitle: "ok",
   };
@@ -232,50 +296,37 @@ it("rejects an in-flight duplicate and serves its later retry from cache", async
   expect(runCaptureAgent).toHaveBeenCalledTimes(1);
 });
 
-it.each(["undo", "idem"])(
-  "retries capture result storage when %s persistence fails",
-  async (failedKey) => {
-    const entries = [
-      {
-        domain: "tasks" as const,
-        op: "create" as const,
-        external_id: "task",
-        container_id: "list",
-        before_snapshot: null,
-        undone: false,
-      },
-    ];
-    vi.mocked(runCaptureAgent).mockResolvedValue({
-      status: "ok",
-      transcript: "hello",
-      actions: [],
-      undoEntries: entries,
-      display_summary: "ok",
-      display_subtitle: "ok",
-    });
-    const originalPut = env.PIPELINE_KV.put.bind(env.PIPELINE_KV);
-    let fail = true;
-    vi.spyOn(env.PIPELINE_KV, "put").mockImplementation(
-      async (key, value, options) => {
-        if (fail && key.startsWith(`${failedKey}:`)) {
-          fail = false;
-          throw new Error("storage secret");
-        }
-        return originalPut(key, value, options);
-      },
-    );
+it("retries capture result storage when D1 response persistence fails", async () => {
+  const originalDb = env.DB;
+  let fail = true;
+  env.DB = new Proxy(originalDb, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => {
+          if (fail && query.includes("SET response_json = ?")) {
+            fail = false;
+            throw new Error("storage secret");
+          }
+          return target.prepare(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  try {
     const response = await post();
     expect(response.status).toBe(502);
+    expect(JSON.stringify(await response.json())).not.toContain("storage secret");
     expect((await post()).status).toBe(201);
-    expect(JSON.stringify(await response.json())).not.toContain(
-      "storage secret",
-    );
-  },
-);
+  } finally {
+    env.DB = originalDb;
+  }
+});
 
 it("preserves full answers and bounded follow-up context across retries", async () => {
   const answer = "Long answer. ".repeat(30);
-  vi.mocked(runCaptureAgent).mockResolvedValue({ status: "ok", transcript: "question", actions: [], undoEntries: [], display_summary: "Answer", display_subtitle: "", answer });
+  vi.mocked(runCaptureAgent).mockResolvedValue({ status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "", answer });
   const first = await post();
   expect((await first.json() as { answer: string }).answer).toBe(answer);
   const nextId = "550e8400-e29b-41d4-a716-446655440001";
@@ -291,15 +342,12 @@ it("preserves full answers and bounded follow-up context across retries", async 
 });
 
 it("rejects unavailable or other-account follow-up context and supports multipart references", async () => {
-  await post();
+  vi.mocked(runCaptureAgent).mockResolvedValue({ status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "", answer: "An answer" });
+  expect((await post()).status).toBe(201);
   const otherId = "550e8400-e29b-41d4-a716-446655440002";
   const missing = "550e8400-e29b-41d4-a716-446655440003";
   expect((await post({ ...body, client_capture_id: otherId, previous_client_capture_id: missing }, { "Idempotency-Key": otherId })).status).toBe(404);
-  const devices = mockDeviceAuth();
-  await devices.add("bob-token", "bob");
-  env.DB = devices.db;
   expect((await post({ ...body, client_capture_id: otherId, previous_client_capture_id: id }, { Authorization: "Bearer bob-token", "Idempotency-Key": otherId })).status).toBe(404);
-  await devices.add("token", "alice");
   const form = new FormData();
   form.set("audio", new File(["a"], "a.m4a", { type: "audio/mp4" }));
   form.set("recorded_at", body.recorded_at);
@@ -310,6 +358,7 @@ it("rejects unavailable or other-account follow-up context and supports multipar
 });
 
 it("limits a chain of follow-ups to four recent exchanges", async () => {
+  vi.mocked(runCaptureAgent).mockResolvedValue({ status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "", answer: "An answer" });
   let previous = id;
   expect((await post()).status).toBe(201);
   for (let n = 1; n <= 5; n++) {
@@ -320,15 +369,177 @@ it("limits a chain of follow-ups to four recent exchanges", async () => {
   expect(vi.mocked(runCaptureAgent).mock.calls[5]?.[2].context).toHaveLength(8);
 });
 
-it("returns live search attribution without persisting grounded content", async () => {
-  vi.mocked(runCaptureAgent).mockResolvedValueOnce({ status: "ok", transcript: "question", actions: [], undoEntries: [], display_summary: "Answer", display_subtitle: "", answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>" });
+it("returns live search attribution without persisting grounded suggestions in D1", async () => {
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "",
+    answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>",
+  });
   const response = await post();
   expect(response.status).toBe(201);
-  expect(await response.json()).toMatchObject({ answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>" });
-  expect(await env.PIPELINE_KV.get(`idem:alice:${id}`)).toBeNull();
-  expect(await env.PIPELINE_KV.get(`context:alice:${id}`)).toBeNull();
-  const retry = await post();
+  expect(await response.json()).toMatchObject({
+    answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>",
+  });
+  const row = await getCaptureState(db, "alice", id, new Date().toISOString());
+  expect(row?.search_nonreplayable).toBe(1);
+  expect(row?.response_json).toBeNull();
+  const replay = await post();
+  expect(replay.status).toBe(200);
+  const replayBody = (await replay.json()) as Record<string, unknown>;
+  expect(replayBody).toMatchObject({ answer: "grounded answer", search_used: true, search_source_count: 2 });
+  expect(replayBody.search_suggestions_html).toBeUndefined();
+  expect(runCaptureAgent).toHaveBeenCalledOnce();
+
+  const nonHistoryId = "550e8400-e29b-41d4-a716-446655440020";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "",
+    search_used: true, search_source_count: 1, search_suggestions_html: "<div>ephemeral</div>",
+  });
+  expect((await post({ ...body, client_capture_id: nonHistoryId }, { "Idempotency-Key": nonHistoryId })).status).toBe(201);
+  const retry = await post({ ...body, client_capture_id: nonHistoryId }, { "Idempotency-Key": nonHistoryId });
   expect(retry.status).toBe(409);
   expect(await retry.json()).toMatchObject({ error: "search_replay_unavailable", actions: [] });
-  expect(runCaptureAgent).toHaveBeenCalledOnce();
+});
+
+it("enforces cross-isolate D1 leases, takes over expired leases, and extends parent expiry for journal steps", async () => {
+  const leaseCapId = "550e8400-e29b-41d4-a716-446655440030";
+  const fp = await sha256Hex(JSON.stringify([body.recorded_at, body.timezone, "text", body.transcript, ""]));
+  const nowMs = Date.now();
+  await claimCaptureState(db, {
+    userId: "alice",
+    clientCaptureId: leaseCapId,
+    captureId: "cap_active_lease",
+    fingerprint: fp,
+    leaseToken: "other-isolate-token",
+    leaseUntil: new Date(nowMs + 60_000).toISOString(),
+    nowIso: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + 60_000).toISOString(),
+  });
+  const blocked = await post({ ...body, client_capture_id: leaseCapId }, { "Idempotency-Key": leaseCapId });
+  expect(blocked.status).toBe(502);
+  expect(runCaptureAgent).not.toHaveBeenCalled();
+
+  const extendedExpiry = new Date(nowMs + 172_800_000).toISOString();
+  await putCaptureJournalStep(db, {
+    userId: "alice",
+    clientCaptureId: leaseCapId,
+    stepKey: "gemini-0",
+    value: { ok: true },
+    expiresAt: extendedExpiry,
+  });
+  expect((await getCaptureState(db, "alice", leaseCapId, new Date(nowMs).toISOString()))?.expires_at).toBe(extendedExpiry);
+
+  // Expire the other isolate's lease and confirm takeover succeeds.
+  await db
+    .prepare("UPDATE capture_state SET in_flight_until = ? WHERE user_id = 'alice' AND client_capture_id = ?")
+    .bind(new Date(nowMs - 1_000).toISOString(), leaseCapId)
+    .run();
+  const takenOver = await post({ ...body, client_capture_id: leaseCapId }, { "Idempotency-Key": leaseCapId });
+  expect(takenOver.status).toBe(201);
+  expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+  const afterRelease = await getCaptureState(db, "alice", leaseCapId, new Date(nowMs).toISOString());
+  expect(afterRelease?.lease_token).toBeNull();
+  expect(afterRelease?.in_flight_until).toBeNull();
+});
+
+it("does not create capture_state when rejecting unknown approval IDs or missing context", async () => {
+  const badApprovalCap = "550e8400-e29b-41d4-a716-446655440031";
+  const badApproval = await post(
+    { ...body, client_capture_id: badApprovalCap },
+    {
+      "Idempotency-Key": badApprovalCap,
+      "X-Approval-Id": "550e8400-e29b-41d4-a716-446655440099",
+      "X-Approval-Decision": "allow_once",
+    },
+  );
+  expect(badApproval.status).toBe(404);
+  expect(await getCaptureState(db, "alice", badApprovalCap, new Date().toISOString())).toBeNull();
+
+  const badCtxCap = "550e8400-e29b-41d4-a716-446655440032";
+  const badCtx = await post(
+    { ...body, client_capture_id: badCtxCap, previous_client_capture_id: "550e8400-e29b-41d4-a716-446655440098" },
+    { "Idempotency-Key": badCtxCap },
+  );
+  expect(badCtx.status).toBe(404);
+  expect(await getCaptureState(db, "alice", badCtxCap, new Date().toISOString())).toBeNull();
+  expect(runCaptureAgent).not.toHaveBeenCalled();
+});
+
+it("returns 409 search_replay_unavailable with mcp_actions on retry after grounded follow-up thread is deleted", async () => {
+  const rootId = "550e8400-e29b-41d4-a716-446655440040";
+  const followId = "550e8400-e29b-41d4-a716-446655440041";
+  const summary = {
+    invocationId: "inv-g1",
+    connectionId: "conn-1",
+    connectionName: "Remote",
+    toolName: "write",
+    isReadOnly: false,
+    isError: false,
+    summary: "Write confirmed",
+    truncated: false,
+    undoAvailable: false as const,
+  };
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok",
+    transcript: "Root question",
+    actions: [],
+    display_summary: "Answer",
+    display_subtitle: "",
+    answer: "Root answer",
+  });
+  expect((await post({ ...body, client_capture_id: rootId }, { "Idempotency-Key": rootId })).status).toBe(201);
+
+  vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
+    await deleteConversation(db, "alice", rootId, new Date().toISOString());
+    return {
+      status: "ok",
+      transcript: "Follow up",
+      actions: [],
+      mcpActions: [summary],
+      display_summary: "Done",
+      display_subtitle: "",
+      answer: "Grounded follow-up",
+      search_used: true,
+      search_source_count: 1,
+      search_suggestions_html: "<div>ephemeral</div>",
+    };
+  });
+  const first = await post(
+    { ...body, client_capture_id: followId, previous_client_capture_id: rootId, transcript: "Follow up" },
+    { "Idempotency-Key": followId },
+  );
+  expect(first.status).toBe(201);
+  const retry = await post(
+    { ...body, client_capture_id: followId, previous_client_capture_id: rootId, transcript: "Follow up" },
+    { "Idempotency-Key": followId },
+  );
+  expect(retry.status).toBe(409);
+  expect(await retry.json()).toMatchObject({
+    error: "search_replay_unavailable",
+    mcp_actions: [summary],
+  });
+  expect(runCaptureAgent).toHaveBeenCalledTimes(2);
+});
+
+it("keeps denied approval IDs recognizable in D1 after capture_state is deleted", async () => {
+  const approvalCap = "550e8400-e29b-41d4-a716-446655440042";
+  const invId = "550e8400-e29b-41d4-a716-446655440043";
+  await createPendingApprovalInvocation(db, {
+    invocationId: invId,
+    userId: "alice",
+    clientCaptureId: approvalCap,
+    stepKey: "tool-0-0",
+    connectionId: "conn-1",
+    connectionName: "Remote",
+    grantId: "grant-1",
+    catalogRevision: 1,
+    toolName: "write",
+    materialHash: "hash-1",
+    argumentsJson: "{}",
+    isReadOnly: false,
+  });
+  expect(await denyPendingInvocation(db, "alice", invId, invId)).toBe(true);
+  await db.prepare("DELETE FROM capture_state WHERE user_id = 'alice' AND client_capture_id = ?").bind(approvalCap).run();
+  expect(await hasApprovalForCapture(db, "alice", approvalCap, invId)).toBe(true);
+  expect(await hasApprovalForCapture(db, "bob", approvalCap, invId)).toBe(false);
+  expect(await hasApprovalForCapture(db, "alice", "550e8400-e29b-41d4-a716-446655440099", invId)).toBe(false);
 });

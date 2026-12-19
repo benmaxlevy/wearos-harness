@@ -94,7 +94,7 @@ export function renderHistoryDetailHtml(input: {
               ${turn.actions
                 .map(
                   (action) =>
-                    `<li><span class="action-tag">${escapeHtml(action.connection_name || action.provider || action.domain)} · ${escapeHtml(action.op)}</span><span>${escapeHtml(action.detail || action.title)}${action.reversible === false ? " · Cannot be undone" : ""}</span></li>`,
+                    `<li><span class="action-tag">${escapeHtml(action.connection_name || action.provider || action.domain)} · ${escapeHtml(action.op)}</span><span>${escapeHtml(action.detail || action.title)}</span></li>`,
                 )
                 .join("")}
             </ul>

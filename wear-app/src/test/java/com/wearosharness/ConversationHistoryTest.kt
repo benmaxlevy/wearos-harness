@@ -34,7 +34,7 @@ class ConversationHistoryTest {
             server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[]},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"search_used":true,"search_source_count":3}]}"""))
             controller.openConversation("one")
             val answer = controller.state.value as CaptureState.Answer
-            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals("one", answer.conversationId); assertFalse(answer.canUndo)
+            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals("one", answer.conversationId)
             assertEquals("/v1/conversations/one", server.takeRequest().path)
             controller.beginRecording(); controller.cancelRecording(); assertEquals(answer, controller.state.value)
             val recording = controller.beginRecording()!!; files.put("audio")
@@ -69,7 +69,7 @@ class ConversationHistoryTest {
         } finally { server.shutdown() }
     }
 
-    @Test fun reopenedThreadMixedUndoAndOpenConversationUnauthorized() = runTest {
+    @Test fun reopenedThreadMixedReplyAndOpenConversationUnauthorized() = runTest {
         val server = MockWebServer(); server.start()
         try {
             val api = WorkerApiClient(server.url("/").toString())
@@ -85,29 +85,64 @@ class ConversationHistoryTest {
             val rec = controller.beginRecording()!!; files.put("m")
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","transcript":"Add reminder","answer":"Done.","actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"tk1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
             val mixed = controller.submitRecording(rec.clientCaptureId, "m") as CaptureState.Answer
-            assertTrue(mixed.fromHistory); assertTrue(mixed.canUndo); assertEquals(2, mixed.historyTurns.size)
+            assertTrue(mixed.fromHistory); assertEquals("Reminder added", mixed.actionSummary); assertEquals(2, mixed.historyTurns.size)
 
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","undone":true,"reverted_count":1}"""))
-            val undone = controller.submitUndo("cap_h_mix") as CaptureState.Answer
-            assertFalse(undone.canUndo); assertEquals("Undone", undone.actionSummary)
-            assertTrue(undone.historyTurns.first().actions.isEmpty())
-            // Follow-up cancel preserves undone state (does not resurrect Undo button or action badge)
+            // Follow-up cancel preserves reopened mixed answer state
             controller.beginRecording(); controller.cancelRecording()
-            assertEquals(undone, controller.state.value)
+            assertEquals(mixed, controller.state.value)
 
-            // Submitting another follow-up must NOT resurrect the undone turn's green action badge
+            // Follow-up chains previous_client_capture_id and keeps earlier turn history intact
             val fu = controller.beginRecording()!!; files.put("fu")
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_fu","transcript":"Next?","answer":"All clear.","actions":[]}"""))
             val nextTurn = controller.submitRecording(fu.clientCaptureId, "fu") as CaptureState.Answer
             assertEquals(3, nextTurn.historyTurns.size)
-            assertTrue(nextTurn.historyTurns[1].actions.isEmpty())
+            assertEquals(1, nextTurn.historyTurns[1].actions.size)
             assertNull(nextTurn.actionSummary)
+            server.takeRequest()
+            server.takeRequest()
+            assertTrue(server.takeRequest().body.readUtf8().contains(rec.clientCaptureId))
 
             // 401 on openConversation pauses auth and transitions to LinkRequired
             server.enqueue(MockResponse().setResponseCode(401))
             controller.openConversation("conv1")
             assertTrue(controller.state.value is CaptureState.LinkRequired)
             assertTrue(store.isAuthPaused())
+        } finally { server.shutdown() }
+    }
+
+    @Test fun actionOnlyHistoryTurnCanBeOpenedAndRepliedTo() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            var nextId = 0
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "act-fu-${++nextId}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            controller.initialize()
+
+            server.enqueue(MockResponse().setBody("""{
+              "conversation_id":"conv-action","title":"Buy milk","updated_at":"now",
+              "turns":[{"client_capture_id":"act-turn-1","question":"Add buy milk","answer":null,"created_at":"now","actions":[{"domain":"tasks","op":"create","title":"Buy milk","external_id":"tk1","detail":"Today"}]}]
+            }"""))
+            controller.openConversation("conv-action")
+            val opened = controller.state.value as CaptureState.Answer
+            assertTrue(opened.fromHistory)
+            assertEquals("act-turn-1", opened.clientCaptureId)
+            assertEquals("Buy milk", opened.actionSummary)
+            assertEquals("", opened.text)
+
+            val replyRec = controller.beginRecording()!!; files.put("reply-audio")
+            assertTrue(replyRec.isFollowUp)
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_undo_conv","transcript":"Undo that","answer":"Removed Buy milk.","actions":[]}"""))
+            val replied = controller.submitRecording(replyRec.clientCaptureId, "reply-audio") as CaptureState.Answer
+            assertEquals(listOf(replyRec.clientCaptureId, "act-turn-1"), replied.historyTurns.map { it.clientCaptureId })
+            assertEquals("Removed Buy milk.", replied.text)
+
+            server.takeRequest()
+            val replyBody = server.takeRequest().body.readUtf8()
+            assertTrue(replyBody.contains("previous_client_capture_id"))
+            assertTrue(replyBody.contains("act-turn-1"))
         } finally { server.shutdown() }
     }
 }

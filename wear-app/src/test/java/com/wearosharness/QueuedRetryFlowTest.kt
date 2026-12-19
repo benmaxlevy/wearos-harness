@@ -305,7 +305,7 @@ class QueuedRetryFlowTest {
                 """.trimIndent(),
             ),
         )
-        val googleState = controller.retryQueuedCaptures() as CaptureState.ReconnectGoogle
+        val googleState = controller.retryQueuedCaptures() as CaptureState.ReconnectIntegration
         assertEquals("Reconnect Google", googleState.displaySummary)
 
         // Revoked device credential path

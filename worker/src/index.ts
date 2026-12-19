@@ -3,12 +3,21 @@ import { getHistoryContext, getSavedHistoryResponse, isDeletedHistoryCapture, sa
 import { Hono, type Context } from "hono";
 import type { Env, AppVariables, ApiErrorResponse } from "./types/env";
 import type { AgentInput } from "./types/gemini";
-import type { CaptureResponse } from "./types/capture";
+import type { CaptureAgentJournal, CaptureResponse } from "./types/capture";
 import {
   getHealthStatus,
   requireWatchAuth,
   sha256Hex,
 } from "./auth";
+import {
+  claimCaptureState,
+  getCaptureJournalStep,
+  getCaptureState,
+  markCaptureSearchNonreplayable,
+  putCaptureJournalStep,
+  releaseCaptureLease,
+  saveCaptureResponse,
+} from "./db";
 import { handlePairingPoll, handlePairingStart } from "./pairing";
 import {
   handleHistoryList,
@@ -56,24 +65,23 @@ import {
   handleOAuthProfilesList,
 } from "./integrations/routes";
 import { McpApprovalRequired, McpExecutionError } from "./integrations/dispatcher";
+import { hasApprovalForCapture } from "./integrations/journal";
 import { runCaptureAgent } from "./agent";
-import { executeUndo, getUndoProgress } from "./undo";
-import { ApprovalRequired, GoogleActionError, Journal } from "./mcp";
-import type { UndoEntry } from "./types/sinks";
 import type { ApprovalDecision } from "./types/mcp";
 import { UpstreamError } from "./utils/http";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 
+const CAPTURE_STATE_TTL_MS = 86_400_000;
+const CAPTURE_LEASE_MS = 60_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const inFlight = new Set<string>();
 type App = { Bindings: Env; Variables: AppVariables };
 const app = new Hono<App>();
 const displayErrors = {
-  approval_denied: "Google action declined",
-  approval_unavailable: "Google needs confirmation",
-  google_policy_block: "Blocked by Google policy",
-  google_authorization_required: "Reauthorize Google",
-  google_request_rejected: "Google rejected the action",
-  write_outcome_unknown: "Check Google before retrying",
+  approval_denied: "Action declined",
+  approval_unavailable: "Confirmation needed",
+  google_policy_block: "Blocked by provider policy",
+  write_outcome_unknown: "Check integration before retrying",
   upstream_error: "Upstream error",
   answer_unavailable: "Could not finish answer",
   search_replay_unavailable: "Search result expired",
@@ -90,8 +98,11 @@ const displayErrors = {
   request_rejected: "Integration rejected action",
   undo_unavailable: "Undo unavailable",
   legacy_integration_removed: "Integration removed",
-  stale_capture: "Capture expired; please record again",
 };
+
+function nextExpiry(): string {
+  return new Date(Date.now() + CAPTURE_STATE_TTL_MS).toISOString();
+}
 
 function errorResponse(error: unknown): ApiErrorResponse {
   if (error instanceof McpExecutionError) {
@@ -104,11 +115,14 @@ function errorResponse(error: unknown): ApiErrorResponse {
       ...(error.toolName ? { tool_name: error.toolName } : {}),
     };
   }
-  const code = error instanceof GoogleActionError ? error.code
-    : error instanceof UpstreamError && error.service === "google_oauth" ? "google_authorization_required"
-    : error instanceof UpstreamError && (error.service === "search_replay_unavailable" || error.service === "search_attribution_unavailable" || error.service === "search_mixed_unavailable") ? error.service
-    : error instanceof UpstreamError && error.service === "answer_unavailable" ? "answer_unavailable"
-    : "upstream_error";
+  const code =
+    error instanceof UpstreamError &&
+    (error.service === "search_replay_unavailable" ||
+      error.service === "search_attribution_unavailable" ||
+      error.service === "search_mixed_unavailable" ||
+      error.service === "answer_unavailable")
+      ? error.service
+      : "upstream_error";
   return { error: code, display_summary: displayErrors[code] };
 }
 
@@ -118,22 +132,22 @@ function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 | 410 |
   if (
     code === "approval_denied" ||
     code === "google_policy_block" ||
-    code === "google_authorization_required" ||
     code === "tool_denied" ||
     code === "connection_authorization_required" ||
     code === "connection_disabled" ||
     code === "authorization_changed"
-  ) return 403;
+  )
+    return 403;
   if (
     code === "search_mixed_unavailable" ||
     code === "search_replay_unavailable" ||
     code === "approval_unavailable" ||
     code === "write_outcome_unknown" ||
     code === "approval_invalidated" ||
-    code === "stale_capture" ||
     code === "no_integrations" ||
     code === "undo_unavailable"
-  ) return 409;
+  )
+    return 409;
   return 502;
 }
 
@@ -141,20 +155,54 @@ function approvalDecision(c: Context<App>): ApprovalDecision | null | undefined 
   const id = c.req.header("X-Approval-Id");
   const choice = c.req.header("X-Approval-Decision");
   if (!id && !choice) return undefined;
-  if (id && /^[0-9a-f-]{36}$/i.test(id) && (choice === "allow_once" || choice === "deny")) return { id, choice };
+  if (id && UUID_PATTERN.test(id) && (choice === "allow_once" || choice === "deny"))
+    return { id, choice };
   return null;
 }
 
-function approvalResponse(error: ApprovalRequired | McpApprovalRequired, fields: Record<string, unknown> = {}) {
-  const summary =
-    error instanceof McpApprovalRequired
-      ? formatDisplaySummary(`${error.prompt.connection_name} approval needed`)
-      : "Google approval needed";
+function approvalResponse(error: McpApprovalRequired, fields: Record<string, unknown> = {}) {
+  const summary = formatDisplaySummary(`${error.prompt.connection_name} approval needed`);
   return { error: "approval_required", display_summary: summary, approval: error.prompt, ...fields };
 }
 
-async function rememberApproval(journal: Journal, error: ApprovalRequired | McpApprovalRequired): Promise<void> {
-  await journal.memo(`approval-${error.prompt.id}`, async () => true);
+function savedCaptureResponse(
+  c: Context<App>,
+  row: { response_json: string | null; response_status: number | null },
+) {
+  const prior = JSON.parse(row.response_json!) as CaptureResponse;
+  const status =
+    row.response_status === 200 ||
+    row.response_status === 400 ||
+    row.response_status === 403 ||
+    row.response_status === 409 ||
+    row.response_status === 410 ||
+    row.response_status === 502
+      ? row.response_status
+      : prior.error
+        ? failureStatus(prior.error)
+        : 200;
+  return c.json(prior, status);
+}
+
+function searchReplayResponse(
+  c: Context<App>,
+  row: { search_block_json: string | null },
+) {
+  let blocked: Record<string, unknown> = {};
+  if (row.search_block_json) {
+    try {
+      const parsed: unknown = JSON.parse(row.search_block_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        blocked = parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore malformed block metadata */
+    }
+  }
+  return c.json(
+    { error: "search_replay_unavailable", display_summary: "Search result expired", ...blocked },
+    409,
+  );
 }
 
 function approvalNotFound(c: Context<App>) {
@@ -241,12 +289,14 @@ app.post("/v1/capture", async (c) => {
     ) ||
     !Number.isFinite(Date.parse(recorded_at)) ||
     typeof timezone !== "string" ||
-    !timezone || /^[+-]/.test(timezone) ||
+    !timezone ||
+    /^[+-]/.test(timezone) ||
     typeof client_capture_id !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      client_capture_id,
-    ) ||
-    (previous_client_capture_id !== undefined && (typeof previous_client_capture_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(previous_client_capture_id) || previous_client_capture_id === client_capture_id)) ||
+    !UUID_PATTERN.test(client_capture_id) ||
+    (previous_client_capture_id !== undefined &&
+      (typeof previous_client_capture_id !== "string" ||
+        !UUID_PATTERN.test(previous_client_capture_id) ||
+        previous_client_capture_id === client_capture_id)) ||
     c.req.header("Idempotency-Key") !== client_capture_id
   )
     return invalid();
@@ -286,16 +336,18 @@ app.post("/v1/capture", async (c) => {
   const decision = approvalDecision(c);
   if (decision === null) return invalid();
   const userId = c.get("userId");
-  const key = `idem:${userId}:${client_capture_id}`;
-  // The guard is isolate-local; KV has no cross-isolate atomic claim.
-  if (inFlight.has(key))
+  const lockKey = `${userId}:${client_capture_id}`;
+  // Fast isolate-local guard; D1 capture_state lease enforces cross-isolate mutual exclusion.
+  if (inFlight.has(lockKey))
     return c.json(
       { error: "upstream_error", display_summary: "Upstream error" },
       502,
     );
-  inFlight.add(key);
+  inFlight.add(lockKey);
+  const db = c.env.DB;
+  const leaseToken = crypto.randomUUID();
+  let leaseAcquired = false;
   try {
-    const cached = await c.env.PIPELINE_KV.get<CaptureResponse>(key, "json");
     if (!input) {
       const audio = data.audio as File;
       input = {
@@ -306,72 +358,135 @@ app.post("/v1/capture", async (c) => {
         timezone,
       };
     }
-    const fingerprint = await sha256Hex(JSON.stringify([
-      input.recordedAt, input.timezone, input.kind,
-      input.kind === "text" ? input.transcript : await sha256Hex(input.buffer),
-      input.kind === "audio" ? input.mimeType : "", ...(previous_client_capture_id ? [previous_client_capture_id] : []),
-    ]));
-    if (c.env.DB) {
-      if (await isDeletedHistoryCapture(c.env.DB, userId, client_capture_id)) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
-      const priorResponse = await getSavedHistoryResponse(c.env.DB, userId, client_capture_id);
-      if (priorResponse?.response_json) {
-        if (priorResponse.fingerprint !== fingerprint) return invalid();
-        const prior = JSON.parse(priorResponse.response_json) as CaptureResponse;
-        return c.json(prior, prior.error ? failureStatus(prior.error) : 200);
-      }
-    }
-    const journal = new Journal(c.env.PIPELINE_KV, `work:${key}`, decision);
-    if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
-    if (await journal.get("cancelled"))
-      return c.json({ error: "capture_cancelled", display_summary: "Capture cancelled by Undo" }, 409);
-    const saved = await journal.memo("capture", async () => ({ fingerprint, id: `cap_${crypto.randomUUID()}`, contractVersion: 1 }));
-    if (saved.fingerprint !== fingerprint) return invalid();
-    if (cached) return c.json(cached, cached.error ? failureStatus(cached.error) : 200);
-    // Older deployments journaled built-in Google tool calls in KV without durable
-    // connection/grant identity. Never resume that incomplete work after migration.
-    if (saved.contractVersion !== 1) {
-      return c.json({ error: "stale_capture", display_summary: displayErrors.stale_capture }, 409);
-    }
-    const blocked = await journal.get<{ capture_id?: string; actions?: CaptureResponse["actions"]; mcp_actions?: CaptureResponse["mcp_actions"] } | boolean>("search-nonreplayable");
-    if (blocked) return c.json({ error: "search_replay_unavailable", display_summary: "Search result expired", ...(typeof blocked === "object" ? blocked : {}) }, 409);
-    const durable = previous_client_capture_id && c.env.DB
-      ? await getHistoryContext(c.env.DB, userId, previous_client_capture_id, 4) : null;
-    if (previous_client_capture_id && c.env.DB && !durable && await isDeletedHistoryCapture(c.env.DB, userId, previous_client_capture_id))
+    const fingerprint = await sha256Hex(
+      JSON.stringify([
+        input.recordedAt,
+        input.timezone,
+        input.kind,
+        input.kind === "text" ? input.transcript : await sha256Hex(input.buffer),
+        input.kind === "audio" ? input.mimeType : "",
+        ...(previous_client_capture_id ? [previous_client_capture_id] : []),
+      ]),
+    );
+    if (await isDeletedHistoryCapture(db, userId, client_capture_id)) {
       return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
-    const context = await journal.memo("context", async () => {
-      if (durable) return durable.turns.flatMap(turn => [
-        { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
-        { role: "model" as const, parts: [{ text: JSON.stringify({ answer: turn.answer?.slice(0, 2000), actions: turn.actions.slice(0, 8).map(a => ({ domain: String(a.domain).slice(0, 40), op: String(a.op).slice(0, 24), title: a.title.slice(0, 160), provider: a.provider?.slice(0, 80) })), integrations: turn.mcp_actions?.slice(0, 6).map(a => ({ provider: a.connectionName.slice(0, 80), tool: a.toolName.slice(0, 100), result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed" })) }) }] },
-      ]);
-      if (!previous_client_capture_id) return [];
-      const completed = await c.env.PIPELINE_KV.get<CaptureResponse>(`idem:${userId}:${previous_client_capture_id}`, "json");
-      if (!completed || completed.error) return null;
-      const prior = await c.env.PIPELINE_KV.get<{ context: NonNullable<AgentInput["context"]> }>(`context:${userId}:${previous_client_capture_id}`, "json");
-      return prior?.context ?? null;
-    });
-    if (!context) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
-    async function saveUndo(entries: UndoEntry[]) {
-      const snapshot = JSON.stringify(entries);
-      const version = await sha256Hex(snapshot);
-      await journal.memo(`undo-saved-${version}`, async () => {
-        await c.env.PIPELINE_KV.put(`undo:${userId}:${saved.id}`, snapshot, { expirationTtl: 86400 });
-        return true;
-      });
     }
+    const priorResponse = await getSavedHistoryResponse(db, userId, client_capture_id);
+    if (priorResponse?.response_json) {
+      if (priorResponse.fingerprint !== fingerprint) return invalid();
+      const prior = JSON.parse(priorResponse.response_json) as CaptureResponse;
+      return c.json(prior, prior.error ? failureStatus(prior.error) : 200);
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + CAPTURE_STATE_TTL_MS).toISOString();
+    const leaseUntil = new Date(nowMs + CAPTURE_LEASE_MS).toISOString();
+    const existingState = await getCaptureState(db, userId, client_capture_id, nowIso);
+    if (existingState?.response_json) {
+      if (existingState.fingerprint !== fingerprint) return invalid();
+      return savedCaptureResponse(c, existingState);
+    }
+    if (existingState?.search_nonreplayable === 1 && existingState.search_block_json) {
+      if (existingState.fingerprint !== fingerprint) return invalid();
+      return searchReplayResponse(c, existingState);
+    }
+    if (decision && !(await hasApprovalForCapture(db, userId, client_capture_id, decision.id))) {
+      return approvalNotFound(c);
+    }
+    const durable = previous_client_capture_id
+      ? await getHistoryContext(db, userId, previous_client_capture_id, 4)
+      : null;
+    if (previous_client_capture_id && !durable) {
+      return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+    }
+    const context: NonNullable<AgentInput["context"]> = durable
+      ? durable.turns.flatMap((turn) => [
+          { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
+          {
+            role: "model" as const,
+            parts: [
+              {
+                text: JSON.stringify({
+                  answer: turn.answer?.slice(0, 2000),
+                  actions: turn.actions.slice(0, 8).map((a) => ({
+                    domain: String(a.domain).slice(0, 40),
+                    op: String(a.op).slice(0, 24),
+                    title: a.title.slice(0, 160),
+                    provider: a.provider?.slice(0, 80),
+                  })),
+                  integrations: turn.mcp_actions?.slice(0, 6).map((a) => ({
+                    provider: a.connectionName.slice(0, 80),
+                    tool: a.toolName.slice(0, 100),
+                    result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed",
+                  })),
+                }),
+              },
+            ],
+          },
+        ])
+      : [];
+    const { row: saved, claimed } = await claimCaptureState(db, {
+      userId,
+      clientCaptureId: client_capture_id,
+      captureId: `cap_${crypto.randomUUID()}`,
+      fingerprint,
+      leaseToken,
+      leaseUntil,
+      nowIso,
+      expiresAt,
+    });
+    if (saved.fingerprint !== fingerprint) return invalid();
+    if (saved.response_json) {
+      return savedCaptureResponse(c, saved);
+    }
+    if (!claimed) {
+      return c.json({ error: "upstream_error", display_summary: "Upstream error" }, 502);
+    }
+    leaseAcquired = true;
+    if (saved.search_nonreplayable === 1) {
+      return searchReplayResponse(c, saved);
+    }
+    const journal: CaptureAgentJournal = {
+      decision,
+      get: async <T>(stepKey: string) => {
+        if (stepKey === "search-nonreplayable") {
+          const row = await getCaptureState(db, userId, client_capture_id, new Date().toISOString());
+          return (row?.search_nonreplayable === 1 ? true : null) as T | null;
+        }
+        return getCaptureJournalStep<T>(db, userId, client_capture_id, stepKey, new Date().toISOString());
+      },
+      put: async (stepKey: string, value: unknown) => {
+        if (stepKey === "search-nonreplayable") {
+          await markCaptureSearchNonreplayable(db, {
+            userId,
+            clientCaptureId: client_capture_id,
+            blockJson: typeof value === "object" && value !== null ? JSON.stringify(value) : null,
+            expiresAt: nextExpiry(),
+          });
+          return;
+        }
+        await putCaptureJournalStep(db, {
+          userId,
+          clientCaptureId: client_capture_id,
+          stepKey,
+          value,
+          expiresAt: nextExpiry(),
+        });
+      },
+    };
     const agentInput = { ...input, context, clientCaptureId: client_capture_id };
     const run = async () => {
       try {
-        return await runCaptureAgent(c.env, userId, agentInput, journal, saveUndo);
+        return await runCaptureAgent(c.env, userId, agentInput, journal);
       } catch (error) {
-        if (error instanceof ApprovalRequired || error instanceof McpApprovalRequired) {
-          await rememberApproval(journal, error);
+        if (error instanceof McpApprovalRequired) {
           return error;
         }
         throw error;
       }
     };
     const result = await run();
-    if (result instanceof ApprovalRequired || result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
+    if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
         { error: result.status, display_summary: "No speech detected" },
@@ -389,53 +504,64 @@ app.post("/v1/capture", async (c) => {
         { error: result.status, display_summary: "Multiple matches found" },
         409,
       );
-    if (result.failure instanceof ApprovalRequired || result.failure instanceof McpApprovalRequired) {
-      const irreversibleCount = result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
-      await journal.memo("partial", async () => {
-        await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
-        return true;
-      });
-      await saveUndo(result.undoEntries);
-      await c.env.PIPELINE_KV.put(`undo-meta:${userId}:${saved.id}`, JSON.stringify({ irreversible_count: irreversibleCount }), { expirationTtl: 86400 });
-      await rememberApproval(journal, result.failure);
+    if (result.failure instanceof McpApprovalRequired) {
       return c.json(
         approvalResponse(result.failure, {
-          capture_id: saved.id,
-          actions: result.actions,
+          capture_id: saved.capture_id,
+          actions: [],
           ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
-          undo_available: result.undoEntries.length ? (irreversibleCount ? "partial" : "available") : "unavailable",
-          irreversible_count: irreversibleCount,
+          undo_available: "unavailable",
         }),
         409,
       );
     }
     const failure = result.failure === undefined ? undefined : errorResponse(result.failure);
-    const confirmedActionCount = result.actions.length + (result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0);
+    const confirmedActionCount =
+      result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
     const unknownOutcome = failure?.error === "write_outcome_unknown";
     const failedIntegration = result.mcpActions?.some((action) => action.isError) ?? false;
-    const outcome = unknownOutcome ? "unknown" : failure || failedIntegration ? (confirmedActionCount ? "partial" : "failed")
-      : confirmedActionCount ? "completed" : result.answer ? "answer" : "no_changes";
-    const displaySummary = unknownOutcome ? "Outcome unknown; check the integration before retrying"
-      : (failure || failedIntegration) && confirmedActionCount ? "Some changes completed"
-      : failure ? failure.display_summary : failedIntegration ? "Integration error" : result.display_summary;
-    const awaitingAuthorization = failure?.error === "connection_authorization_required" || failure?.error === "google_authorization_required";
-    const shouldSave = !awaitingAuthorization && !!c.env.DB && (!!result.answer || !!durable || !!result.actions.length || !!result.mcpActions?.length);
+    const outcome = unknownOutcome
+      ? "unknown"
+      : failure || failedIntegration
+        ? confirmedActionCount
+          ? "partial"
+          : "failed"
+        : confirmedActionCount
+          ? "completed"
+          : result.answer
+            ? "answer"
+            : "no_changes";
+    const displaySummary = unknownOutcome
+      ? "Outcome unknown; check the integration before retrying"
+      : (failure || failedIntegration) && confirmedActionCount
+        ? "Some changes completed"
+        : failure
+          ? failure.display_summary
+          : failedIntegration
+            ? "Integration error"
+            : result.display_summary;
+    const awaitingAuthorization = failure?.error === "connection_authorization_required";
+    const shouldSave =
+      !awaitingAuthorization &&
+      (!!result.answer || !!durable || !!result.mcpActions?.length);
     const conversationId = shouldSave ? (durable?.conversation_id ?? client_capture_id) : undefined;
     const persistedResponse: CaptureResponse = {
-      capture_id: saved.id,
+      capture_id: saved.capture_id,
       client_capture_id,
       ...(conversationId ? { conversation_id: conversationId } : {}),
       transcript: result.transcript,
-      actions: result.actions,
+      actions: [],
       ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
-      undo_available: result.undoEntries.length
-        ? (result.mcpActions?.some((action) => !action.isReadOnly && !action.isError) ? "partial" : "available")
-        : "unavailable",
-      irreversible_count: result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0,
+      undo_available: "unavailable",
       confirmed_action_count: confirmedActionCount,
       outcome,
       ...(result.answer ? { answer: result.answer } : {}),
-      ...(result.search_used ? { search_used: true, ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}) } : {}),
+      ...(result.search_used
+        ? {
+            search_used: true,
+            ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}),
+          }
+        : {}),
       ...(failure && {
         error: failure.error,
         ...(failure.message ? { message: failure.message } : {}),
@@ -448,85 +574,66 @@ app.post("/v1/capture", async (c) => {
     };
     const response: CaptureResponse = {
       ...persistedResponse,
-      ...(result.search_used && result.search_suggestions_html ? { search_suggestions_html: result.search_suggestions_html } : {}),
+      ...(result.search_used && result.search_suggestions_html
+        ? { search_suggestions_html: result.search_suggestions_html }
+        : {}),
     };
-    await saveUndo(result.undoEntries);
-    const irreversibleCount = result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
-    await c.env.PIPELINE_KV.put(`undo-meta:${userId}:${saved.id}`, JSON.stringify({ irreversible_count: irreversibleCount }), { expirationTtl: 86400 });
     if (awaitingAuthorization) {
-      await journal.memo("partial", async () => {
-        await c.env.PIPELINE_KV.put(`capture:pending:${userId}:${saved.id}`, key, { expirationTtl: 86400 });
-        return true;
-      });
       return c.json(response, 403);
     }
     if (result.search_used) {
-      await journal.put("search-nonreplayable", {
-        capture_id: saved.id,
-        actions: result.actions,
-        ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+      await markCaptureSearchNonreplayable(db, {
+        userId,
+        clientCaptureId: client_capture_id,
+        blockJson: JSON.stringify({
+          capture_id: saved.capture_id,
+          actions: [],
+          ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+        }),
+        expiresAt: nextExpiry(),
       });
     }
     let threadDeleted = false;
-    if (shouldSave && c.env.DB) {
-      const storedId = await saveHistoryTurn(c.env.DB, {
-        userId, clientCaptureId: client_capture_id,
-        ...(durable && typeof previous_client_capture_id === "string" ? { previousClientCaptureId: previous_client_capture_id } : {}),
-        question: result.transcript, answer: result.answer, createdAt: new Date().toISOString(), actions: result.actions,
-        searchUsed: result.search_used, searchSourceCount: result.search_source_count,
-        fingerprint, responseJson: JSON.stringify(persistedResponse),
+    if (shouldSave) {
+      const storedId = await saveHistoryTurn(db, {
+        userId,
+        clientCaptureId: client_capture_id,
+        ...(durable && typeof previous_client_capture_id === "string"
+          ? { previousClientCaptureId: previous_client_capture_id }
+          : {}),
+        question: result.transcript,
+        answer: result.answer,
+        createdAt: new Date().toISOString(),
+        actions: [],
+        searchUsed: result.search_used,
+        searchSourceCount: result.search_source_count,
+        fingerprint,
+        responseJson: JSON.stringify(persistedResponse),
       });
       if (durable && !storedId) {
-        if (!result.actions.length && !result.mcpActions?.length) return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+        if (!result.mcpActions?.length) {
+          return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
+        }
         delete response.conversation_id;
+        delete persistedResponse.conversation_id;
         threadDeleted = true;
       }
     }
-    if (!failure && !threadDeleted && !result.search_used) {
-      const turns = [...context, { role: "user" as const, parts: [{ text: result.transcript.slice(0, 4000) }] }, { role: "model" as const, parts: [{ text: JSON.stringify({ answer: result.answer?.slice(0, 2000), actions: result.actions.slice(0, 8).map(a => ({ domain: a.domain, op: a.op, title: a.title.slice(0, 160), provider: a.provider?.slice(0, 80) })), integrations: result.mcpActions?.slice(0, 6).map(a => ({ provider: a.connectionName.slice(0, 80), tool: a.toolName.slice(0, 100), result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed" })) }) }] }].slice(-8);
-      await c.env.PIPELINE_KV.put(`context:${userId}:${client_capture_id}`, JSON.stringify({ context: turns }), { expirationTtl: 86400 });
+    if (!result.search_used && (!shouldSave || threadDeleted)) {
+      await saveCaptureResponse(db, {
+        userId,
+        clientCaptureId: client_capture_id,
+        responseJson: JSON.stringify(persistedResponse),
+        responseStatus: failure ? failureStatus(failure.error) : 200,
+        expiresAt: nextExpiry(),
+      });
     }
-    if (!result.search_used) await c.env.PIPELINE_KV.put(key, JSON.stringify(response), { expirationTtl: 86400 });
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
-    inFlight.delete(key);
-  }
-});
-app.delete("/v1/capture/:capture_id", async (c) => {
-  const decision = approvalDecision(c);
-  if (decision === null) return c.json({ error: "invalid_request", display_summary: "Invalid request" }, 400);
-  const userId = c.get("userId");
-  const captureId = c.req.param("capture_id");
-  const key = `work:undo:${userId}:${captureId}`;
-  const pending = await c.env.PIPELINE_KV.get(`capture:pending:${userId}:${captureId}`);
-  const locks = pending ? [key, pending] : [key];
-  const journal = new Journal(c.env.PIPELINE_KV, key, decision);
-  if (decision && !await journal.get(`approval-${decision.id}`)) return approvalNotFound(c);
-  if (locks.some(lock => inFlight.has(lock)))
-    return c.json({ error: "upstream_error", display_summary: "Undo in progress" }, 502);
-  for (const lock of locks) inFlight.add(lock);
-  let revertedBefore = 0;
-  try {
-    revertedBefore = (await getUndoProgress(c.env, userId, captureId))?.total_reverted_count ?? 0;
-    if (pending) await new Journal(c.env.PIPELINE_KV, `work:${pending}`).memo("cancelled", async () => true);
-    const result = await executeUndo(c.env, userId, captureId, journal);
-    return result
-      ? c.json(result, 200)
-      : c.json({ error: "not_found", display_summary: "Item not found" }, 404);
-  } catch (error) {
-    const progress = await getUndoProgress(c.env, userId, captureId);
-    const fields = { ...progress, capture_id: captureId, undone: false, reverted_count: Math.max(0, (progress?.total_reverted_count ?? 0) - revertedBefore) };
-    if (error instanceof ApprovalRequired || error instanceof McpApprovalRequired) {
-      await rememberApproval(journal, error);
-      return c.json(approvalResponse(error, fields), 409);
+    if (leaseAcquired) {
+      await releaseCaptureLease(db, userId, client_capture_id, leaseToken).catch(() => {});
     }
-    if (error instanceof McpExecutionError || error instanceof GoogleActionError || error instanceof UpstreamError) {
-      const failure = errorResponse(error);
-      return c.json({ ...failure, ...fields }, failureStatus(failure.error));
-    }
-    throw error;
-  } finally {
-    for (const lock of locks) inFlight.delete(lock);
+    inFlight.delete(lockKey);
   }
 });
 export { app };

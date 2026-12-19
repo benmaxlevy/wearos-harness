@@ -18,15 +18,9 @@ import com.wearosharness.ui.formatActionLine
 import com.wearosharness.ui.formatApprovalDisplayCopy
 import com.wearosharness.ui.formatConfirmedSubtitle
 import com.wearosharness.ui.formatDeclinedActionLabel
-import com.wearosharness.ui.formatMixedUndoButton
-import com.wearosharness.ui.formatMixedUndoHint
 import com.wearosharness.ui.formatNoIntegrationsSubtitle
-import com.wearosharness.ui.formatPartialUndoRevertedText
 import com.wearosharness.ui.formatUnknownOutcomeLines
 import com.wearosharness.ui.humanizeToolName
-import com.wearosharness.ui.isAnswerUndoAvailable
-import com.wearosharness.ui.isUndoExplicitlyAvailable
-import com.wearosharness.ui.shouldAutoDismissConfirmed
 import com.wearosharness.ui.truncateForWatch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -90,18 +84,16 @@ class GenericIntegrationsFlowTest {
         assertEquals("[redacted]", ask1.approval.redactedArguments["token"])
         assertEquals("title=Fix login token=[redacted]", ask1.approval.argumentsPreview)
 
-        // Approve invocation #1 -> irreversible confirmed result
+        // Approve invocation #1 -> confirmed result
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_gh_1","client_capture_id":"$cap1","transcript":"Open issue",
           "actions":[],
-          "mcp_actions":[{"invocationId":"inv1","connectionId":"conn-gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"GitHub: Issue created","truncated":false,"undoAvailable":false}],
-          "undo_available":"unavailable","outcome":"completed","confirmed_action_count":1,"irreversible_count":1,
+          "mcp_actions":[{"invocationId":"inv1","connectionId":"conn-gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"GitHub: Issue created","truncated":false}],
+          "outcome":"completed","confirmed_action_count":1,
           "display_summary":"Issue created","display_subtitle":"GitHub · Fix login"
         }"""))
         val done1 = controller.submitApprovalDecision("allow_once") as CaptureState.Confirmed
-        assertEquals("unavailable", done1.undoAvailability)
-        assertFalse(isUndoExplicitlyAvailable(done1.undoAvailability, done1.actions))
-        assertFalse(shouldAutoDismissConfirmed(done1, false, false))
+        assertEquals(cap1, done1.clientCaptureId)
         server.takeRequest()
         val replay1 = server.takeRequest()
         assertEquals("a1111111-1111-4111-8111-111111111101", replay1.getHeader("X-Approval-Id"))
@@ -124,7 +116,7 @@ class GenericIntegrationsFlowTest {
         val declined = controller.submitApprovalDecision("deny") as CaptureState.Declined
         assertEquals("GitHub", declined.providerName)
         assertEquals("Create issue not completed", declined.actionLabel)
-        assertNull(declined.partialCaptureId)
+        assertNull(declined.completedSummary)
         server.takeRequest()
         val denyReq = server.takeRequest()
         assertEquals("deny", denyReq.getHeader("X-Approval-Decision"))
@@ -134,14 +126,12 @@ class GenericIntegrationsFlowTest {
         files.put("/tmp/$cap3.m4a", byteArrayOf(5, 6))
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_allow","client_capture_id":"$cap3","transcript":"Add task",
-          "actions":[{"domain":"tasks","op":"create","title":"Fix login","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks","reversible":true}],
-          "undo_available":"available","outcome":"completed","confirmed_action_count":1,"irreversible_count":0,
+          "actions":[{"domain":"tasks","op":"create","title":"Fix login","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks"}],
+          "outcome":"completed","confirmed_action_count":1,
           "display_summary":"Task added","display_subtitle":"Google Tasks · Fix login"
         }"""))
         val allowed = controller.submitRecording(cap3, "/tmp/$cap3.m4a") as CaptureState.Confirmed
-        assertEquals("available", allowed.undoAvailability)
-        assertTrue(isUndoExplicitlyAvailable(allowed.undoAvailability, allowed.actions))
-        assertTrue(shouldAutoDismissConfirmed(allowed, false, true))
+        assertEquals("completed", allowed.outcome)
 
         // 4. Server-required elicitation still prompts and displays distinct message
         val cap4 = "11111111-1111-4111-8111-111111111104"
@@ -165,30 +155,26 @@ class GenericIntegrationsFlowTest {
         files.put("/tmp/$cap.m4a", byteArrayOf(1, 2))
         server.enqueue(MockResponse().setResponseCode(409).setBody("""{
           "error":"approval_required","display_summary":"GitHub approval needed","capture_id":"cap_partial",
-          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks","reversible":true}],
-          "mcp_actions":[{"invocationId":"i1","connectionId":"conn-sl","connectionName":"Slack","toolName":"post_message","isReadOnly":false,"isError":false,"summary":"Posted update","truncated":false,"undoAvailable":false}],
-          "undo_available":"partial",
+          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks"}],
+          "mcp_actions":[{"invocationId":"i1","connectionId":"conn-sl","connectionName":"Slack","toolName":"post_message","isReadOnly":false,"isError":false,"summary":"Posted update","truncated":false}],
           "approval":{"id":"b1111111-1111-4111-8111-111111111101","kind":"mcp_tool","source":"local_permission","service":"GitHub","connection_id":"conn-gh","connection_name":"GitHub","tool":"create_issue","action_label":"GitHub: create_issue","message":"Allow?","question":"Proceed?","allow_once":true}
         }"""))
         assertTrue(controller.submitRecording(cap, "/tmp/$cap.m4a") is CaptureState.ApprovalRequired)
 
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{
           "error":"approval_denied","display_summary":"GitHub action declined","capture_id":"cap_partial",
-          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks","reversible":true}],
-          "mcp_actions":[{"invocationId":"i1","connectionId":"conn-sl","connectionName":"Slack","toolName":"post_message","isReadOnly":false,"isError":false,"summary":"Posted update","truncated":false,"undoAvailable":false}],
-          "undo_available":"partial",
+          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks"}],
+          "mcp_actions":[{"invocationId":"i1","connectionId":"conn-sl","connectionName":"Slack","toolName":"post_message","isReadOnly":false,"isError":false,"summary":"Posted update","truncated":false}],
           "connection_id":"conn-gh","connection_name":"GitHub","tool_name":"create_issue"
         }"""))
         val declined = controller.submitApprovalDecision("deny") as CaptureState.Declined
         assertEquals("GitHub", declined.providerName)
         assertEquals("Create issue not completed", declined.actionLabel)
-        assertEquals("cap_partial", declined.partialCaptureId)
-        assertEquals("partial", declined.partialUndoAvailable)
         assertEquals("2 earlier actions completed", declined.completedSummary)
     }
 
     @Test
-    fun reconnectIntegrationUsesConnectionNameNotMcp_isolatesPause_andResumesCaptureAndUndo() = runTest {
+    fun reconnectIntegrationUsesConnectionNameNotMcp_isolatesPause_andResumesCapture() = runTest {
         val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
         // Unrelated queued capture stays QUEUED when GitHub requires reconnect
         val unrelated = "33333333-3333-4333-8333-333333333300"
@@ -209,8 +195,8 @@ class GenericIntegrationsFlowTest {
 
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_gh_ok","client_capture_id":"$cap","transcript":"Create issue",
-          "actions":[],"mcp_actions":[{"invocationId":"i1","connectionId":"conn-gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"Created","truncated":false,"undoAvailable":false}],
-          "undo_available":"unavailable","outcome":"completed","confirmed_action_count":1,"display_summary":"Issue created"
+          "actions":[],"mcp_actions":[{"invocationId":"i1","connectionId":"conn-gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"Created","truncated":false}],
+          "outcome":"completed","confirmed_action_count":1,"display_summary":"Issue created"
         }"""))
         val resumed = controller.retryAfterIntegrationReconnect() as CaptureState.Confirmed
         assertEquals("cap_gh_ok", resumed.captureId)
@@ -219,20 +205,6 @@ class GenericIntegrationsFlowTest {
         assertTrue(retryReq.contains(cap))
         assertTrue(retryReq.contains("prev-cap-1"))
         assertEquals(CaptureSyncStatus.QUEUED.name, dao.getById(unrelated)?.status)
-
-        // Undo requiring reconnect on a specific connection resumes that Undo without pausing unrelated captures
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{
-          "error":"connection_authorization_required","display_summary":"Reconnect Google Tasks",
-          "provider":"mcp","connection_id":"conn-tasks","connection_name":"Google Tasks"
-        }"""))
-        val undoReconnect = controller.submitUndo("cap_undo_1") as CaptureState.ReconnectIntegration
-        assertTrue(undoReconnect.isUndo)
-        assertEquals("Google Tasks", undoReconnect.providerName)
-        assertEquals(CaptureSyncStatus.QUEUED.name, dao.getById(unrelated)?.status)
-
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"capture_id":"cap_undo_1","undone":true,"reverted_count":1}"""))
-        val undone = controller.retryAfterIntegrationReconnect() as CaptureState.Undone
-        assertEquals("cap_undo_1", undone.captureId)
     }
 
     @Test
@@ -251,7 +223,7 @@ class GenericIntegrationsFlowTest {
     }
 
     @Test
-    fun noIntegrationsVsGeneralAnswerAndMixedPartialUndoAndErrors() = runTest {
+    fun noIntegrationsVsGeneralAnswerAndMultipleActions() = runTest {
         val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
 
         // No integrations
@@ -267,20 +239,19 @@ class GenericIntegrationsFlowTest {
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_ans","client_capture_id":"$c2","transcript":"What is a lunar eclipse?",
           "answer":"A lunar eclipse occurs when Earth’s shadow falls on the Moon.",
-          "actions":[],"outcome":"answer","undo_available":"unavailable","display_summary":"Answer","display_subtitle":""
+          "actions":[],"outcome":"answer","display_summary":"Answer","display_subtitle":""
         }"""))
         val ans = controller.submitRecording(c2, "/tmp/$c2.m4a") as CaptureState.Answer
-        assertFalse(ans.canUndo)
         assertNull(ans.actionSummary)
 
-        // Mixed answer + irreversible MCP write shows actionSummary without Undo; read-only MCP does not show actionSummary
+        // Mixed answer + MCP write shows actionSummary; read-only MCP does not show actionSummary
         val cRead = "44444444-4444-4444-8444-444444444403"
         files.put("/tmp/$cRead.m4a", byteArrayOf(3))
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_read","client_capture_id":"$cRead","transcript":"Open issues?",
           "answer":"You have two open issues.","actions":[],
-          "mcp_actions":[{"invocationId":"r1","connectionId":"gh","connectionName":"GitHub","toolName":"list_issues","isReadOnly":true,"isError":false,"summary":"2 issues","truncated":false,"undoAvailable":false}],
-          "outcome":"answer","undo_available":"unavailable","display_summary":"2 issues"
+          "mcp_actions":[{"invocationId":"r1","connectionId":"gh","connectionName":"GitHub","toolName":"list_issues","isReadOnly":true,"isError":false,"summary":"2 issues","truncated":false}],
+          "outcome":"answer","display_summary":"2 issues"
         }"""))
         assertNull((controller.submitRecording(cRead, "/tmp/$cRead.m4a") as CaptureState.Answer).actionSummary)
 
@@ -289,53 +260,30 @@ class GenericIntegrationsFlowTest {
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_mix_ans","client_capture_id":"$cMixAns","transcript":"Check & send",
           "answer":"Sent.","actions":[],
-          "mcp_actions":[{"invocationId":"w1","connectionId":"gm","connectionName":"Gmail","toolName":"send_email","isReadOnly":false,"isError":false,"summary":"Email sent","truncated":false,"undoAvailable":false}],
-          "outcome":"completed","undo_available":"unavailable","confirmed_action_count":1,"irreversible_count":1,"display_summary":"Email sent"
+          "mcp_actions":[{"invocationId":"w1","connectionId":"gm","connectionName":"Gmail","toolName":"send_email","isReadOnly":false,"isError":false,"summary":"Email sent","truncated":false}],
+          "outcome":"completed","confirmed_action_count":1,"display_summary":"Email sent"
         }"""))
         val mixAns = controller.submitRecording(cMixAns, "/tmp/$cMixAns.m4a") as CaptureState.Answer
         assertEquals("Email sent", mixAns.actionSummary)
-        assertFalse(mixAns.canUndo)
 
-        // Mixed reversible task + irreversible email -> Partial Undo preserves exact reverted & irreversible labels
+        // Multi-action confirmation reports all confirmed writes
         val cMix = "44444444-4444-4444-8444-444444444405"
         files.put("/tmp/$cMix.m4a", byteArrayOf(5))
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_mix","client_capture_id":"$cMix","transcript":"Add task & send email",
-          "actions":[{"domain":"tasks","op":"create","title":"Follow up","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"c-t","connection_name":"Google Tasks","reversible":true}],
-          "mcp_actions":[{"invocationId":"m1","connectionId":"c-gm","connectionName":"Gmail","toolName":"send_email","isReadOnly":false,"isError":false,"summary":"Email sent","truncated":false,"undoAvailable":false}],
-          "undo_available":"partial","outcome":"completed","confirmed_action_count":2,"irreversible_count":1,
+          "actions":[{"domain":"tasks","op":"create","title":"Follow up","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"c-t","connection_name":"Google Tasks"}],
+          "mcp_actions":[{"invocationId":"m1","connectionId":"c-gm","connectionName":"Gmail","toolName":"send_email","isReadOnly":false,"isError":false,"summary":"Email sent","truncated":false}],
+          "outcome":"completed","confirmed_action_count":2,
           "display_summary":"2 actions completed","display_subtitle":""
         }"""))
         val mixed = controller.submitRecording(cMix, "/tmp/$cMix.m4a") as CaptureState.Confirmed
         val breakdown = analyzeConfirmedActions(mixed.actions, mixed.mcpActions)
-        assertTrue(breakdown.isMixed)
-        assertFalse(shouldAutoDismissConfirmed(mixed, breakdown.isMixed, true))
-        assertEquals("Only the task can be undone.", formatMixedUndoHint(mixed.undoAvailability, breakdown.reversibleActions))
-        assertEquals("Undo task", formatMixedUndoButton(breakdown.reversibleActions))
-
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{
-          "capture_id":"cap_mix","undone":false,"partial":true,"reverted_count":1,
-          "undo_available":"unavailable","irreversible_count":1,"reversible_count":1,"remaining_count":0,"total_reverted_count":1
-        }"""))
-        val partialUndo = controller.submitUndo("cap_mix") as CaptureState.PartialUndo
-        assertEquals("Task removed", partialUndo.revertedSummary)
-        assertEquals("Task removed", formatPartialUndoRevertedText(partialUndo))
-        assertEquals(listOf("Email sent · Gmail"), partialUndo.irreversibleLabels)
-        assertEquals(0, partialUndo.remainingCount)
-        assertEquals(1, partialUndo.irreversibleCount)
-
-        // Partial Undo error (HTTP 403 with partial=true) still routes to PartialUndo
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{
-          "error":"connection_disabled","display_summary":"Task connection disabled",
-          "partial":true,"undo_available":"partial","remaining_count":1,"irreversible_count":1,"total_reverted_count":1
-        }"""))
-        val partialErr = controller.submitUndo("cap_mix_2") as CaptureState.PartialUndo
-        assertEquals(1, partialErr.revertedCount)
-        assertEquals(1, partialErr.remainingCount)
+        assertTrue(breakdown.isMultiple)
+        assertEquals(2, breakdown.totalConfirmedCount)
     }
 
     @Test
-    fun unknownOutcomeInForegroundBackgroundAndUndo_neverDeletesAudioOrBlindlyRetries() = runTest {
+    fun unknownOutcomeInForegroundAndBackground_neverDeletesAudioOrBlindlyRetries() = runTest {
         val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
         val fgId = "55555555-5555-4555-8555-555555555501"
         files.put("/tmp/$fgId.m4a", byteArrayOf(1, 2))
@@ -372,15 +320,6 @@ class GenericIntegrationsFlowTest {
         val requestsBefore = server.requestCount
         assertEquals(QueueSyncOutcome.Completed(0, 0), queueManager.syncPendingCaptures())
         assertEquals(requestsBefore, server.requestCount)
-
-        // Undo returning write_outcome_unknown routes to UnknownOutcome
-        server.enqueue(MockResponse().setResponseCode(409).setBody("""{
-          "error":"write_outcome_unknown","display_summary":"Check Tasks before retrying",
-          "connection_id":"conn-t","connection_name":"Google Tasks","tool_name":"delete_task"
-        }"""))
-        val undoUnknown = controller.submitUndo("cap_u_undo") as CaptureState.UnknownOutcome
-        assertEquals("Google Tasks", undoUnknown.connectionName)
-        assertEquals("delete_task", undoUnknown.toolName)
     }
 
     @Test
@@ -432,7 +371,7 @@ class GenericIntegrationsFlowTest {
 
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_resumed_fu","client_capture_id":"$approvalId","transcript":"Do it","answer":"Done.",
-          "actions":[],"outcome":"answer","undo_available":"unavailable","display_summary":"Done"
+          "actions":[],"outcome":"answer","display_summary":"Done"
         }"""))
         val finalAns = controller.submitApprovalDecision("allow_once") as CaptureState.Answer
         assertEquals("Done.", finalAns.text)
@@ -448,40 +387,32 @@ class GenericIntegrationsFlowTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{
           "conversation_id":"conv-mcp","title":"Issue and task","updated_at":"2026-12-18T12:00:00Z",
           "turns":[{"client_capture_id":"t1","question":"Open issue","answer":"Created.","created_at":"2026-12-18T12:00:00Z",
-            "capture_id":"cap-h","outcome":"completed","undo_available":"partial","confirmed_action_count":2,"irreversible_count":1,"actions":[],
-            "mcp_actions":[{"invocationId":"m1","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"GitHub: Issue created","truncated":false,"undoAvailable":false}]
+            "capture_id":"cap-h","outcome":"completed","confirmed_action_count":2,"actions":[],
+            "mcp_actions":[{"invocationId":"m1","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"GitHub: Issue created","truncated":false}]
           }]
         }"""))
         controller.openConversation("conv-mcp")
         val answer = controller.state.value as CaptureState.Answer
         assertEquals("cap-h", answer.captureId)
-        assertEquals("partial", answer.undoAvailability)
         assertEquals("completed", answer.outcome)
         assertEquals(2, answer.confirmedActionCount)
         assertEquals("GitHub", answer.mcpActions.single().connectionName)
         assertEquals("Issue created · GitHub", answer.actionSummary)
-        assertFalse(answer.canUndo)
 
         // Pure display helper checks
         assertEquals("Create issue", humanizeToolName("create_issue"))
-        assertEquals("Event added · Work Calendar", formatActionLine(CaptureActionDto("calendar", "create", "Sync", "e1", "mcp", "", connectionName = "Work Calendar", reversible = true)))
-        assertEquals("Send email · Gmail", formatActionLine(McpActionDto("i1", "c1", "Gmail", "send_email", false, false, "{\"ok\":true}", false, false)))
-        assertEquals("Issue created · GitHub", formatActionLine(McpActionDto("i2", "c2", "GitHub", "create_issue", false, false, "GitHub: Issue created", false, false)))
-        assertEquals("Only the event can be undone.", formatMixedUndoHint("partial", listOf(CaptureActionDto("calendar", "create", "Sync", "e1", "mcp", ""))))
-        assertEquals("Undo event", formatMixedUndoButton(listOf(CaptureActionDto("calendar", "create", "Sync", "e1", "mcp", ""))))
-        assertEquals("Only some actions can be undone.", formatMixedUndoHint("partial", listOf(
-            CaptureActionDto("tasks", "create", "A", "1", "mcp", ""),
-            CaptureActionDto("calendar", "create", "B", "2", "mcp", ""),
-        )))
-        val mixedRows = analyzeConfirmedActions(
+        assertEquals("Event added · Work Calendar", formatActionLine(CaptureActionDto("calendar", "create", "Sync", "e1", "mcp", "", connectionName = "Work Calendar")))
+        assertEquals("Send email · Gmail", formatActionLine(McpActionDto("i1", "c1", "Gmail", "send_email", false, false, "{\"ok\":true}", false)))
+        assertEquals("Issue created · GitHub", formatActionLine(McpActionDto("i2", "c2", "GitHub", "create_issue", false, false, "GitHub: Issue created", false)))
+        val multipleRows = analyzeConfirmedActions(
             listOf(
-                CaptureActionDto("tasks", "create", "A", "1", "mcp", "", reversible = true),
-                CaptureActionDto("calendar", "create", "B", "2", "mcp", "", reversible = false),
+                CaptureActionDto("tasks", "create", "A", "1", "mcp", ""),
+                CaptureActionDto("calendar", "create", "B", "2", "mcp", ""),
             ),
             emptyList(),
         )
-        assertTrue(mixedRows.isMixed)
-        assertEquals(2, mixedRows.totalConfirmedCount)
+        assertTrue(multipleRows.isMultiple)
+        assertEquals(2, multipleRows.totalConfirmedCount)
 
         val localApproval = formatApprovalDisplayCopy(ApprovalPromptDto("id", "GitHub", "create_issue", "Allow GitHub?", "Allow?", true, "mcp_tool", "local_permission", "gh", "GitHub", "GitHub: create_issue", "title=Fix login"))
         assertEquals("GitHub approval", localApproval.title)
@@ -489,7 +420,7 @@ class GenericIntegrationsFlowTest {
         assertNull(localApproval.detailText)
         assertEquals("title=Fix login", localApproval.argumentsPreview)
 
-        val undoTaskApproval = formatApprovalDisplayCopy(
+        val deleteTaskApproval = formatApprovalDisplayCopy(
             ApprovalPromptDto(
                 id = "id2",
                 service = "Google Tasks",
@@ -506,7 +437,7 @@ class GenericIntegrationsFlowTest {
                 redactedArguments = mapOf("taskId" to "MDM2MjM5ODQ="),
             ),
         )
-        assertNull(undoTaskApproval.argumentsPreview)
+        assertNull(deleteTaskApproval.argumentsPreview)
 
         val createTaskApproval = formatApprovalDisplayCopy(
             ApprovalPromptDto(
@@ -552,15 +483,13 @@ class GenericIntegrationsFlowTest {
         assertNull(rawJsonOnly.argumentsPreview)
 
         assertEquals("Create issue not completed", formatDeclinedActionLabel("create_issue", null, "GitHub"))
-        assertEquals("Issue created · GitHub", formatConfirmedSubtitle(CaptureState.Confirmed("cap", "Issue created", "", "unavailable", "completed", 1, listOf(McpActionDto("i", "c", "GitHub", "create_issue", false, false, "Issue created", false, false)))))
-        assertEquals("No actions undone", formatPartialUndoRevertedText(CaptureState.PartialUndo("cap", 0, 1, 0, "Incomplete")))
-        assertEquals("2 actions undone", formatPartialUndoRevertedText(CaptureState.PartialUndo("cap", 2, 1, 0, "Incomplete")))
+        assertEquals("Issue created · GitHub", formatConfirmedSubtitle(CaptureState.Confirmed("cap", "Issue created", "", "completed", 1, listOf(McpActionDto("i", "c", "GitHub", "create_issue", false, false, "Issue created", false)))))
         assertEquals("Hello…", truncateForWatch("Hello world this is long", maxChars = 6))
         assertNotNull(formatUnknownOutcomeLines(CaptureState.UnknownOutcome("Something happened")).first)
     }
 
     @Test
-    fun connectionScopedUndoAndSyncReconnectDoNotUnpauseOtherConnections_andLegacyDoesNotUnpauseIntegration() = runTest {
+    fun syncReconnectDoesNotUnpauseOtherConnections_andLegacyDoesNotUnpauseIntegration() = runTest {
         val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
         val ghPaused = "77777777-7777-4777-8777-777777777701"
         val notionQueued = "77777777-7777-4777-8777-777777777702"
@@ -571,17 +500,6 @@ class GenericIntegrationsFlowTest {
         queueManager.handleIntegrationAuthFailure(ghPaused, "Reconnect GitHub", "conn-gh", "GitHub")
         assertEquals("conn-gh", dao.getById(ghPaused)?.connectionId)
         assertEquals("GitHub", dao.getById(ghPaused)?.connectionName)
-
-        // Connection-scoped Undo reconnect must NOT unpause ghPaused
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{
-          "error":"connection_authorization_required","display_summary":"Reconnect Google Tasks",
-          "provider":"mcp","connection_id":"conn-tasks","connection_name":"Google Tasks"
-        }"""))
-        val undoReconnect = controller.submitUndo("cap_undo_scoped") as CaptureState.ReconnectIntegration
-        assertEquals("conn-tasks", undoReconnect.connectionId)
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"capture_id":"cap_undo_scoped","undone":true,"reverted_count":1}"""))
-        assertTrue(controller.retryAfterIntegrationReconnect() is CaptureState.Undone)
-        assertEquals(CaptureSyncStatus.PAUSED_GOOGLE_AUTH.name, dao.getById(ghPaused)?.status)
 
         // Legacy Google reconnect must NOT unpause integration-scoped ghPaused
         queueManager.onGoogleReconnected("user_owner")
@@ -615,7 +533,7 @@ class GenericIntegrationsFlowTest {
           "error":"connection_authorization_required","display_summary":"Reconnect GitHub",
           "provider":"mcp","connection_id":"conn-gh","connection_name":"GitHub",
           "capture_id":"cap_part_auth",
-          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks","reversible":true}]
+          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"conn-t","connection_name":"Google Tasks"}]
         }"""))
         val firstPrompt = controller.submitRecording(cap, "/tmp/$cap.m4a", previousClientCaptureId = "prev-auth") as CaptureState.ReconnectIntegration
         assertEquals("Task added · Google Tasks", firstPrompt.partialCompletedSummary)
@@ -633,7 +551,7 @@ class GenericIntegrationsFlowTest {
         assertEquals("conn-gh", reopened.connectionId)
         assertEquals(cap, reopened.retryClientCaptureId)
 
-        server.enqueue(MockResponse().setResponseCode(201).setBody("""{"capture_id":"cap_gh_resumed","client_capture_id":"$cap","transcript":"done","actions":[],"display_summary":"Issue created","undo_available":"unavailable","outcome":"completed"}"""))
+        server.enqueue(MockResponse().setResponseCode(201).setBody("""{"capture_id":"cap_gh_resumed","client_capture_id":"$cap","transcript":"done","actions":[],"display_summary":"Issue created","outcome":"completed"}"""))
         val resumed = relaunched.retryAfterIntegrationReconnect() as CaptureState.Confirmed
         assertEquals("cap_gh_resumed", resumed.captureId)
         server.takeRequest()
@@ -644,7 +562,7 @@ class GenericIntegrationsFlowTest {
     }
 
     @Test
-    fun failed201OutcomeAndLiveUnknownAnswerAndUndoAvailabilityHelpers() = runTest {
+    fun failed201OutcomeAndLiveUnknownAnswer() = runTest {
         val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
 
         // Foreground 201 outcome="failed" -> Error (NOT Confirmed) and FAILED_PERMANENT
@@ -652,8 +570,8 @@ class GenericIntegrationsFlowTest {
         files.put("/tmp/$failFg.m4a", byteArrayOf(1))
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_fail","client_capture_id":"$failFg","transcript":"run tool",
-          "actions":[],"mcp_actions":[{"invocationId":"i1","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":true,"summary":"Denied","truncated":false,"undoAvailable":false}],
-          "outcome":"failed","undo_available":"unavailable","display_summary":"Integration error"
+          "actions":[],"mcp_actions":[{"invocationId":"i1","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":true,"summary":"Denied","truncated":false}],
+          "outcome":"failed","display_summary":"Integration error"
         }"""))
         val err = controller.submitRecording(failFg, "/tmp/$failFg.m4a") as CaptureState.Error
         assertEquals("Integration error", err.message)
@@ -665,7 +583,7 @@ class GenericIntegrationsFlowTest {
         queueManager.enqueueRecording(failBg, "/tmp/$failBg.m4a", "audio/mp4", "2026-12-18T12:00:00Z", "UTC")
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_fail_bg","client_capture_id":"$failBg","transcript":"run tool",
-          "actions":[],"outcome":"failed","undo_available":"unavailable","display_summary":"Integration error"
+          "actions":[],"outcome":"failed","display_summary":"Integration error"
         }"""))
         assertEquals(QueueSyncOutcome.Completed(0, 1), queueManager.syncPendingCaptures())
         assertEquals(CaptureSyncStatus.FAILED_PERMANENT.name, dao.getById(failBg)?.status)
@@ -675,19 +593,12 @@ class GenericIntegrationsFlowTest {
         files.put("/tmp/$unkAnsId.m4a", byteArrayOf(3))
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap_unk_ans","client_capture_id":"$unkAnsId","transcript":"do it",
-          "answer":"Attempted the action.","actions":[],"outcome":"unknown","undo_available":"unavailable","display_summary":"Outcome unknown"
+          "answer":"Attempted the action.","actions":[],"outcome":"unknown","display_summary":"Outcome unknown"
         }"""))
         val unkAns = controller.submitRecording(unkAnsId, "/tmp/$unkAnsId.m4a") as CaptureState.Answer
         assertEquals("unknown", unkAns.outcome)
         assertEquals(CaptureSyncStatus.UNKNOWN_OUTCOME.name, dao.getById(unkAnsId)?.status)
         assertTrue(files.exists("/tmp/$unkAnsId.m4a"))
-
-        // Undo availability helper rejects irreversible MCP writes and reversible==false on null undoAvailability
-        assertFalse(isUndoExplicitlyAvailable(null, emptyList(), listOf(McpActionDto("i1", "gh", "GitHub", "create_issue", false, false, "Created", false, false))))
-        assertTrue(isUndoExplicitlyAvailable(null, emptyList(), emptyList()))
-        assertFalse(isAnswerUndoAvailable(null, listOf(CaptureActionDto("tasks", "create", "X", "1", "mcp", "", reversible = false))))
-        assertFalse(isAnswerUndoAvailable(null, emptyList()))
-        assertTrue(isAnswerUndoAvailable(null, listOf(CaptureActionDto("tasks", "create", "X", "1", "mcp", ""))))
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -744,49 +655,5 @@ class GenericIntegrationsFlowTest {
         } finally {
             racingServer.shutdown()
         }
-    }
-
-    @Test
-    fun undoEarlierFromUnknownOutcomeAndDeclinedPreservesPartialUndoContext() = runTest {
-        val controller = CaptureController(apiClient, store, queueManager, this, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
-
-        // From UnknownOutcome
-        val uId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01"
-        files.put("/tmp/$uId.m4a", byteArrayOf(1))
-        server.enqueue(MockResponse().setResponseCode(409).setBody("""{
-          "error":"write_outcome_unknown","display_summary":"Outcome unknown","capture_id":"cap_u_ctx",
-          "actions":[{"domain":"tasks","op":"create","title":"Prep","external_id":"t1","backend":"mcp","provider":"Google Tasks","connection_id":"c-t","connection_name":"Google Tasks","reversible":true}],
-          "mcp_actions":[{"invocationId":"m1","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"Issue created","truncated":false,"undoAvailable":false}],
-          "undo_available":"partial","connection_id":"gm","connection_name":"Gmail","tool_name":"send_email"
-        }"""))
-        assertTrue(controller.submitRecording(uId, "/tmp/$uId.m4a") is CaptureState.UnknownOutcome)
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{
-          "capture_id":"cap_u_ctx","undone":false,"partial":true,"reverted_count":1,"irreversible_count":1,"remaining_count":0,"total_reverted_count":1
-        }"""))
-        val partialFromUnknown = controller.submitUndo("cap_u_ctx") as CaptureState.PartialUndo
-        assertEquals("Task removed", partialFromUnknown.revertedSummary)
-        assertEquals(listOf("Issue created · GitHub"), partialFromUnknown.irreversibleLabels)
-
-        // From Declined
-        val dId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02"
-        files.put("/tmp/$dId.m4a", byteArrayOf(2))
-        server.enqueue(MockResponse().setResponseCode(409).setBody("""{
-          "error":"approval_required","display_summary":"Approval needed",
-          "approval":{"id":"d1111111-1111-4111-8111-111111111101","kind":"mcp_tool","source":"local_permission","service":"Gmail","connection_id":"gm","connection_name":"Gmail","tool":"send_email","action_label":"Gmail: send_email","message":"Allow?","question":"Proceed?","allow_once":true}
-        }"""))
-        assertTrue(controller.submitRecording(dId, "/tmp/$dId.m4a") is CaptureState.ApprovalRequired)
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{
-          "error":"approval_denied","display_summary":"Gmail action declined","capture_id":"cap_d_ctx",
-          "actions":[{"domain":"calendar","op":"create","title":"Meeting","external_id":"e1","backend":"mcp","provider":"Google Calendar","connection_id":"c-cal","connection_name":"Google Calendar","reversible":true}],
-          "mcp_actions":[{"invocationId":"m2","connectionId":"gh","connectionName":"GitHub","toolName":"create_issue","isReadOnly":false,"isError":false,"summary":"Issue created","truncated":false,"undoAvailable":false}],
-          "undo_available":"partial","connection_id":"gm","connection_name":"Gmail","tool_name":"send_email"
-        }"""))
-        assertTrue(controller.submitApprovalDecision("deny") is CaptureState.Declined)
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{
-          "capture_id":"cap_d_ctx","undone":false,"partial":true,"reverted_count":1,"irreversible_count":1,"remaining_count":0,"total_reverted_count":1
-        }"""))
-        val partialFromDeclined = controller.submitUndo("cap_d_ctx") as CaptureState.PartialUndo
-        assertEquals("Event removed", partialFromDeclined.revertedSummary)
-        assertEquals(listOf("Issue created · GitHub"), partialFromDeclined.irreversibleLabels)
     }
 }

@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–11 are implemented (`WKR-001`–`WKR-027`, `WEAR-002`–`WEAR-005`, `WEAR-007`) and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0006`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
+**Status:** Waves 1–13 are implemented and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0007`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0006`) + KV (`PIPELINE_KV`) · Room (`v4`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0007`, no KV) · Room (`v4`) · Gemini API
 
 ---
 
@@ -16,18 +16,17 @@ Default Wear OS voice assistants use lightweight models that struggle with compo
 
 ### Solution
 Decouple voice capture from AI reasoning and remote tool execution:
-1. **Wear OS App (`wear-app/`):** Thin client that records compressed mono AAC audio (`.m4a`) with the local `recorded_at` timestamp and IANA `timezone`, uploads it directly to the Worker over HTTPS, renders answers, follow-ups, shared conversation history, generic integration approvals, reconnect prompts, mixed/irreversible results, partial Undo, and offline queues.
-2. **Cloudflare Worker (`worker/`):** Authenticates watches via primary-pinned D1 device token hashes, runs a bounded 3-turn Gemini loop with dynamic user-scoped MCP tools plus service-specific Google Tasks and Google Calendar adapters, enforces `Deny` / `Ask` / `Allow` permissions and server-side elicitation, persists atomic invocation claims in D1 (`mcp_execution_invocations`), saves shared conversation history in D1, and stores reversible Undo snapshots in KV.
+1. **Wear OS App (`wear-app/`):** Thin client that records compressed mono AAC audio (`.m4a`) with the local `recorded_at` timestamp and IANA `timezone`, uploads it directly to the Worker over HTTPS, renders answers, follow-ups (including conversational `"undo that"` via **Reply**), shared conversation history, generic integration approvals, reconnect prompts, unknown write outcomes, and offline queues.
+2. **Cloudflare Worker (`worker/`):** Authenticates watches via primary-pinned D1 device token hashes, runs a bounded 5-turn Gemini loop with dynamic user-scoped MCP tools (including Google Tasks and Calendar MCP servers directly), enforces `Deny` / `Ask` / `Allow` permissions and server-side elicitation, persists atomic invocation claims, approval IDs, capture workflow leases/memos, and shared conversation history in D1.
 3. **Browser Setup Portal (`/setup`):** Uses Google OpenID Connect sign-in for identity only, lets users manage remote HTTPS Streamable HTTP MCP integrations (`/setup/integrations`) and reusable OAuth profiles (`/setup/integrations/profiles`), configure per-tool `Deny` / `Ask` / `Allow` permissions, review/delete shared conversation history (`/setup/history`), and link or revoke watches.
 
 ### Capabilities Matrix
 | Surface | Execution path | Capabilities |
 | :--- | :--- | :--- |
 | **General Q&A** | Gemini directly (no integrations required) | Informational questions with plain-text `answer`, zero mutations (`outcome: "answer"`), optional Search grounding (disabled by default) |
-| **Google Tasks** | Optional user-managed MCP connection (`https://tasksmcp.googleapis.com/mcp/v1`) via adapter | `list_tasks`, `create_task`, `update_task`, `delete_task` (with schedules, deadlines, lookup guardrails, server approvals, snapshot Undo) |
-| **Google Calendar** | Optional user-managed MCP connection (`https://calendarmcp.googleapis.com/mcp/v1`) via adapter | `list_events`, `create_event`, `update_event`, `delete_event` (with DST-safe local times, popup reminders, lookup guardrails, server approvals, snapshot Undo) |
-| **Generic MCP servers** | Any user-managed remote HTTPS Streamable HTTP server (`2026-07-28` stateless or legacy session-based) | Dynamic namespaced Gemini declarations, JSON Schema validation, `Deny`/`Ask`/`Allow`, server-side approval elicitation, irreversible action reporting (`undoAvailable: false`) |
-| **Google Keep** | **Removed** | Execution bridge, tools, env vars, and health flags removed. Historical history entries remain readable (display-only); legacy Keep/REST Undo records return `410 legacy_integration_removed`. |
+| **Google Tasks & Calendar** | Optional user-managed MCP connections (`https://tasksmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`) | Exposed directly through the generic dynamic MCP catalog (including `list_task_lists`). No hardcoded Google adapter or KV task-list prompt injection. |
+| **Generic MCP servers** | Any user-managed remote HTTPS Streamable HTTP server (`2026-07-28` stateless or legacy session-based) | Dynamic namespaced Gemini declarations, JSON Schema validation, `Deny`/`Ask`/`Allow`, server-side approval elicitation, conversational undo via **Reply** |
+| **Google Keep & one-tap Undo** | **Removed** | Keep bridge, Google adapters, `PIPELINE_KV`, and `DELETE /v1/capture/:capture_id` removed. Historical history entries remain readable (display-only). |
 
 ### Explicit Non-Goals
 * **No companion Android phone app:** Wear OS proxies HTTPS over Bluetooth when paired.
@@ -44,11 +43,11 @@ Decouple voice capture from AI reasoning and remote tool execution:
    * **Online:** Sends `POST /v1/capture` (`multipart/form-data` with audio up to 2 MB, or `application/json` with `transcript`) and `Idempotency-Key: <client_capture_id>`.
    * **Offline:** Persists the `.m4a` and metadata in Room (`pending_captures`, v4) and enqueues `UploadCaptureWorker` (`NetworkType.CONNECTED`). Received delayed answers are recorded in `unread_answers` for the owning account.
 4. **Agentic Execution (Worker):**
-   * Checks durable history (`conversation_turns`) and KV idempotency (`idem:<userId>:<client_capture_id>`) using a SHA-256 request fingerprint.
-   * Builds Gemini declarations from the authenticated user's enabled, non-denied connections: Google Tasks/Calendar adapter declarations (suppressing duplicate raw tools on the canonical Google connection) plus collision-free dynamic MCP declarations.
-   * Runs at most **3 Gemini turns** within a 25s budget, executing tools sequentially so local `Ask` or upstream server elicitation can pause the request cleanly.
+   * Checks durable history (`conversation_turns`) and D1 `capture_state` using a SHA-256 request fingerprint, validates `X-Approval-Id` (`mcp_invocation_approvals`) and `previous_client_capture_id` (`conversation_turns`) before acquiring a cross-isolate D1 in-flight lease.
+   * Builds collision-free Gemini declarations directly from the authenticated user's enabled, non-denied MCP tools via `listEnabledCatalogToolsForUser()`.
+   * Runs at most **5 Gemini turns** within a 25s budget, executing tools sequentially so local `Ask` or upstream server elicitation can pause the request cleanly.
    * Atomically claims each invocation in D1 (`mcp_execution_invocations`) to prevent double-dispatch across isolates.
-5. **Result & Undo (Watch):** Displays answers (with Back + follow-up mic, no auto-dismiss), confirmations (with explicit Undo availability for reversible, irreversible, or mixed captures), per-invocation approval prompts (`Allow once` / `Deny`), provider-specific reconnect prompts, `No integrations` guidance, or `Unknown outcome` warnings without auto-resending writes.
+5. **Result & Reply (Watch):** Displays answers and confirmations with prominent circular **Reply** mic buttons (no one-tap Undo and no auto-dismiss on confirmations, so users can say `"undo that"` as a follow-up), per-invocation approval prompts (`Allow once` / `Deny`), provider-specific reconnect prompts, `No integrations` guidance, or `Unknown outcome` warnings without auto-resending writes.
 
 ---
 
@@ -57,8 +56,7 @@ Decouple voice capture from AI reasoning and remote tool execution:
 ### 3.1 Stack, Bindings & Configuration
 * **Runtime:** Cloudflare Workers (`compatibility_date = "2025-01-01"`, no `nodejs_compat` required). Zero Node.js-only runtime imports in `worker/src/`.
 * **MCP SDK:** `@modelcontextprotocol/client@2.6.0` (exact pin). Supports stateless `2026-07-28` and legacy session-based Streamable HTTP (`2025-11-25`, `2025-06-18`, `2025-03-26`).
-* **KV Namespace (`PIPELINE_KV`):** Caches Google OIDC JWKS, per-connection task list caches, capture idempotency responses, execution journals, short-lived follow-up context, and 24-hour Undo snapshots/metadata. Integration OAuth tokens and secrets are **not** stored in KV.
-* **D1 Database (`DB`, `database_name = "wearos-harness"`, `migrations_dir = "migrations"`):** Uses primary-pinned reads (`withSession("first-primary")` via `primaryD1()`) and conditional SQL updates / `db.batch()` transactions.
+* **D1 Database (`DB`, `database_name = "wearos-harness"`, `migrations_dir = "migrations"`):** Single Cloudflare storage binding (no KV namespace). Uses primary-pinned reads (`withSession("first-primary")` via `primaryD1()`) and conditional SQL updates / `db.batch()` transactions for auth, pairing, integrations, invocation journaling, durable approvals, capture workflow leases/memos, and conversation history.
 
 #### Environment Variables & Secrets (`worker/wrangler.toml` + `worker/.dev.vars.example`)
 | Name | Source | Description |
@@ -80,7 +78,7 @@ Removed legacy variables/secrets (no longer read anywhere): `KEEP_BRIDGE_URL`, `
 
 ### 3.2 Authentication, Encryption & Security
 
-1. **Browser Identity Sign-In (Google OIDC):** `/setup/signin` → `/setup/callback` requests `openid email` only, verifies the RS256 ID token signature/issuer/audience/expiry/nonce against cached Google JWKS (`cache:google:oidc:jwks`, 300s TTL), maps verified `sub` to a stable internal `user_id`, enforces `ENROLLMENT_MODE` / `ALLOWED_GOOGLE_SUBS`, and issues an `HttpOnly; Path=/setup; SameSite=Lax` cookie (`setup_session`, `Secure` on HTTPS, 7-day TTL) with a per-session CSRF token checked on all state-changing POST routes.
+1. **Browser Identity Sign-In (Google OIDC):** `/setup/signin` → `/setup/callback` requests `openid email` only, verifies the RS256 ID token signature/issuer/audience/expiry/nonce against Google JWKS (5-minute per-isolate in-memory cache with refresh on `kid` miss), maps verified `sub` to a stable internal `user_id`, enforces `ENROLLMENT_MODE` / `ALLOWED_GOOGLE_SUBS`, and issues an `HttpOnly; Path=/setup; SameSite=Lax` cookie (`setup_session`, `Secure` on HTTPS, 7-day TTL) with a per-session CSRF token checked on all state-changing POST routes.
 2. **Per-User Integration Credentials (D1 + AES-256-GCM):**
    * **Modes:** `auto`, `none`, `token` (Bearer or validated custom header), and `oauth` (CIMD via `/oauth/client-metadata.json`, DCR fallback, manual pre-registered credentials, or reusable per-user OAuth profiles).
    * **Encryption (`worker/src/integrations/crypto.ts`):** Versioned AES-256-GCM envelopes (`{ v: 1, iv, ct }`) with AAD bound to `["wearos-mcp-v1", keyVersion, kind, userId, ...]` for `oauth_profile`, `connection_grant`, and `oauth_transaction` rows. Saved secrets are never returned in HTML views, logs, prompts, or capture journals.
@@ -133,11 +131,10 @@ Removed legacy variables/secrets (no longer read anywhere): `KEEP_BRIDGE_URL`, `
 | Method & Path | Purpose |
 | :--- | :--- |
 | `POST /v1/capture` | Accepts `multipart/form-data` (`audio` ≤ 2 MB in `audio/mp4`, `audio/m4a`, `audio/aac`, `audio/ogg`, plus `recorded_at`, `timezone`, `client_capture_id`, optional `previous_client_capture_id`) or `application/json` (`transcript` + same metadata). Requires `Idempotency-Key === client_capture_id`. Supports `X-Approval-Id` + `X-Approval-Decision: allow_once \| deny`. |
-| `DELETE /v1/capture/:capture_id` | Reverts reversible MCP adapter entries in reverse order. Supports `X-Approval-Id` + `X-Approval-Decision: allow_once \| deny`. |
 | `GET /v1/conversations` | Paginated list (`limit` 1–100 default 20, optional base64url `cursor`). |
-| `GET /v1/conversations/:conversation_id` | Ordered conversation turns enriched with live KV Undo progress (`undo_available`, `remaining_count`, `total_reverted_count`). |
+| `GET /v1/conversations/:conversation_id` | Ordered conversation turns from D1. |
 
-Removed legacy routes: `/setup/google/connect`, `/setup/google/callback`, `/admin/keys`, `/auth/login`, `/auth/callback`.
+Removed legacy routes: `DELETE /v1/capture/:capture_id`, `/setup/google/connect`, `/setup/google/callback`, `/admin/keys`, `/auth/login`, `/auth/callback`.
 
 ### 3.4 Capture, Permission, Approval, Reconnect & Undo Contracts
 
@@ -157,7 +154,7 @@ Explicitly read-only tools (`readOnlyHint: true`) default to `allow`; write and 
 * `undo_available`: `"available" | "partial" | "unavailable"`
 * `irreversible_count`, `confirmed_action_count`
 * `outcome`: `"answer" | "completed" | "partial" | "failed" | "unknown" | "no_changes"`
-* Optional `answer`, `search_used`, `search_source_count`, live-only `search_suggestions_html` (never persisted to D1/KV)
+* Optional `answer`, `search_used`, `search_source_count`, live-only `search_suggestions_html` (never persisted to D1)
 * Optional error metadata: `error`, `message`, `connection_id`, `connection_name`, `tool_name`
 * `display_summary` (≤ 48 chars), `display_subtitle` (≤ 32 chars)
 
@@ -188,22 +185,17 @@ Google adapter server-side elicitation returns the same structure with `source: 
 #### Key Error Status Codes
 * `400`: `invalid_request`, `empty_transcript`, `invalid_arguments`
 * `401`: `unauthorized` (invalid/revoked watch bearer token)
-* `403`: `approval_denied`, `google_policy_block`, `google_authorization_required`, `connection_authorization_required`, `connection_disabled`, `authorization_changed`, `tool_denied`
+* `403`: `approval_denied`, `google_policy_block`, `connection_authorization_required`, `connection_disabled`, `authorization_changed`, `tool_denied`
 * `404`: `target_not_found`, `context_not_found`, `not_found`
-* `409`: `ambiguous_target`, `no_integrations`, `approval_required`, `approval_unavailable`, `approval_invalidated`, `write_outcome_unknown`, `capture_cancelled`, `undo_unavailable`, `stale_capture`, `search_mixed_unavailable`, `search_replay_unavailable`
-* `410`: `legacy_integration_removed` (removed Keep or legacy Google REST Undo entries)
+* `409`: `ambiguous_target`, `no_integrations`, `approval_required`, `approval_unavailable`, `approval_invalidated`, `write_outcome_unknown`, `undo_unavailable`, `search_mixed_unavailable`, `search_replay_unavailable`
+* `410`: `legacy_integration_removed` (historical invocation error code compatibility)
 * `413`: `payload_too_large` (> 2 MB audio)
-* `502`: `upstream_error`, `connection_unavailable`, `tool_unavailable`, `request_rejected`, `google_request_rejected`, `answer_unavailable`, `search_attribution_unavailable`
+* `502`: `upstream_error`, `connection_unavailable`, `tool_unavailable`, `request_rejected`, `answer_unavailable`, `search_attribution_unavailable`
 
-#### `DELETE /v1/capture/:capture_id` (`UndoResponse`)
-* Returns `{ capture_id, undone, reverted_count, undo_available, partial, irreversible_count, reversible_count, remaining_count, total_reverted_count, message? }`.
-* **Reversible-only:** reverts Tasks/Calendar MCP entries in reverse order (strictly bound to original `userId`, `connection_id`, and `grant_id` or proven refresh rotation lineage in `mcp_grant_rotations`).
-* **Irreversible-only:** returns `undone: false`, `reverted_count: 0`, `partial: false`, `undo_available: "unavailable"` (never claims undone).
-* **Mixed reversible + irreversible:** reverts only reversible entries and returns `undone: false`, `partial: true`, `undo_available: "unavailable"`, `message: "Some actions cannot be undone"`.
-* **Deleted/disabled/disconnected/changed connection:** fails explicitly (`409 undo_unavailable`, `403 connection_disabled`, or `403 connection_authorization_required`) and never dispatches Undo against a different account or replacement connection.
-* **Legacy Keep / REST Undo entries:** return `410 legacy_integration_removed` with zero outbound HTTP calls.
+#### Conversational Undo
+One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0006`) & KV Key Schema
+### 3.5 D1 Schema (`migrations/0001`–`0007`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -214,18 +206,7 @@ Google adapter server-side elicitation returns the same structure with `source: 
 | `0004_mcp_integrations.sql` | `oauth_profiles`, `mcp_connections`, `mcp_connection_secrets`, `mcp_oauth_transactions`, `mcp_connection_tools` (per-user FKs, `CHECK` constraints on `auth_mode`, `status`, `permission`, `kind`) |
 | `0005_mcp_execution_journal.sql` | `mcp_execution_invocations` (`UNIQUE(user_id, client_capture_id, step_key)`, unique partial `idx_mcp_exec_approval_id`, `idx_mcp_exec_user_conn_tool_status`, `idx_mcp_exec_user_capture`) |
 | `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
-
-#### KV Key Schema (`PIPELINE_KV`)
-| Key Pattern | Value | TTL |
-| :--- | :--- | :--- |
-| `cache:google:oidc:jwks` | Google OIDC public JWKS | `300s` |
-| `cache:gtasks:mcp:lists:<userId>:<connectionId>:<grantId>` | Cached Google Task list IDs/titles (`backend: "mcp"`) | `900s` |
-| `idem:<userId>:<client_capture_id>` | Serialized capture response (omitted for `search_used`) | `86400s` |
-| `context:<userId>:<client_capture_id>` | Short-lived follow-up turns (backup when D1 history unavailable) | `86400s` |
-| `work:idem:<userId>:<client_capture_id>:*` / `work:undo:<userId>:<capture_id>:*` | Capture/Undo journal memos & `contractVersion: 1` guard | `86400s` |
-| `capture:pending:<userId>:<capture_id>` | Pending capture lock key for partial Undo cancellation | `86400s` |
-| `undo:<userId>:<capture_id>` | Serialized `UndoEntry[]` snapshots | `86400s` |
-| `undo-meta:<userId>:<capture_id>` | `{ irreversible_count }` for Undo summary | `86400s` |
+| `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, `search_nonreplayable`, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -241,25 +222,23 @@ worker/
 │   ├── 0003_conversations.sql
 │   ├── 0004_mcp_integrations.sql
 │   ├── 0005_mcp_execution_journal.sql
-│   └── 0006_grant_rotation_lineage.sql
+│   ├── 0006_grant_rotation_lineage.sql
+│   └── 0007_capture_workflow.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, time.ts
     ├── integrations/          # crypto.ts, helpers.ts, registry.ts, oauth.ts, authLifecycle.ts, schema.ts, journal.ts, dispatcher.ts, routes.ts
-    ├── sinks/                 # googleAdapter.ts, googleTasks.ts, googleCalendar.ts
     ├── ui/                    # layout.ts, styles.ts, setupView.ts, historyView.ts, integrationsView.ts
     ├── auth.ts                # timingSafeEqual, sha256Hex, requireWatchAuth, minimal /health
-    ├── db.ts                  # primaryD1(), users/sessions/oauth_tx/devices/pairing/rate_limits
-    ├── oidc.ts                # Google OIDC token exchange & verification
+    ├── db.ts                  # primaryD1(), users/sessions/oauth_tx/devices/pairing/rate_limits/capture_state/capture_journal_steps
+    ├── oidc.ts                # Google OIDC token exchange & verification (in-memory JWKS cache)
     ├── pairing.ts             # /pairing/start & /pairing/poll + encrypted delivery
     ├── setup.ts               # /setup, /setup/signin, /setup/callback, /setup/history, device management
     ├── history.ts             # Shared D1 conversation storage & tombstones
     ├── history-routes.ts      # /v1/conversations routes
     ├── mcpClient.ts           # @modelcontextprotocol/client@2.6.0 wrapper
-    ├── mcp.ts                 # KV Journal + Google elicitation/approval helpers
-    ├── tools.ts               # Google adapter Gemini declarations & system prompt
-    ├── agent.ts               # Bounded 3-turn Gemini loop & adapter/dynamic dispatch
-    ├── undo.ts                # Reverse-order snapshot Undo executor with partial/legacy handling
+    ├── tools.ts               # Generic MCP system prompt builder
+    ├── agent.ts               # Bounded 5-turn Gemini loop & pure dynamic MCP dispatch
     └── index.ts               # Hono router
 ```
 
@@ -279,14 +258,13 @@ worker/
   * Composite PK `(ownerUserId, clientCaptureId)`, `conversationId`, `isRead`.
 
 ### 4.2 UI States & Offline Behavior (`CaptureState`)
-* Core capture & history states: `LinkRequired`, `Ready` (with unread dot & paused auth count), `Recording` (fresh or follow-up), `Uploading`, `Answer` (with optional search globe + count, Back, mic follow-up, optional Undo on mixed answers), `HistoryLoading`, `HistoryList`, `HistoryUnavailable`, `ConversationUnavailable`, `QueuedOffline`, `Undoing`, `Undone`, `Error`.
-* Wave 11 generic integration states (`WEAR-007`):
+* Core capture & history states: `LinkRequired`, `Ready` (with unread dot, paused auth count & tappable offline queued pill), `Recording` (fresh or follow-up, calibration & auto-send/no-speech bezel rings), `Uploading`, `Answer` (with optional search globe + count, Back, circular Reply mic), `HistoryLoading`, `HistoryList`, `HistoryUnavailable`, `ConversationUnavailable`, `QueuedOffline`, `Error`.
+* Integration states (`WEAR-007`, updated in `WEAR-012`):
   * `ApprovalRequired`: shows provider/connection name, action label, optional server elicitation detail, redacted `arguments_preview`, and `Allow once` / `Deny`.
-  * `Declined`: shows provider-specific declined label plus any earlier completed actions and partial Undo option.
+  * `Declined`: shows provider-specific declined label plus any earlier completed actions and `Close`.
   * `ReconnectIntegration` / `ReconnectGoogle`: provider-specific reconnect prompt pointing to `/setup`, pausing queued retries until reconnected.
   * `NoIntegrations`: directs the user to connect a service in browser setup.
-  * `Confirmed`: differentiates reversible (4s auto-dismiss with Undo), irreversible (no Undo button), and mixed reversible + irreversible actions (stays open with targeted Undo hint/button).
-  * `PartialUndo`: explicitly shows what was reverted and what remains irreversible.
+  * `Confirmed`: stays visible (no auto-dismiss) with top `Close` button, rotary-scrollable summary or multi-action list, and bottom circular **Reply** mic button so users can speak `"undo that"` directly.
   * `UnknownOutcome`: warns the user to check the integration before retrying (never silently resends writes).
 
 ---
@@ -294,7 +272,7 @@ worker/
 ## 5. Verification Strategy
 
 * **Automated local suite (zero live external calls):**
-  * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked KV/`fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/e2e/legacyUndo.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
+  * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked `fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
   * `wear-app/`: `:wear-app:testDebugUnitTest :wear-app:assembleDebug` (JUnit + MockWebServer).
 * **Separate manual live checks:** live Google Tasks/Calendar MCP, live non-Google HTTPS MCP server, deployed Worker egress check, and physical Galaxy Watch Ultra verification. See [Section 7.5](#75-pending-manual-live-checks).
 
@@ -327,7 +305,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 
 ### 7.1 Local D1, Key Configuration & Worker Startup
 1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
-2. Apply migrations `0001`–`0006` locally (or add `--remote` for deployed D1):
+2. Apply migrations `0001`–`0007` locally (or add `--remote` for deployed D1):
    ```bash
    cd worker
    npx wrangler d1 migrations apply wearos-harness --local
@@ -346,23 +324,22 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 * Upgrading an existing deployment **does not** silently delete accounts, watches, or conversation history.
 * Existing device credentials and `users` rows remain valid; users configure their own MCP connections in `/setup/integrations`.
 * Historical Keep history entries remain readable in `/v1/conversations` and `/setup/history` (display-only).
-* Legacy Keep/REST Undo entries return `410 legacy_integration_removed` with zero outbound HTTP calls.
-* Incomplete pre-Wave-11 capture journals without `contractVersion: 1` return `409 stale_capture` rather than resuming against a different connection or account.
-* Completed idempotent capture responses remain replayable from D1 (`conversation_turns.response_json`) even after KV expires.
+* Completed idempotent capture responses are replayed from D1 (`conversation_turns.response_json`, or `capture_state.response_json` for non-history completions and mid-execution deleted threads).
+* `PIPELINE_KV` is no longer used or bound in `worker/wrangler.toml`.
 
 ### 7.4 Optional Fresh-Start Reset (Manual Only)
 > **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
 1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
-2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0006` schema.
-3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database and KV namespace, update `database_id` / `id` in `worker/wrangler.toml`, apply `0001`–`0006` with `--remote`, and deploy. Keep the old database/KV intact until cutover is confirmed.
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0007` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0007` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
 4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
 ### 7.5 Pending Manual Live Checks
 Automated local suites are 100% mocked. Perform and record these separately when credentials, servers, and hardware are available:
 
-* **Live Google Tasks & Calendar MCP (`WKR-013`):** Configure per-user Google OAuth profile, verify offline token refresh, task scheduling/deadlines, calendar popups, server-side elicitation approvals, Undo, and Android notification delivery.
-* **Live non-Google HTTPS MCP server:** Test static token and/or OAuth (CIMD/DCR), permission changes (`Deny`/`Ask`/`Allow`), irreversible action reporting, and mixed partial Undo against a public HTTPS Streamable HTTP server.
+* **Live Google Tasks & Calendar MCP (`WKR-013`):** Configure per-user Google OAuth profile, verify offline token refresh, dynamic tool discovery (including `list_task_lists`), multi-step task/calendar calls, server-side elicitation approvals, and conversational undo via **Reply**.
+* **Live non-Google HTTPS MCP server:** Test static token and/or OAuth (CIMD/DCR), permission changes (`Deny`/`Ask`/`Allow`), and conversational undo against a public HTTPS Streamable HTTP server.
 * **Deployed Worker egress protection:** Confirm private/internal destination blocking and DNS-rebinding behavior on the live Cloudflare Workers runtime.
-* **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and mixed/partial Undo.
+* **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
 * **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.

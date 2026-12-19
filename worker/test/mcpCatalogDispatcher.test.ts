@@ -24,12 +24,12 @@ import {
   formatBoundedToolResult,
   validateMcpArguments,
 } from "../src/integrations/schema";
-import { Journal } from "../src/mcp";
+import { claimCaptureState, putCaptureJournalStep } from "../src/db";
+import type { CaptureAgentJournal } from "../src/types/capture";
 import type { Env } from "../src/types/env";
 import type { DynamicMcpApprovalPrompt } from "../src/types/integrations";
 import type { McpClientSession, McpToolCallOutcome } from "../src/types/mcpClient";
 import { createMockD1 } from "./helpers/mockD1";
-import { mockKv } from "./helpers/mockKv";
 
 const ENCRYPTION_KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 const RECORDED_AT = "2026-12-18T12:00:00Z";
@@ -151,7 +151,6 @@ beforeEach(async () => {
   deviceToken = `tok_${seq}`;
   await seedUser(userId, deviceToken);
   env = {
-    PIPELINE_KV: mockKv(),
     DB: db,
     GEMINI_MODEL: "gemini-test",
     GEMINI_API_KEY: "gem-test-key",
@@ -817,10 +816,34 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
 
     // Cached Gemini response requesting the now-denied tool is still rejected without network call.
     const capCached = nextUuid();
-    const journal = new Journal(env.PIPELINE_KV, `work:idem:${userId}:${capCached}`);
-    await journal.put("gemini-0", {
-      value: { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: fnName, args: { title: "Cached" } } }] } }] },
+    await claimCaptureState(db, {
+      userId,
+      clientCaptureId: capCached,
+      captureId: `cap_${capCached}`,
+      fingerprint: "fp",
+      leaseToken: "lease-1",
+      leaseUntil: "2099-01-01T00:00:00Z",
+      nowIso: "2026-01-01T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
     });
+    await putCaptureJournalStep(db, {
+      userId,
+      clientCaptureId: capCached,
+      stepKey: "gemini-0",
+      value: {
+        value: { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: fnName, args: { title: "Cached" } } }] } }] },
+      },
+      expiresAt: "2099-01-01T00:00:00Z",
+    });
+    const journal: CaptureAgentJournal = {
+      get: async <T>(stepKey: string) =>
+        stepKey === "gemini-0"
+          ? ({
+              value: { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: fnName, args: { title: "Cached" } } }] } }] },
+            } as T)
+          : null,
+      put: async () => {},
+    };
     await expect(
       runCaptureAgent(env, userId, {
         kind: "text",
@@ -1554,7 +1577,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect((await getInvocationByStep(db, userId, cap, "tool-0-0"))?.status).toBe("failed");
   });
 
-  it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 3-turn limit", async () => {
+  it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 5-turn limit", async () => {
     const conn = await createConnection(db, userId, {
       name: "Search",
       endpointUrl: "https://search.example/mcp",
@@ -1595,7 +1618,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const res = await postCapture("Find docs forever", nextUuid());
     expect(res.status).toBe(502);
     expect(((await res.json()) as { error: string }).error).toBe("answer_unavailable");
-    expect(geminiCalls).toBe(3);
+    expect(geminiCalls).toBe(5);
   });
 
   it("updates grant_id across OAuth token refresh before server elicitation and eagerly cancels pending on credential replacement", async () => {
@@ -1783,8 +1806,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(firstJson.answer).toBe("I logged Milk to Notes.");
     expect(firstJson.mcp_actions).toHaveLength(1);
 
-    // Clear KV completely so retry must serve from D1 saved history response.
-    env.PIPELINE_KV = mockKv();
+    // Retry serves directly from D1 saved history response.
     const retry = await postCapture("Log Milk", capId);
     expect(retry.status).toBe(200);
     const retryJson = (await retry.json()) as { answer: string; mcp_actions: unknown[] };

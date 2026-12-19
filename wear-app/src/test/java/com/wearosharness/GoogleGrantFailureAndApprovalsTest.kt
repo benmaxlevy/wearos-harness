@@ -96,8 +96,8 @@ class GoogleGrantFailureAndApprovalsTest {
             audioFilePath = audioPath,
         )
 
-        assertTrue(state is CaptureState.ReconnectGoogle)
-        state as CaptureState.ReconnectGoogle
+        assertTrue(state is CaptureState.ReconnectIntegration)
+        state as CaptureState.ReconnectIntegration
         assertEquals(apiClient.setupPageUrl, state.setupUrl)
         assertTrue(state.setupUrl.endsWith("/setup"))
         assertEquals("Reauthorize Google", state.displaySummary)

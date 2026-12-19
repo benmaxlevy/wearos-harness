@@ -13,11 +13,10 @@ import {
   listOAuthProfiles,
   revokeConnectionGrant,
 } from "../../src/integrations/registry";
-import type { CaptureResponse, UndoResponse } from "../../src/types/capture";
+import type { CaptureResponse } from "../../src/types/capture";
 import type { Env } from "../../src/types/env";
 import { createMockD1 } from "../helpers/mockD1";
 import { TEST_INTEGRATION_KEY } from "../helpers/mockGoogleConnections";
-import { mockKv } from "../helpers/mockKv";
 import { mockMcp, type MockCall } from "../helpers/mockMcp";
 import { createMockOidcSigner } from "../helpers/mockOidc";
 
@@ -124,7 +123,6 @@ beforeEach(() => {
     value: (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]),
   });
   env = {
-    PIPELINE_KV: mockKv(),
     DB: db,
     GEMINI_MODEL: "test-model",
     GEMINI_SEARCH_ENABLED: "false",
@@ -318,7 +316,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0006 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0007 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -329,6 +327,7 @@ it("applies migrations 0001 through 0006 in order with expected tables, indexes,
     "0004_mcp_integrations.sql",
     "0005_mcp_execution_journal.sql",
     "0006_grant_rotation_lineage.sql",
+    "0007_capture_workflow.sql",
   ]);
 
   const tableRows = await db
@@ -352,6 +351,9 @@ it("applies migrations 0001 through 0006 in order with expected tables, indexes,
     "mcp_connection_tools",
     "mcp_execution_invocations",
     "mcp_grant_rotations",
+    "capture_state",
+    "capture_journal_steps",
+    "mcp_invocation_approvals",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }
@@ -369,6 +371,9 @@ it("applies migrations 0001 through 0006 in order with expected tables, indexes,
     "idx_mcp_exec_approval_id",
     "idx_mcp_exec_user_conn_tool_status",
     "idx_mcp_exec_user_capture",
+    "idx_capture_state_expires_at",
+    "idx_capture_steps_expires_at",
+    "idx_mcp_invocation_approvals_capture",
   ]) {
     expect(indexes.has(expected), `Missing D1 index: ${expected}`).toBe(true);
   }
@@ -408,7 +413,7 @@ it("applies migrations 0001 through 0006 in order with expected tables, indexes,
   ).rejects.toThrow(/FOREIGN KEY/i);
 });
 
-it("completes the fresh deployment flow from sign-in and pairing through auth modes, permissions, mixed Undo, reconnect, and shared history", async () => {
+it("completes the fresh deployment flow from sign-in and pairing through auth modes, permissions, dynamic MCP, reconnect, and shared history", { timeout: 20_000 }, async () => {
   const healthRes = await app.request(`${ORIGIN}/health`, {}, env);
   expect(healthRes.status).toBe(200);
   expect(await healthRes.json()).toEqual({ status: "ok" });
@@ -653,19 +658,23 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(sendFnName).toBeDefined();
   expect(deleteFnName).toBeDefined();
 
-  // Edit permissions: read_note=allow, send_note=ask, delete_note_perm=deny; Tasks adapter tools=allow
+  // Edit permissions: read_note=allow, send_note=ask, delete_note_perm=deny; Tasks tools=allow
   expect((await setPerm(notesConnId, "read_note", "allow")).status).toBe(303);
   expect((await setPerm(notesConnId, "delete_note_perm", "deny")).status).toBe(303);
   for (const name of ["list_task_lists", "list_tasks", "create_task", "delete_task"]) {
     expect((await setPerm(tasksConnId, name, "allow")).status).toBe(303);
   }
 
-  // Verify Deny hides delete_note_perm from Gemini declarations and rejects a cached call to its exact alias
+  // Verify Deny hides delete_note_perm and Tasks tools are exposed dynamically (including list_task_lists)
   const declaredAfterPerm = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440110");
+  const createTaskFnName = declaredAfterPerm.find((n) => n.includes("create_task"));
+  const listTaskListsFnName = declaredAfterPerm.find((n) => n.includes("list_task_lists"));
   expect(declaredAfterPerm).toContain(readFnName!);
   expect(declaredAfterPerm).toContain(sendFnName!);
   expect(declaredAfterPerm).not.toContain(deleteFnName!);
-  expect(declaredAfterPerm).toContain("create_task");
+  expect(createTaskFnName).toBeDefined();
+  expect(listTaskListsFnName).toBeDefined();
+  expect(declaredAfterPerm.every((n) => n.startsWith("mcp_"))).toBe(true);
 
   geminiQueue.push([toolCall(deleteFnName!, { id: "n1" })]);
   const deniedRes = await postCapture("550e8400-e29b-41d4-a716-446655440108", "Delete note n1");
@@ -690,11 +699,11 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(readAllowed.status).toBe(201);
   expect(notesCalls).toEqual(["read_note"]);
 
-  // 7. Mixed reversible (create_task) + irreversible Ask (send_note) -> approval -> approve -> partial Undo
+  // 7. Mixed Google Tasks (create_task) + generic Ask (send_note) -> approval -> approve
   const mixedCapId = "550e8400-e29b-41d4-a716-446655440105";
   geminiQueue.push(
     [
-      toolCall("create_task", { title: "Follow up on coffee" }),
+      toolCall(createTaskFnName!, { title: "Follow up on coffee" }),
       toolCall(sendFnName!, { body: "Coffee note" }),
     ],
     [
@@ -714,7 +723,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     approval: { id: string; source: string; connection_name: string; tool: string };
   };
   expect(pendingBody).toMatchObject({
-    undo_available: "available",
+    undo_available: "unavailable",
     approval: { source: "local_permission", connection_name: "Team Notes", tool: "send_note" },
   });
   expect(taskMutations).toEqual(["task:create"]);
@@ -728,11 +737,12 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   const completedMixed = (await completedMixedRes.json()) as CaptureResponse;
   expect(completedMixed).toMatchObject({
     outcome: "completed",
+    actions: [],
     confirmed_action_count: 2,
-    irreversible_count: 1,
-    undo_available: "partial",
+    undo_available: "unavailable",
     conversation_id: mixedCapId,
   });
+  expect(completedMixed.mcp_actions).toHaveLength(2);
   expect(notesCalls).toEqual(["read_note", "send_note"]);
 
   // 8. Offline delayed retry returns cached 200 without duplicating writes
@@ -751,7 +761,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(watchHistory.status).toBe(200);
   expect(await watchHistory.json()).toMatchObject({
     conversation_id: mixedCapId,
-    turns: [{ undo_available: "partial", irreversible_count: 1 }],
+    turns: [{ undo_available: "unavailable", confirmed_action_count: 2 }],
   });
   const webHistory = await app.request(`${ORIGIN}/setup/history/${mixedCapId}`, {
     headers: { Cookie: jar.header() },
@@ -759,39 +769,17 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(webHistory.status).toBe(200);
   expect(await webHistory.text()).toContain("Follow up on coffee");
 
-  // 10. Partial Undo reverts only Google Tasks and reports the irreversible generic action
+  // 10. One-tap DELETE /v1/capture/:id is removed (returns 404)
   const undoMixedRes = await app.request(`${ORIGIN}/v1/capture/${completedMixed.capture_id}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${watchToken}` },
   }, env);
-  expect(undoMixedRes.status).toBe(200);
-  const undoMixed = (await undoMixedRes.json()) as UndoResponse;
-  expect(undoMixed).toMatchObject({
-    undone: false,
-    partial: true,
-    reverted_count: 1,
-    reversible_count: 1,
-    irreversible_count: 1,
-    remaining_count: 0,
-    total_reverted_count: 1,
-    undo_available: "unavailable",
-    message: "Some actions cannot be undone",
-  });
-  expect(taskMutations).toEqual(["task:create", "task:delete"]);
-
-  // Repeat DELETE is idempotent and never claims irreversible action was undone
-  const repeatUndo = await (
-    await app.request(`${ORIGIN}/v1/capture/${completedMixed.capture_id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${watchToken}` },
-    }, env)
-  ).json();
-  expect(repeatUndo).toMatchObject({ undone: false, partial: true, reverted_count: 0 });
-  expect(taskMutations).toEqual(["task:create", "task:delete"]);
+  expect(undoMixedRes.status).toBe(404);
+  expect(taskMutations).toEqual(["task:create"]);
 
   // 11. Reconnect flow: revoked grant surfaces connection_authorization_required, browser reconnect restores access
   await revokeConnectionGrant(db, linked.user_id, tasksConnId);
-  geminiQueue.push([toolCall("create_task", { title: "After reconnect" })]);
+  geminiQueue.push([toolCall(createTaskFnName!, { title: "After reconnect" })]);
   const authErrRes = await postCapture("550e8400-e29b-41d4-a716-446655440106", "Add task after reconnect");
   expect(authErrRes.status).toBe(403);
   expect(await authErrRes.json()).toMatchObject({
@@ -802,14 +790,14 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
 
   await startOAuth();
   geminiQueue.push(
-    [toolCall("create_task", { title: "After reconnect" })],
+    [toolCall(createTaskFnName!, { title: "After reconnect" })],
     [finalJson({ status: "ok", transcript: "Add task after reconnect", display_summary: "Added", display_subtitle: "" })],
   );
   const afterReconnect = await postCapture("550e8400-e29b-41d4-a716-446655440107", "Add task after reconnect");
   expect(afterReconnect.status).toBe(201);
-  expect(taskMutations).toEqual(["task:create", "task:delete", "task:create"]);
+  expect(taskMutations).toEqual(["task:create", "task:create"]);
 
-  // 12. Irreversible-only generic capture reports undo_available=unavailable and DELETE never claims undone=true
+  // 12. Standalone generic write reports undo_available=unavailable and DELETE returns 404
   expect((await setPerm(notesConnId, "send_note", "allow")).status).toBe(303);
   geminiQueue.push(
     [toolCall(sendFnName!, { body: "Standalone note" })],
@@ -821,22 +809,13 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(irrev).toMatchObject({
     outcome: "completed",
     confirmed_action_count: 1,
-    irreversible_count: 1,
     undo_available: "unavailable",
   });
-  const irrevUndo = await (
-    await app.request(`${ORIGIN}/v1/capture/${irrev.capture_id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${watchToken}` },
-    }, env)
-  ).json();
-  expect(irrevUndo).toMatchObject({
-    undone: false,
-    reverted_count: 0,
-    partial: false,
-    undo_available: "unavailable",
-    irreversible_count: 1,
-  });
+  const irrevUndo = await app.request(`${ORIGIN}/v1/capture/${irrev.capture_id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${watchToken}` },
+  }, env);
+  expect(irrevUndo.status).toBe(404);
 });
 
 it("claims direct and approved invocations atomically across concurrent Worker callers in D1", async () => {

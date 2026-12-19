@@ -2,7 +2,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { sha256Hex } from "../src/auth";
 import { app } from "../src/index";
 import { normalizePairingCode } from "../src/pairing";
-import type { CaptureResponse, UndoResponse } from "../src/types/capture";
+import type { CaptureResponse } from "../src/types/capture";
+import { listEnabledCatalogToolsForUser } from "../src/integrations/registry";
+import { buildDynamicToolCatalog } from "../src/integrations/schema";
 import type { Env } from "../src/types/env";
 import type {
   DeviceRow,
@@ -12,10 +14,9 @@ import type {
   PairingStartResponse,
 } from "../src/types/pairing";
 import type { SetupUserRow } from "../src/types/setup";
-import { createMockD1 } from "./helpers/mockD1";
+import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 import { seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoogleConnections";
 import { mockFetch } from "./helpers/mockFetch";
-import { mockKv } from "./helpers/mockKv";
 import { mockMcp } from "./helpers/mockMcp";
 import { createMockOidcSigner } from "./helpers/mockOidc";
 
@@ -73,7 +74,6 @@ function extractRemovePaths(html: string): string[] {
 }
 
 describe("WKR-015 watch pairing and device management", () => {
-  let kv: KVNamespace;
   let db: D1Database;
   let disposeD1: () => Promise<void>;
   let env: Env;
@@ -81,6 +81,9 @@ describe("WKR-015 watch pairing and device management", () => {
 
   beforeAll(async () => {
     signer = await createMockOidcSigner("kid-pairing");
+    const d1 = await createMockD1();
+    db = d1.db;
+    disposeD1 = d1.dispose;
   });
 
   beforeEach(async () => {
@@ -90,13 +93,9 @@ describe("WKR-015 watch pairing and device management", () => {
         a.length === b.length && a.every((v, i) => v === b[i]),
     });
 
-    kv = mockKv();
-    const d1 = await createMockD1();
-    db = d1.db;
-    disposeD1 = d1.dispose;
+    await resetMockD1(db);
 
     env = {
-      PIPELINE_KV: kv,
       DB: db,
       GEMINI_MODEL: "gemini-3.5-flash-lite",
       GOOGLE_SIGNIN_REDIRECT_URI: "https://example.test/setup/callback",
@@ -118,11 +117,11 @@ describe("WKR-015 watch pairing and device management", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    await disposeD1();
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     vi.restoreAllMocks();
+    await disposeD1();
   });
 
   async function req(
@@ -280,7 +279,7 @@ describe("WKR-015 watch pairing and device management", () => {
     };
   }
 
-  async function mockTaskCaptureAndUndo(expectedUserId: string) {
+  async function mockTaskCapture(expectedUserId: string) {
     await seedGoogleMcpConnection({
       db,
       env,
@@ -288,6 +287,8 @@ describe("WKR-015 watch pairing and device management", () => {
       service: "tasks",
       accessToken: `tasks-tok-${expectedUserId}`,
     });
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, expectedUserId));
+    const createFn = [...catalog.byFunctionName.values()].find((b) => b.toolName === "create_task")!.functionName;
     let geminiCalls = 0;
     return mockFetch([
       {
@@ -304,7 +305,7 @@ describe("WKR-015 watch pairing and device management", () => {
                     parts: [
                       {
                         functionCall: {
-                          name: "create_task",
+                          name: createFn,
                           args: { title: "Packing List", notes: "Charger" },
                         },
                       },
@@ -337,14 +338,8 @@ describe("WKR-015 watch pairing and device management", () => {
       },
       mockMcp("tasks", (rpc, request) => {
         expect(request.headers.get("Authorization")).toBe(`Bearer tasks-tok-${expectedUserId}`);
-        if (rpc.params.name === "list_task_lists") {
-          return { taskLists: [{ id: "~default", title: "My Tasks" }] };
-        }
         if (rpc.params.name === "create_task") {
           return { id: "task_123", title: "Packing List", taskListId: "~default" };
-        }
-        if (rpc.params.name === "delete_task") {
-          return { id: "task_123", deleted: true };
         }
         throw new Error(`Unexpected tasks tool: ${rpc.params.name}`);
       }),
@@ -430,8 +425,8 @@ describe("WKR-015 watch pairing and device management", () => {
       `/setup/devices/${encodeURIComponent(linked.device_id)}/remove`,
     ]);
 
-    // Watch uses device_token for /v1/capture and DELETE /v1/capture/:id
-    await mockTaskCaptureAndUndo(alice.userId);
+    // Watch uses device_token for /v1/capture; legacy DELETE /v1/capture/:id is removed (404)
+    await mockTaskCapture(alice.userId);
     const captureIdClient = "550e8400-e29b-41d4-a716-446655440010";
     const captureRes = await req("/v1/capture", {
       method: "POST",
@@ -450,17 +445,13 @@ describe("WKR-015 watch pairing and device management", () => {
     expect(captureRes.status).toBe(201);
     const captureBody = (await captureRes.json()) as CaptureResponse;
     expect(captureBody.display_summary).toBe("Saved: Packing List");
+    expect(captureBody.mcp_actions).toHaveLength(1);
 
     const undoRes = await req(`/v1/capture/${captureBody.capture_id}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${linked.device_token}` },
     });
-    expect(undoRes.status).toBe(200);
-    expect((await undoRes.json()) as UndoResponse).toMatchObject({
-      capture_id: captureBody.capture_id,
-      undone: true,
-      reverted_count: 1,
-    });
+    expect(undoRes.status).toBe(404);
   });
 
   it("rejects expired codes and invalid polling secrets without issuing a credential", async () => {
@@ -717,15 +708,11 @@ describe("WKR-015 watch pairing and device management", () => {
       error: "device_revoked",
     });
 
-    // Even if a legacy KV entry existed with the same hash, D1 revocation wins (401)
-    await kv.put(
-      `apikey:${await sha256Hex(watch1.deviceToken)}`,
-      JSON.stringify({ userId: alice.userId, label: "legacy", active: true, createdAt: "now" }),
-    );
+    // Revoked device stays rejected (401)
     expect((await checkAuth(watch1.deviceToken, "550e8400-e29b-41d4-a716-446655440024")).status).toBe(401);
 
-    // Watch 2 keeps working for capture + Undo
-    await mockTaskCaptureAndUndo(alice.userId);
+    // Watch 2 keeps working for capture
+    await mockTaskCapture(alice.userId);
     const capUuid = "550e8400-e29b-41d4-a716-446655440025";
     const capRes = await req("/v1/capture", {
       method: "POST",
@@ -742,12 +729,6 @@ describe("WKR-015 watch pairing and device management", () => {
       }),
     });
     expect(capRes.status).toBe(201);
-    const capBody = (await capRes.json()) as CaptureResponse;
-    const undoRes = await req(`/v1/capture/${capBody.capture_id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${watch2.deviceToken}` },
-    });
-    expect(undoRes.status).toBe(200);
   });
 
   it("isolates devices and capture Undo across accounts and enforces auth/CSRF/HTML escaping", async () => {
@@ -815,8 +796,8 @@ describe("WKR-015 watch pairing and device management", () => {
     );
     expect(crossRemove.status).toBe(404);
 
-    // Alice creates a capture; Bob cannot Undo Alice's capture_id with Bob's device key
-    await mockTaskCaptureAndUndo(alice.userId);
+    // Alice creates a capture; Bob cannot access Alice's conversation history
+    await mockTaskCapture(alice.userId);
     const capUuid = "550e8400-e29b-41d4-a716-446655440030";
     const captureRes = await req("/v1/capture", {
       method: "POST",
@@ -835,23 +816,15 @@ describe("WKR-015 watch pairing and device management", () => {
     expect(captureRes.status).toBe(201);
     const captureBody = (await captureRes.json()) as CaptureResponse;
 
-    const bobUndo = await req(`/v1/capture/${captureBody.capture_id}`, {
-      method: "DELETE",
+    const bobHistory = await req(`/v1/conversations/${captureBody.conversation_id}`, {
       headers: { Authorization: `Bearer ${bobWatch.deviceToken}` },
     });
-    expect(bobUndo.status).toBe(404);
+    expect(bobHistory.status).toBe(404);
 
-    // Alice can still Undo her capture
-    const aliceUndo = await req(`/v1/capture/${captureBody.capture_id}`, {
-      method: "DELETE",
+    const aliceHistory = await req(`/v1/conversations/${captureBody.conversation_id}`, {
       headers: { Authorization: `Bearer ${aliceWatch.deviceToken}` },
     });
-    expect(aliceUndo.status).toBe(200);
-    expect((await aliceUndo.json()) as UndoResponse).toMatchObject({
-      capture_id: captureBody.capture_id,
-      undone: true,
-      reverted_count: 1,
-    });
+    expect(aliceHistory.status).toBe(200);
   });
 
   it("supports custom label overrides, X-Forwarded-For fallback, invalid payload 400s, and 503 without DB", async () => {
@@ -905,7 +878,7 @@ describe("WKR-015 watch pairing and device management", () => {
     ).toBe(400);
 
     // Missing DB returns 503 cleanly on pairing and device endpoints
-    const noDbEnv = { ...env, DB: undefined };
+    const noDbEnv = { ...env, DB: undefined as unknown as D1Database };
     expect(
       (await app.request("https://example.test/pairing/start", { method: "POST" }, noDbEnv)).status,
     ).toBe(503);
