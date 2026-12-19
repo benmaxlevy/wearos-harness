@@ -175,6 +175,22 @@ describe("capture agent (pure dynamic MCP)", () => {
     await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ status: 502, service: "gemini" });
   });
 
+  it("does not journal invalid Gemini responses so retries can recover", async () => {
+    const { journal, store } = makeMemoryJournal();
+    createRoutingFetch([
+      reply({ text: JSON.stringify({ status: "no_integrations", transcript: "q", display_summary: "None", display_subtitle: "" }) }),
+    ]);
+    await expect(runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-bad-${seq}` }, journal)).rejects.toMatchObject({ status: 502, service: "gemini" });
+    expect(store.has("gemini-0")).toBe(false);
+
+    createRoutingFetch([
+      reply({ text: JSON.stringify({ status: "ok", transcript: "q", display_summary: "Answer", display_subtitle: "", answer: "Recovered." }) }),
+    ]);
+    const recovered = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-bad-${seq}` }, journal);
+    expect(recovered.answer).toBe("Recovered.");
+    expect(store.has("gemini-0")).toBe(true);
+  });
+
   it("completes multi-step discovery (list_task_lists -> list_tasks -> update_task -> final JSON) within 5 turns", async () => {
     const listListsFn = await toolFnName("list_task_lists");
     const listTasksFn = await toolFnName("list_tasks");

@@ -175,9 +175,11 @@ export async function runCaptureAgent(
           suggestions = metadata.searchEntryPoint.renderedContent;
         }
       }
-      if (journal && !previous && !searched && candidate) {
-        await journal.put(`gemini-${turn}`, { value: { candidates: [candidate] } });
-      }
+      const saveTurn = async () => {
+        if (journal && !previous && !searched && candidate) {
+          await journal.put(`gemini-${turn}`, { value: { candidates: [candidate] } });
+        }
+      };
       const content = candidate?.content;
       if (
         !Array.isArray(content?.parts) ||
@@ -246,13 +248,16 @@ export async function runCaptureAgent(
       };
       if (!calls.length) {
         if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
-        return final();
+        const summary = final();
+        await saveTurn();
+        return summary;
       }
       for (const call of calls) {
         if (!dynamicCatalog.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
           throw new UpstreamError(502, "gemini");
         }
       }
+      await saveTurn();
       const values: unknown[] = [];
       for (const [index, command] of calls.entries()) {
         if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
