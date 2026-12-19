@@ -24,7 +24,7 @@ import { arrayBufferToBase64 } from "./utils/base64";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 import { fetchJson, UpstreamError } from "./utils/http";
 
-const AGENT_TIME_BUDGET_MS = 25_000;
+const AGENT_TIME_BUDGET_MS = 45_000;
 const MAX_AGENT_TURNS = 5;
 const MAX_DISCOVERY_TURNS = 2;
 const LOAD_TOOLS: GeminiFunctionDeclaration = {
@@ -120,6 +120,7 @@ export async function runCaptureAgent(
   let searched = false;
   const loadedTools = new Set<string>();
   let discoveryTurns = 0;
+  let discoveryCorrectionTurn = -1;
   let executionTurns = 0;
   let sawServerSearch = false;
   let suggestions: string | undefined;
@@ -157,7 +158,12 @@ export async function runCaptureAgent(
                       input.recordedAt,
                       input.timezone,
                       dynamicCatalog.promptSummaries,
-                    ),
+                    ) + (loaderAvailable
+                      ? "\nIf you call load_tools, it must be the only function called in that turn."
+                      : "\nTool discovery is unavailable for this turn. Use only the currently exposed functions or return your final JSON.") +
+                      (discoveryCorrectionTurn === turn
+                        ? "\nYour previous response attempted invalid tool discovery. Generate a corrected response following the current tool availability."
+                        : ""),
                   },
                 ],
               },
@@ -377,6 +383,19 @@ export async function runCaptureAgent(
           discoveryTurns >= MAX_DISCOVERY_TURNS ||
           (!previous && !loaderAvailable)
         ) {
+          console.warn("[capture-agent] Invalid Gemini tool discovery", {
+            captureId: fallbackCaptureId,
+            turn,
+            discoveryTurns,
+            loaderAvailable,
+            loaderCallCount: loaderCalls.length,
+            callCount: calls.length,
+          });
+          if (!previous && !searched && discoveryCorrectionTurn !== turn && Date.now() + 2_000 < deadlineMs) {
+            discoveryCorrectionTurn = turn;
+            turn--;
+            continue;
+          }
           throw new UpstreamError(502, "gemini", "invalid_tool_discovery");
         }
         discoveryTurns++;

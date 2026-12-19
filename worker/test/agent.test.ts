@@ -224,7 +224,7 @@ describe("capture agent (pure dynamic MCP)", () => {
       reply(load("mcp_unknown")),
     ]);
     await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
-    expect(geminiBodies).toHaveLength(3);
+    expect(geminiBodies).toHaveLength(4);
     expect(mcpCalls).toHaveLength(0);
   });
 
@@ -236,6 +236,23 @@ describe("capture agent (pure dynamic MCP)", () => {
     const mixed = createRoutingFetch([reply(load(createFn), call(createFn, { title: "one" }))]);
     await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ service: "gemini" });
     expect(mixed.mcpCalls).toHaveLength(0);
+  });
+
+  it("regenerates mixed discovery without executing or journaling the invalid calls", async () => {
+    const createFn = await toolFnName("create_task");
+    const { journal, store } = makeMemoryJournal();
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(createFn), call(createFn, { title: "invalid" })),
+      reply(load(createFn)),
+      reply(call(createFn, { title: "valid" })),
+      reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Done", display_subtitle: "" }) }),
+    ]);
+    expect((await runCaptureAgent(env, userId, input, journal)).status).toBe("ok");
+    expect(geminiBodies).toHaveLength(4);
+    expect(mcpCalls).toEqual([{ toolName: "create_task", args: { title: "valid" } }]);
+    expect(store.get("gemini-0")).toMatchObject({
+      value: { candidates: [{ content: { parts: [load(createFn)] } }] },
+    });
   });
 
   it("answers general questions with zero integrations and omits tools", async () => {

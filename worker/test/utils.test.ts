@@ -48,6 +48,13 @@ describe("utilities", () => {
     await expect(fetchJson("https://example.test")).rejects.toMatchObject({ status: 502 });
     await expect(fetchJson("https://example.test")).rejects.toMatchObject({ status: 502 });
   });
+  it("distinguishes a request deadline from a network failure", async () => {
+    const controller = new AbortController();
+    controller.abort(new DOMException("Timed out", "TimeoutError"));
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(controller.signal.reason));
+    await expect(fetchJson("https://example.test", { signal: controller.signal }, "gemini"))
+      .rejects.toMatchObject({ status: 502, reason: "timeout" });
+  });
   it("builds JSON and bearer headers", () => {
     const init = jsonRequest({ a: 1 }, "token");
     expect(new Headers(init.headers).get("authorization")).toBe("Bearer token");
