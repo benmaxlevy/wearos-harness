@@ -4,6 +4,7 @@ import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.QueueSyncOutcome
+import com.wearosharness.data.QueueSyncState
 import com.wearosharness.data.UnreadAnswerEntity
 import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.ApprovalPromptDto
@@ -77,6 +78,7 @@ class CaptureController(
     private var historyGeneration = 0
     private var interactiveResumeGeneration = 0
     private var queueSyncGeneration = 0
+    private var activeManualSyncGeneration: Int? = null
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
     private var lastPausedAuthCount = 0
@@ -573,88 +575,133 @@ class CaptureController(
         }
 
         val generation = ++queueSyncGeneration
+        activeManualSyncGeneration = generation
         _state.value = current.copy(isSyncingQueued = true, queueSyncError = null)
 
-        val sync = queueManager.syncPendingCapturesIfIdle()
-        if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
-            return _state.value
+        return try {
+            val sync = queueManager.syncPendingCapturesOrAwait()
+            if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                return _state.value
+            }
+
+            when (sync) {
+                null,
+                is QueueSyncOutcome.Completed -> {
+                    val pendingCount = queueManager.pendingCountForActiveUser()
+                    val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                    val unread = queueManager.unreadForUser(credential.userId)
+                    if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                        return _state.value
+                    }
+                    lastPendingCount = pendingCount
+                    lastPausedAuthCount = pausedAuthCount
+                    unreadAnswers = unread
+                    _state.value = CaptureState.Ready(
+                        deviceLabel = credential.label.ifBlank { deviceLabel },
+                        userId = credential.userId,
+                        pendingCount = lastPendingCount,
+                        hasUnread = unreadAnswers.isNotEmpty(),
+                        pausedAuthCount = lastPausedAuthCount,
+                        isSyncingQueued = false,
+                        queueSyncError = null,
+                    )
+                    _state.value
+                }
+
+                is QueueSyncOutcome.RetryLater -> {
+                    val pendingCount = queueManager.pendingCountForActiveUser()
+                    val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                    val unread = queueManager.unreadForUser(credential.userId)
+                    if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                        return _state.value
+                    }
+                    lastPendingCount = pendingCount
+                    lastPausedAuthCount = pausedAuthCount
+                    unreadAnswers = unread
+                    _state.value = CaptureState.Ready(
+                        deviceLabel = credential.label.ifBlank { deviceLabel },
+                        userId = credential.userId,
+                        pendingCount = lastPendingCount,
+                        hasUnread = unreadAnswers.isNotEmpty(),
+                        pausedAuthCount = lastPausedAuthCount,
+                        isSyncingQueued = false,
+                        queueSyncError = formatQueueSyncError(sync.message),
+                    )
+                    _state.value
+                }
+
+                is QueueSyncOutcome.GoogleAuthRequired -> {
+                    val pendingCount = queueManager.pendingCountForActiveUser()
+                    val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                    if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                        return _state.value
+                    }
+                    lastPendingCount = pendingCount
+                    lastPausedAuthCount = pausedAuthCount
+                    reconnectCapture = null
+                    reconnectSyncConnectionId = sync.connectionId
+                    reconnectSyncClientCaptureId = sync.clientCaptureId
+                    _state.value = CaptureState.ReconnectIntegration(
+                        setupUrl = sync.setupUrl,
+                        providerName = sync.connectionName?.takeIf { it.isNotBlank() }
+                            ?: sync.providerName?.takeIf { it.isNotBlank() }
+                            ?: "integration",
+                        displaySummary = sync.displaySummary,
+                        retryClientCaptureId = sync.clientCaptureId,
+                        connectionId = sync.connectionId,
+                    )
+                    _state.value
+                }
+
+                is QueueSyncOutcome.AuthRevoked,
+                is QueueSyncOutcome.LinkRequired -> {
+                    transitionToLinkRequired(errorMessage = "Watch link revoked. Link again.")
+                    _state.value
+                }
+            }
+        } finally {
+            if (activeManualSyncGeneration == generation) {
+                activeManualSyncGeneration = null
+            }
         }
+    }
 
-        return when (sync) {
-            null,
-            is QueueSyncOutcome.Completed -> {
-                val pendingCount = queueManager.pendingCountForActiveUser()
-                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
-                val unread = queueManager.unreadForUser(credential.userId)
-                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
-                    return _state.value
-                }
-                lastPendingCount = pendingCount
-                lastPausedAuthCount = pausedAuthCount
-                unreadAnswers = unread
-                _state.value = CaptureState.Ready(
-                    deviceLabel = credential.label.ifBlank { deviceLabel },
-                    userId = credential.userId,
-                    pendingCount = lastPendingCount,
-                    hasUnread = unreadAnswers.isNotEmpty(),
-                    pausedAuthCount = lastPausedAuthCount,
-                    isSyncingQueued = false,
-                    queueSyncError = null,
-                )
-                _state.value
+    suspend fun onBackgroundSyncStateChanged(sync: QueueSyncState) {
+        if (activeManualSyncGeneration != null) return
+        val current = _state.value as? CaptureState.Ready ?: return
+        if (sync.isSyncing) {
+            if (current.pendingCount > 0 && !current.isSyncingQueued) {
+                _state.value = current.copy(isSyncingQueued = true, queueSyncError = null)
             }
-
-            is QueueSyncOutcome.RetryLater -> {
-                val pendingCount = queueManager.pendingCountForActiveUser()
-                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
-                val unread = queueManager.unreadForUser(credential.userId)
-                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
-                    return _state.value
-                }
-                lastPendingCount = pendingCount
-                lastPausedAuthCount = pausedAuthCount
-                unreadAnswers = unread
-                _state.value = CaptureState.Ready(
-                    deviceLabel = credential.label.ifBlank { deviceLabel },
-                    userId = credential.userId,
-                    pendingCount = lastPendingCount,
-                    hasUnread = unreadAnswers.isNotEmpty(),
-                    pausedAuthCount = lastPausedAuthCount,
-                    isSyncingQueued = false,
-                    queueSyncError = formatQueueSyncError(sync.message),
-                )
-                _state.value
-            }
-
-            is QueueSyncOutcome.GoogleAuthRequired -> {
-                val pendingCount = queueManager.pendingCountForActiveUser()
-                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
-                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
-                    return _state.value
-                }
-                lastPendingCount = pendingCount
-                lastPausedAuthCount = pausedAuthCount
-                reconnectCapture = null
-                reconnectSyncConnectionId = sync.connectionId
-                reconnectSyncClientCaptureId = sync.clientCaptureId
-                _state.value = CaptureState.ReconnectIntegration(
-                    setupUrl = sync.setupUrl,
-                    providerName = sync.connectionName?.takeIf { it.isNotBlank() }
-                        ?: sync.providerName?.takeIf { it.isNotBlank() }
-                        ?: "integration",
-                    displaySummary = sync.displaySummary,
-                    retryClientCaptureId = sync.clientCaptureId,
-                    connectionId = sync.connectionId,
-                )
-                _state.value
-            }
-
-            is QueueSyncOutcome.AuthRevoked,
-            is QueueSyncOutcome.LinkRequired -> {
+            return
+        }
+        if (sync.completedVersion == 0L) return
+        val generation = queueSyncGeneration
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            if (activeManualSyncGeneration == null && generation == queueSyncGeneration && _state.value is CaptureState.Ready) {
                 transitionToLinkRequired(errorMessage = "Watch link revoked. Link again.")
-                _state.value
             }
+            return
         }
+        val pendingCount = queueManager.pendingCountForActiveUser()
+        val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+        val unread = queueManager.unreadForUser(credential.userId)
+        if (activeManualSyncGeneration != null || generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+            return
+        }
+        lastPendingCount = pendingCount
+        lastPausedAuthCount = pausedAuthCount
+        unreadAnswers = unread
+        _state.value = CaptureState.Ready(
+            deviceLabel = credential.label.ifBlank { deviceLabel },
+            userId = credential.userId,
+            pendingCount = lastPendingCount,
+            hasUnread = unreadAnswers.isNotEmpty(),
+            pausedAuthCount = lastPausedAuthCount,
+            isSyncingQueued = false,
+            queueSyncError = if (lastPendingCount == 0) null else current.queueSyncError,
+        )
     }
 
     suspend fun retryAfterGoogleReconnect(): CaptureState {

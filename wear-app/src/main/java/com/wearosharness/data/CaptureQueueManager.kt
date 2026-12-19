@@ -4,8 +4,18 @@ import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.WorkerApiClient
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
+
+data class QueueSyncState(
+    val isSyncing: Boolean = false,
+    val completedVersion: Long = 0L,
+    val lastOutcome: QueueSyncOutcome? = null,
+)
 
 sealed interface QueueSyncOutcome {
     data class Completed(val uploadedCount: Int, val failedPermanentCount: Int) : QueueSyncOutcome
@@ -39,7 +49,10 @@ class CaptureQueueManager(
     },
     private val nowEpochMs: () -> Long = { System.currentTimeMillis() },
     private val syncMutex: Mutex = sharedSyncMutex,
+    private val syncState: MutableStateFlow<QueueSyncState> =
+        if (syncMutex === sharedSyncMutex) sharedSyncState else MutableStateFlow(QueueSyncState()),
 ) {
+    val syncStateFlow: StateFlow<QueueSyncState> get() = syncState.asStateFlow()
     /**
      * Persists a capture before any upload attempt, binding [PendingCaptureEntity.ownerUserId]
      * to the currently linked account.
@@ -209,9 +222,47 @@ class CaptureQueueManager(
     suspend fun syncPendingCapturesIfIdle(): QueueSyncOutcome? {
         if (!syncMutex.tryLock()) return null
         return try {
-            syncPendingCaptures()
+            runTrackedSync()
         } finally {
             syncMutex.unlock()
+        }
+    }
+
+    /**
+     * Runs [syncPendingCaptures] if no other sync holds [syncMutex]. If another sync
+     * is already in flight, suspends until it releases [syncMutex] and returns that
+     * sync's outcome (or `null` if the lock was held outside tracked sync).
+     */
+    suspend fun syncPendingCapturesOrAwait(): QueueSyncOutcome? {
+        val versionBefore = syncState.value.completedVersion
+        if (syncMutex.tryLock()) {
+            return try {
+                runTrackedSync()
+            } finally {
+                syncMutex.unlock()
+            }
+        }
+        syncMutex.withLock { }
+        val after = syncState.value
+        return if (after.completedVersion != versionBefore) after.lastOutcome else null
+    }
+
+    private suspend fun runTrackedSync(): QueueSyncOutcome {
+        val versionBefore = syncState.value.completedVersion
+        syncState.value = QueueSyncState(
+            isSyncing = true,
+            completedVersion = versionBefore,
+            lastOutcome = null,
+        )
+        var outcome: QueueSyncOutcome? = null
+        return try {
+            syncPendingCaptures().also { outcome = it }
+        } finally {
+            syncState.value = QueueSyncState(
+                isSyncing = false,
+                completedVersion = versionBefore + 1L,
+                lastOutcome = outcome,
+            )
         }
     }
 
@@ -347,5 +398,7 @@ class CaptureQueueManager(
 
     companion object {
         private val sharedSyncMutex = Mutex()
+        private val sharedSyncState = MutableStateFlow(QueueSyncState())
+        val sharedSyncStateFlow: StateFlow<QueueSyncState> = sharedSyncState.asStateFlow()
     }
 }

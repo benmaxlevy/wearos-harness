@@ -188,7 +188,120 @@ class QueuedRetryFlowTest {
     }
 
     @Test
-    fun retrySkipsUploadWhenSharedMutexAlreadyHeld() = runTest {
+    fun retryAwaitsInFlightBackgroundSyncAndRefreshesOnFirstTap() = runTest {
+        files.put("/tmp/q_bg.m4a", byteArrayOf(1, 2, 3))
+        queueManager.enqueueRecording("cap_q_bg", "/tmp/q_bg.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")
+
+        val requestStarted = CountDownLatch(1)
+        val allowResponse = CountDownLatch(1)
+        val calls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                calls.incrementAndGet()
+                requestStarted.countDown()
+                allowResponse.await(5, TimeUnit.SECONDS)
+                return MockResponse().setBody(
+                    """
+                    {
+                      "capture_id": "srv_bg",
+                      "client_capture_id": "cap_q_bg",
+                      "conversation_id": "conv_bg",
+                      "transcript": "What is the weather?",
+                      "answer": "Sunny.",
+                      "actions": [],
+                      "display_summary": "Answer",
+                      "display_subtitle": ""
+                    }
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        val controller = CaptureController(
+            apiClient = apiClient,
+            credentialStore = store,
+            queueManager = queueManager,
+            scope = this,
+            readAudioBytes = files.reader,
+            deleteAudioFile = files.deleter,
+        )
+        controller.initialize()
+
+        val bgJob = launch { queueManager.syncPendingCapturesIfIdle() }
+        val retryJob = try {
+            queueManager.syncStateFlow.first { it.isSyncing }
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+            val job = launch { controller.retryQueuedCaptures() }
+            val syncing = controller.state.first { it is CaptureState.Ready && it.isSyncingQueued } as CaptureState.Ready
+            assertTrue(syncing.isSyncingQueued)
+            assertNull(syncing.queueSyncError)
+            assertEquals(1, calls.get())
+            job
+        } finally {
+            allowResponse.countDown()
+            bgJob.join()
+        }
+        retryJob.join()
+
+        assertEquals(1, calls.get())
+        val done = controller.state.value as CaptureState.Ready
+        assertFalse(done.isSyncingQueued)
+        assertNull(done.queueSyncError)
+        assertEquals(0, done.pendingCount)
+        assertTrue(done.hasUnread)
+    }
+
+    @Test
+    fun retryAwaitsInFlightBackgroundSyncAndSurfacesRetryLaterError() = runTest {
+        files.put("/tmp/q_bg_err.m4a", byteArrayOf(1, 2, 3))
+        queueManager.enqueueRecording("cap_q_bg_err", "/tmp/q_bg_err.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")
+
+        val requestStarted = CountDownLatch(1)
+        val allowResponse = CountDownLatch(1)
+        val calls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                calls.incrementAndGet()
+                requestStarted.countDown()
+                allowResponse.await(5, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(503).setBody(
+                    """{"error":"upstream_error","display_summary":"Server unavailable"}""",
+                )
+            }
+        }
+
+        val controller = CaptureController(
+            apiClient = apiClient,
+            credentialStore = store,
+            queueManager = queueManager,
+            scope = this,
+            readAudioBytes = files.reader,
+            deleteAudioFile = files.deleter,
+        )
+        controller.initialize()
+
+        val bgJob = launch { queueManager.syncPendingCapturesIfIdle() }
+        val retryJob = try {
+            queueManager.syncStateFlow.first { it.isSyncing }
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+            val job = launch { controller.retryQueuedCaptures() }
+            controller.state.first { it is CaptureState.Ready && it.isSyncingQueued }
+            job
+        } finally {
+            allowResponse.countDown()
+            bgJob.join()
+        }
+        retryJob.join()
+
+        assertEquals(1, calls.get())
+        val done = controller.state.value as CaptureState.Ready
+        assertFalse(done.isSyncingQueued)
+        assertEquals(1, done.pendingCount)
+        assertEquals("Can’t reach server", done.queueSyncError)
+    }
+
+    @Test
+    fun retryAwaitsRawMutexWithoutDuplicateUpload() = runTest {
         files.put("/tmp/q_lock.m4a", byteArrayOf(1, 2, 3))
         queueManager.enqueueRecording("cap_q_lock", "/tmp/q_lock.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")
 
@@ -203,16 +316,80 @@ class QueuedRetryFlowTest {
         controller.initialize()
 
         mutex.lock()
-        try {
+        val retryJob = try {
             assertNull(queueManager.syncPendingCapturesIfIdle())
-            val state = controller.retryQueuedCaptures() as CaptureState.Ready
-            assertFalse(state.isSyncingQueued)
-            assertNull(state.queueSyncError)
-            assertEquals(1, state.pendingCount)
+            val job = launch { controller.retryQueuedCaptures() }
+            val syncing = controller.state.first { it is CaptureState.Ready && it.isSyncingQueued } as CaptureState.Ready
+            assertTrue(syncing.isSyncingQueued)
             assertEquals(0, server.requestCount)
+            job
         } finally {
             mutex.unlock()
         }
+        retryJob.join()
+
+        val state = controller.state.value as CaptureState.Ready
+        assertFalse(state.isSyncingQueued)
+        assertNull(state.queueSyncError)
+        assertEquals(1, state.pendingCount)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun backgroundSyncStateUpdatesReadyLoadingAndClearsPending() = runTest {
+        files.put("/tmp/q_obs.m4a", byteArrayOf(1, 2, 3))
+        queueManager.enqueueRecording("cap_q_obs", "/tmp/q_obs.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")
+
+        val requestStarted = CountDownLatch(1)
+        val allowResponse = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requestStarted.countDown()
+                allowResponse.await(5, TimeUnit.SECONDS)
+                return MockResponse().setBody(
+                    """
+                    {
+                      "capture_id": "srv_obs",
+                      "client_capture_id": "cap_q_obs",
+                      "conversation_id": "conv_obs",
+                      "transcript": "Ping",
+                      "answer": "Pong",
+                      "actions": [],
+                      "display_summary": "Answer",
+                      "display_subtitle": ""
+                    }
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        val controller = CaptureController(
+            apiClient = apiClient,
+            credentialStore = store,
+            queueManager = queueManager,
+            scope = this,
+            readAudioBytes = files.reader,
+            deleteAudioFile = files.deleter,
+        )
+        controller.initialize()
+
+        val bgJob = launch { queueManager.syncPendingCapturesIfIdle() }
+        try {
+            queueManager.syncStateFlow.first { it.isSyncing }
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+            controller.onBackgroundSyncStateChanged(queueManager.syncStateFlow.value)
+            val syncing = controller.state.value as CaptureState.Ready
+            assertTrue(syncing.isSyncingQueued)
+        } finally {
+            allowResponse.countDown()
+            bgJob.join()
+        }
+
+        controller.onBackgroundSyncStateChanged(queueManager.syncStateFlow.value)
+        val done = controller.state.value as CaptureState.Ready
+        assertFalse(done.isSyncingQueued)
+        assertEquals(0, done.pendingCount)
+        assertTrue(done.hasUnread)
     }
 
     @Test

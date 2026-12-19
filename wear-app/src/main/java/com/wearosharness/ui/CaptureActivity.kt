@@ -178,6 +178,12 @@ class CaptureActivity : ComponentActivity() {
         )
 
         lifecycleScope.launch {
+            CaptureQueueManager.sharedSyncStateFlow.collect { sync ->
+                controller.onBackgroundSyncStateChanged(sync)
+            }
+        }
+
+        lifecycleScope.launch {
             val initial = controller.initialize(resumeInteractive = !startRecordingOnCreate)
             when (initial) {
                 is CaptureState.LinkRequired -> controller.startPairingInBackground(initial.errorMessage)
