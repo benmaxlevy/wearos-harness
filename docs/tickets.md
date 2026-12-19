@@ -687,3 +687,77 @@ Use the existing voice recording interaction for general questions, personal-dat
 - **Depends on:** `WKR-024`, `WKR-026`, `WKR-027`, `WEAR-007`
 - Update README and architecture/runbooks to the new actual behavior, remove obsolete deployment Keep/Google integration setup instructions, document per-user Google OAuth registration, key configuration and optional fresh-start migration. Record the new routes, schema, approval and capture contracts. Run full mocked Worker/Wear tests and local D1 migration/concurrency checks. Separately exercise live Google Tasks/Calendar, a non-Google HTTP server, and physical watch flows when credentials/server are available; record results and any blockers.
 - **Acceptance:** A fresh deployment can sign in, link a watch, configure servers, use generic OAuth or static auth, edit permissions and execute approved calls; ordinary questions work without integrations; reconnect, history, offline retry, partial results and Undo match the plan; full local tests pass. Reset procedure is documented without silently deleting data.
+
+---
+
+## Wave 12 — Watch Capture Ergonomics
+
+### `WEAR-008` — Stop and Submit Recording via Second Home Double-Press
+
+- **Status:** `DONE` (manual watch verification pending)
+- **Depends on:** `WEAR-007`
+- **Files:**
+  - `wear-app/src/main/AndroidManifest.xml`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureController.kt`
+  - `wear-app/src/test/java/com/wearosharness/RecordingRelaunchStopTest.kt`
+- **Summary:** Allow users who trigger the app with a Home button double-press to stop and submit an active recording with a second Home double-press, by routing launcher re-intents through `singleTop` + `onNewIntent` and checking the current controller state with a short debounce.
+- **Implementation Details:**
+  1. Set `android:launchMode="singleTop"` on `.ui.CaptureActivity` in `wear-app/src/main/AndroidManifest.xml` so launcher re-intents hit `onNewIntent` instead of spawning a duplicate activity over an active recording.
+  2. Add an injectable monotonic clock (`monotonicMillisProvider: () -> Long = { System.nanoTime() / 1_000_000L }`) to `CaptureController`, record the start timestamp in `beginRecording()`, and expose `shouldStopRecordingOnRelaunch(debounceMs: Long = RELAUNCH_STOP_DEBOUNCE_MS): Boolean` (default `700L` ms) that returns `true` only when `state` is `CaptureState.Recording` and elapsed time is at least `debounceMs`.
+  3. Override `onNewIntent(intent: Intent)` in `CaptureActivity`, call `setIntent(intent)`, and on a non-history `Intent.ACTION_MAIN` relaunch (note: Galaxy Watch One UI Watch omits `CATEGORY_LAUNCHER` and sends `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`), call `stopAndSubmitRecording()` when `controller.shouldStopRecordingOnRelaunch()` is `true`, or `startOrRequestMicPermission()` when `state` is `CaptureState.Ready`.
+  4. Remove the `!initial.hasUnread` gate in `CaptureActivity.onCreate()` so unread answers from earlier background-synced conversations never block auto-starting a new recording (the unread dot remains visible on History whenever `Ready` is shown).
+  5. Leave all other states (`Uploading`, `Answer`, `HistoryList`, `LinkRequired`, `ApprovalRequired`, etc.) unchanged on relaunch.
+  5. Extract the intent predicate into a small testable helper (pure Kotlin or companion/top-level helper) if clean and minimal, without over-engineering.
+- **Acceptance Criteria:**
+  - [x] `CaptureActivity` uses `android:launchMode="singleTop"` in `AndroidManifest.xml`.
+  - [x] `CaptureActivity.onNewIntent(intent)` calls `setIntent(intent)` and handles non-history `ACTION_MAIN` re-intents (with or without `CATEGORY_LAUNCHER`): stops & submits when `controller.shouldStopRecordingOnRelaunch()` is `true`, and starts recording when `state` is `CaptureState.Ready`.
+  - [x] Double-press/relaunch within the debounce window (`< 700 ms` after `beginRecording()`) does not stop recording.
+  - [x] Relaunch in any non-`Recording` state is a no-op.
+  - [x] Unit tests in `wear-app/src/test/java/com/wearosharness/RecordingRelaunchStopTest.kt` cover recording before debounce, recording at/after debounce, and non-recording states (plus the relaunch intent check if extracted).
+  - [x] `:wear-app:testDebugUnitTest` passes (run via cached Gradle 8.9 binary because `gradle-wrapper.jar` is absent in this checkout; 40/40 tests passed).
+  - [ ] **Manual watch check (separate from unit tests):** Verify on the physical Galaxy Watch Ultra whether One UI Watch delivers the second Home double-press to `onNewIntent` (rather than swallowing it or calling `moveTaskToFront`).
+
+### `WEAR-009` — Clickable Queued Offline Pill and Foreground Retry
+
+- **Status:** `DONE`
+- **Design references:** [Ready — queued (idle)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=25-52), [Ready — queued (sending)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=25-67), [Ready — queued (error)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=25-83).
+- **Depends on:** `WEAR-008`
+- **Files:**
+  - `wear-app/src/main/java/com/wearosharness/data/CaptureQueueManager.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureState.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureController.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/WearTheme.kt` *(only if a minor pill tint/spinner overload is helpful)*
+  - `wear-app/src/test/java/com/wearosharness/QueuedRetryFlowTest.kt`
+- **Summary:** Turn the plain `"N queued offline"` warning text on `ReadyScreen` into a tappable pill matching `Reconnect (N)` / `History` that runs `queueManager.syncPendingCaptures()` directly in the foreground—bypassing WorkManager's exponential backoff and `isNetworkValidated()`—with inline `Sending…` and error feedback, plus an in-flight guard shared with `UploadCaptureWorker`.
+- **Implementation Details:**
+  1. Add an in-process `Mutex` guard (e.g., `companion object { val syncMutex = Mutex() }` or `syncPendingCapturesIfIdle()` on `CaptureQueueManager`) so a manual foreground retry and `UploadCaptureWorker` never execute `syncPendingCaptures()` concurrently.
+  2. Extend `CaptureState.Ready` with minimal fields: `isSyncingQueued: Boolean = false` and `queueSyncError: String? = null`.
+  3. Add `suspend fun retryQueuedCaptures(): CaptureState` on `CaptureController`:
+     - No-op if currently syncing, unlinked/revoked, or no longer on `Ready` when starting.
+     - Immediately set `isSyncingQueued = true, queueSyncError = null` on `Ready`.
+     - Run `queueManager.syncPendingCaptures()` directly (do **not** gate on `isOnlineProvider()` / `isNetworkValidated()` so `adb reverse` and BT-proxied networks are attempted directly).
+     - Guard stale UI overwrites with a generation counter (matching `interactiveResumeGeneration` / `historyGeneration`) so starting a recording or opening History during the upload is never clobbered.
+     - Handle outcomes cleanly:
+       - `Completed`: refresh `lastPendingCount`, `lastPausedAuthCount`, `unreadAnswers`; if `pendingCount == 0`, pill clears and `History` reflects any new unread dot; if `approvalRequiredForUser` now has items, call `resumeInteractiveQueue` or show the error/status cleanly. *(Keep it minimal: refresh counts + unread answers and show `Ready`.)*
+       - `RetryLater`: refresh `lastPendingCount`, `lastPausedAuthCount`, `unreadAnswers`; stay on `Ready` with `isSyncingQueued = false` and concise `queueSyncError` (e.g., `"Still offline"` / `"Can’t reach server"` mapped cleanly from the error message).
+       - `GoogleAuthRequired`: mirror `retryAfterGoogleReconnect()` by updating `reconnectSyncConnectionId` / `reconnectSyncClientCaptureId` and transitioning to `ReconnectIntegration` or `ReconnectGoogle`.
+       - `AuthRevoked` / `LinkRequired`: call `transitionToLinkRequired(errorMessage = "Watch link revoked. Link again.")`.
+     - Note: if `syncMutex` is already held (background worker is actively syncing), set `queueSyncError = null`, `isSyncingQueued = false` (or refresh counts after waiting? Wait: non-blocking `tryLock` returning cleanly avoids stalling the UI).
+  4. Update `ReadyScreen` in `CaptureActivity.kt`:
+     - Replace the plain `Text("${state.pendingCount} queued offline")` with a compact tappable pill:
+       - Idle: `Retry queued (${state.pendingCount})` (with `Icons.Rounded.Sync` or `Icons.Rounded.CloudUpload`, disabled when `state.isSyncingQueued`).
+       - Syncing: `Sending…` with a small inline `CircularProgressIndicator` (disabled while running).
+       - If `state.queueSyncError != null`, show a compact warning `caption2` line below the pill (e.g., `Still offline` / `Can’t reach server`).
+     - Trigger `lifecycleScope.launch { controller.retryQueuedCaptures() }` from `CaptureActivity`.
+  5. Keep `Wear OS` page in Figma (`Y09YMPmXYTq5PKMm6BStwO`) updated with the three `Ready` queued-pill states: idle (`Retry queued (2)`), sending (`Sending…`), and failed retry (`Retry queued (2)` + `Still offline`).
+- **Acceptance Criteria:**
+  - [x] `ReadyScreen` renders a tappable queued retry pill instead of plain text whenever `pendingCount > 0` (idle, `Sending…` spinner while in flight, and optional concise error line after failure).
+  - [x] Manual retry runs `syncPendingCaptures()` directly without gating on `isNetworkValidated()` or waiting for WorkManager exponential backoff.
+  - [x] Manual retry is guarded against concurrent execution with `UploadCaptureWorker` via a shared in-process `Mutex` (`tryLock` / `withLock`).
+  - [x] Starting a recording or navigating away while retry is in flight is not clobbered when the retry completes.
+  - [x] `Completed`, `RetryLater`, `GoogleAuthRequired`, and `AuthRevoked`/`LinkRequired` outcomes update `Ready` counts/unread dot or transition to the matching reconnect/link screen.
+  - [x] Unit tests in `wear-app/src/test/java/com/wearosharness/QueuedRetryFlowTest.kt` cover success clearing count + setting `hasUnread`, offline/unreachable failure setting `queueSyncError` even when `isOnlineProvider` returns `false`, `Sending…` guard preventing duplicate launches, auth/reconnect transitions, concurrent lock skip, and not clobbering an active recording started mid-sync.
+  - [x] Figma `Wear OS` page updated with idle / sending / retry-error `Ready` states.
+  - [x] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes (47/47 unit tests passed).

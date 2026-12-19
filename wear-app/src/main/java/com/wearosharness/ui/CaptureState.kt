@@ -22,6 +22,8 @@ sealed interface CaptureState {
         val pendingCount: Int = 0,
         val hasUnread: Boolean = false,
         val pausedAuthCount: Int = 0,
+        val isSyncingQueued: Boolean = false,
+        val queueSyncError: String? = null,
     ) : CaptureState
 
     data object HistoryLoading : CaptureState

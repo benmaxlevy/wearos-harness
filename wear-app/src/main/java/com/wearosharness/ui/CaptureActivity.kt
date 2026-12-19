@@ -2,6 +2,7 @@ package com.wearosharness.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -60,6 +61,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
@@ -146,7 +148,7 @@ class CaptureActivity : ComponentActivity() {
                     if (initial.pendingCount > 0 && isNetworkValidated()) {
                         UploadCaptureWorker.enqueue(applicationContext)
                     }
-                    if (!initial.hasUnread) startOrRequestMicPermission()
+                    startOrRequestMicPermission()
                 }
                 else -> Unit
             }
@@ -186,6 +188,9 @@ class CaptureActivity : ComponentActivity() {
                     onOpenPausedReconnect = {
                         lifecycleScope.launch { controller.openNextPausedReconnect() }
                     },
+                    onRetryQueued = {
+                        lifecycleScope.launch { controller.retryQueuedCaptures() }
+                    },
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
                     onAnswerBack = { controller.dismissAnswer() },
@@ -196,6 +201,16 @@ class CaptureActivity : ComponentActivity() {
                     onVibrate = ::vibratePattern,
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!isLauncherRelaunchIntent(intent.action, intent.flags)) return
+        when {
+            controller.shouldStopRecordingOnRelaunch() -> stopAndSubmitRecording()
+            controller.state.value is CaptureState.Ready -> startOrRequestMicPermission()
         }
     }
 
@@ -290,6 +305,13 @@ class CaptureActivity : ComponentActivity() {
     }
 }
 
+internal fun isLauncherRelaunchIntent(
+    action: String?,
+    flags: Int,
+): Boolean =
+    action == Intent.ACTION_MAIN &&
+        (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+
 @Composable
 private fun CaptureScreenContent(
     state: CaptureState,
@@ -302,6 +324,7 @@ private fun CaptureScreenContent(
     onRetryGoogle: () -> Unit,
     onDismissReconnect: () -> Unit,
     onOpenPausedReconnect: () -> Unit,
+    onRetryQueued: () -> Unit,
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
     onAnswerBack: () -> Unit,
@@ -321,6 +344,7 @@ private fun CaptureScreenContent(
             state = state,
             onStartRecording = onStartRecording,
             onOpenPausedReconnect = onOpenPausedReconnect,
+            onRetryQueued = onRetryQueued,
             onRelinkWatch = onRelinkWatch,
             onHistory = onHistory,
         )
@@ -413,6 +437,7 @@ private fun ReadyScreen(
     state: CaptureState.Ready,
     onStartRecording: () -> Unit,
     onOpenPausedReconnect: () -> Unit,
+    onRetryQueued: () -> Unit,
     onRelinkWatch: () -> Unit,
     onHistory: () -> Unit,
 ) {
@@ -439,12 +464,34 @@ private fun ReadyScreen(
             textAlign = TextAlign.Center,
         )
         if (state.pendingCount > 0) {
-            Text(
-                text = "${state.pendingCount} queued offline",
-                style = MaterialTheme.typography.caption2,
-                color = WearPalette.Warning,
-                textAlign = TextAlign.Center,
+            WearPillButton(
+                text = if (state.isSyncingQueued) "Sending…" else "Retry queued (${state.pendingCount})",
+                onClick = onRetryQueued,
+                enabled = !state.isSyncingQueued,
+                icon = if (state.isSyncingQueued) null else Icons.Rounded.Sync,
+                contentColor = if (state.isSyncingQueued) null else WearPalette.Warning,
+                leadingContent = if (state.isSyncingQueued) {
+                    {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            indicatorColor = WearPalette.Primary,
+                            trackColor = WearPalette.Surface,
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier.widthIn(min = (124 * scale).dp),
             )
+            if (state.queueSyncError != null && !state.isSyncingQueued) {
+                Text(
+                    text = state.queueSyncError,
+                    style = MaterialTheme.typography.caption2,
+                    color = WearPalette.Warning,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
         if (state.pausedAuthCount > 0) {
             WearPillButton(

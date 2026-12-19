@@ -52,6 +52,7 @@ class CaptureController(
     },
     private val delayProvider: suspend (Long) -> Unit = { millis -> delay(millis) },
     private val autoStartPairingOnUnauthorized: Boolean = false,
+    private val monotonicMillisProvider: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val _state = MutableStateFlow<CaptureState>(
         CaptureState.LinkRequired(setupUrl = apiClient.setupPageUrl),
@@ -60,6 +61,7 @@ class CaptureController(
 
     private var pairingJob: Job? = null
     private var previousAnswer: CaptureState.Answer? = null
+    private var recordingStartedAtMs: Long? = null
     private data class RetryCapture(
         val id: String,
         val path: String,
@@ -82,6 +84,7 @@ class CaptureController(
     private var lastUndoContext: UndoContext? = null
     private var historyGeneration = 0
     private var interactiveResumeGeneration = 0
+    private var queueSyncGeneration = 0
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
     private var lastPausedAuthCount = 0
@@ -165,6 +168,7 @@ class CaptureController(
 
     fun dismissReconnect() {
         interactiveResumeGeneration++
+        queueSyncGeneration++
         reconnectCapture = null
         reconnectUndoCaptureId = null
         reconnectUndoConnectionId = null
@@ -186,6 +190,7 @@ class CaptureController(
 
     suspend fun openNextPausedReconnect(): CaptureState {
         interactiveResumeGeneration++
+        queueSyncGeneration++
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             transitionToLinkRequired()
@@ -362,6 +367,7 @@ class CaptureController(
 
         historyGeneration++
         interactiveResumeGeneration++
+        queueSyncGeneration++
         previousAnswer = _state.value as? CaptureState.Answer
         val recording = CaptureState.Recording(
             clientCaptureId = uuidProvider(),
@@ -371,7 +377,14 @@ class CaptureController(
             isFollowUp = previousAnswer != null,
         )
         _state.value = recording
+        recordingStartedAtMs = monotonicMillisProvider()
         return recording
+    }
+
+    fun shouldStopRecordingOnRelaunch(debounceMs: Long = RELAUNCH_STOP_DEBOUNCE_MS): Boolean {
+        if (_state.value !is CaptureState.Recording) return false
+        val startedAt = recordingStartedAtMs ?: return false
+        return (monotonicMillisProvider() - startedAt) >= debounceMs
     }
 
     fun updateRecordingElapsed(seconds: Int) {
@@ -382,6 +395,7 @@ class CaptureController(
     }
 
     fun cancelRecording(audioFilePath: String? = null) {
+        recordingStartedAtMs = null
         if (audioFilePath != null) {
             deleteAudioFile(audioFilePath)
         }
@@ -416,6 +430,9 @@ class CaptureController(
         }
 
         val currentRecording = _state.value as? CaptureState.Recording
+        if (currentRecording != null) {
+            recordingStartedAtMs = null
+        }
         val resolvedRecordedAt = recordedAtIso ?: currentRecording?.recordedAtIso ?: nowIsoProvider()
         val resolvedTimezone = timezone ?: currentRecording?.timezone ?: timezoneProvider()
 
@@ -570,7 +587,112 @@ class CaptureController(
         )
     }
 
+    suspend fun retryQueuedCaptures(): CaptureState {
+        val current = _state.value as? CaptureState.Ready ?: return _state.value
+        if (current.isSyncingQueued) return _state.value
+
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            transitionToLinkRequired(errorMessage = "Link watch first")
+            return _state.value
+        }
+
+        val generation = ++queueSyncGeneration
+        _state.value = current.copy(isSyncingQueued = true, queueSyncError = null)
+
+        val sync = queueManager.syncPendingCapturesIfIdle()
+        if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+            return _state.value
+        }
+
+        return when (sync) {
+            null,
+            is QueueSyncOutcome.Completed -> {
+                val pendingCount = queueManager.pendingCountForActiveUser()
+                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                val unread = queueManager.unreadForUser(credential.userId)
+                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                    return _state.value
+                }
+                lastPendingCount = pendingCount
+                lastPausedAuthCount = pausedAuthCount
+                unreadAnswers = unread
+                _state.value = CaptureState.Ready(
+                    deviceLabel = credential.label.ifBlank { deviceLabel },
+                    userId = credential.userId,
+                    pendingCount = lastPendingCount,
+                    hasUnread = unreadAnswers.isNotEmpty(),
+                    pausedAuthCount = lastPausedAuthCount,
+                    isSyncingQueued = false,
+                    queueSyncError = null,
+                )
+                _state.value
+            }
+
+            is QueueSyncOutcome.RetryLater -> {
+                val pendingCount = queueManager.pendingCountForActiveUser()
+                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                val unread = queueManager.unreadForUser(credential.userId)
+                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                    return _state.value
+                }
+                lastPendingCount = pendingCount
+                lastPausedAuthCount = pausedAuthCount
+                unreadAnswers = unread
+                _state.value = CaptureState.Ready(
+                    deviceLabel = credential.label.ifBlank { deviceLabel },
+                    userId = credential.userId,
+                    pendingCount = lastPendingCount,
+                    hasUnread = unreadAnswers.isNotEmpty(),
+                    pausedAuthCount = lastPausedAuthCount,
+                    isSyncingQueued = false,
+                    queueSyncError = formatQueueSyncError(sync.message),
+                )
+                _state.value
+            }
+
+            is QueueSyncOutcome.GoogleAuthRequired -> {
+                val pendingCount = queueManager.pendingCountForActiveUser()
+                val pausedAuthCount = queueManager.pausedAuthForUser(credential.userId).size
+                if (generation != queueSyncGeneration || _state.value !is CaptureState.Ready) {
+                    return _state.value
+                }
+                lastPendingCount = pendingCount
+                lastPausedAuthCount = pausedAuthCount
+                reconnectCapture = null
+                reconnectUndoCaptureId = null
+                reconnectUndoConnectionId = null
+                reconnectSyncConnectionId = sync.connectionId
+                reconnectSyncClientCaptureId = sync.clientCaptureId
+                _state.value = if (sync.connectionName != null || sync.connectionId != null) {
+                    CaptureState.ReconnectIntegration(
+                        setupUrl = sync.setupUrl,
+                        providerName = sync.connectionName?.takeIf { it.isNotBlank() }
+                            ?: sync.providerName?.takeIf { it.isNotBlank() }
+                            ?: "integration",
+                        displaySummary = sync.displaySummary,
+                        retryClientCaptureId = sync.clientCaptureId,
+                        connectionId = sync.connectionId,
+                    )
+                } else {
+                    CaptureState.ReconnectGoogle(
+                        setupUrl = sync.setupUrl,
+                        displaySummary = sync.displaySummary,
+                    )
+                }
+                _state.value
+            }
+
+            is QueueSyncOutcome.AuthRevoked,
+            is QueueSyncOutcome.LinkRequired -> {
+                transitionToLinkRequired(errorMessage = "Watch link revoked. Link again.")
+                _state.value
+            }
+        }
+    }
+
     suspend fun retryAfterGoogleReconnect(): CaptureState {
+        queueSyncGeneration++
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             transitionToLinkRequired(errorMessage = "Link watch first")
@@ -714,6 +836,7 @@ class CaptureController(
         val existing = if (loadMore) _state.value as? CaptureState.HistoryList else null
         if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
         interactiveResumeGeneration++
+        queueSyncGeneration++
         val generation = ++historyGeneration
         _state.value = existing?.copy(loadingMore = true, pageError = false) ?: CaptureState.HistoryLoading
         val result = apiClient.listConversations(credential.deviceToken, existing?.nextCursor)
@@ -733,6 +856,7 @@ class CaptureController(
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
         val generation = ++historyGeneration
+        queueSyncGeneration++
         _state.value = CaptureState.HistoryLoading
         val result = apiClient.getConversation(credential.deviceToken, id)
         if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
@@ -791,6 +915,7 @@ class CaptureController(
     fun dismissHistory() {
         historyGeneration++
         interactiveResumeGeneration++
+        queueSyncGeneration++
         previousAnswer = null
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) transitionToLinkRequired()
@@ -1185,6 +1310,7 @@ class CaptureController(
         lastPausedAuthCount = 0
         historyGeneration++
         interactiveResumeGeneration++
+        queueSyncGeneration++
         previousAnswer = null
         reconnectCapture = null
         reconnectUndoCaptureId = null
@@ -1192,6 +1318,7 @@ class CaptureController(
         reconnectSyncConnectionId = null
         reconnectSyncClientCaptureId = null
         lastUndoContext = null
+        recordingStartedAtMs = null
         _state.value = CaptureState.LinkRequired(
             setupUrl = apiClient.setupPageUrl,
             pairingCode = null,
@@ -1200,5 +1327,22 @@ class CaptureController(
             isExpired = false,
             errorMessage = errorMessage,
         )
+    }
+
+    companion object {
+        const val RELAUNCH_STOP_DEBOUNCE_MS = 700L
+    }
+}
+
+internal fun formatQueueSyncError(message: String): String {
+    val normalized = message.lowercase()
+    return when {
+        normalized.contains("unable to resolve host") ||
+            normalized.contains("unknownhost") ||
+            normalized.contains("offline") ||
+            normalized.contains("network") -> "Still offline"
+        normalized.contains("timeout") ||
+            normalized.contains("timed out") -> "Timed out"
+        else -> "Can’t reach server"
     }
 }

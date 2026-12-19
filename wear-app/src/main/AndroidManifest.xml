@@ -27,6 +27,7 @@
         <activity
             android:name=".ui.CaptureActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

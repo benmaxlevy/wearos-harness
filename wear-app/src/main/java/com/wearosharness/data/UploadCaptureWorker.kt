@@ -32,7 +32,8 @@ class UploadCaptureWorker(
             apiClient = apiClient,
         )
 
-        return when (queueManager.syncPendingCaptures()) {
+        return when (queueManager.syncPendingCapturesIfIdle()) {
+            null -> Result.retry()
             is QueueSyncOutcome.Completed -> Result.success()
             is QueueSyncOutcome.RetryLater -> Result.retry()
             is QueueSyncOutcome.LinkRequired,

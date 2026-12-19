@@ -154,9 +154,11 @@ fun WearPillButton(
     showUnreadDot: Boolean = false,
     contentDescriptionOverride: String? = null,
     minHeight: Dp = 40.dp,
+    contentColor: Color? = null,
+    leadingContent: (@Composable () -> Unit)? = null,
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
-    val fg = if (isPrimary) WearPalette.OnPrimary else WearPalette.TextPrimary
+    val fg = contentColor ?: if (isPrimary) WearPalette.OnPrimary else WearPalette.TextPrimary
     Box(contentAlignment = Alignment.Center) {
         Box(
             modifier = modifier
@@ -189,7 +191,9 @@ fun WearPillButton(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (icon != null) {
+                if (leadingContent != null) {
+                    leadingContent()
+                } else if (icon != null) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,

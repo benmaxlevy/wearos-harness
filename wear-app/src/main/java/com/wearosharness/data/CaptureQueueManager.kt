@@ -4,6 +4,7 @@ import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.WorkerApiClient
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 
 sealed interface QueueSyncOutcome {
@@ -37,6 +38,7 @@ class CaptureQueueManager(
         File(path).delete()
     },
     private val nowEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val syncMutex: Mutex = sharedSyncMutex,
 ) {
     /**
      * Persists a capture before any upload attempt, binding [PendingCaptureEntity.ownerUserId]
@@ -201,6 +203,19 @@ class CaptureQueueManager(
     }
 
     /**
+     * Runs [syncPendingCaptures] if no other sync sharing [syncMutex] is currently in flight.
+     * Returns `null` when another sync already holds the lock.
+     */
+    suspend fun syncPendingCapturesIfIdle(): QueueSyncOutcome? {
+        if (!syncMutex.tryLock()) return null
+        return try {
+            syncPendingCaptures()
+        } finally {
+            syncMutex.unlock()
+        }
+    }
+
+    /**
      * Uploads queued captures owned by the currently linked account only.
      */
     suspend fun syncPendingCaptures(): QueueSyncOutcome {
@@ -328,5 +343,9 @@ class CaptureQueueManager(
             uploadedCount = uploadedCount,
             failedPermanentCount = failedPermanentCount,
         )
+    }
+
+    companion object {
+        private val sharedSyncMutex = Mutex()
     }
 }
