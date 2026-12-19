@@ -358,7 +358,7 @@ class CaptureController(
         throw CancellationException("Pairing cancelled")
     }
 
-    fun beginRecording(): CaptureState.Recording? {
+    fun beginRecording(isCalibrating: Boolean = false): CaptureState.Recording? {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             startPairingInBackground(errorMessage = "Link watch to record")
@@ -375,6 +375,7 @@ class CaptureController(
             timezone = timezoneProvider(),
             elapsedSeconds = 0,
             isFollowUp = previousAnswer != null,
+            isCalibrating = isCalibrating,
         )
         _state.value = recording
         recordingStartedAtMs = monotonicMillisProvider()
@@ -391,6 +392,29 @@ class CaptureController(
         val current = _state.value
         if (current is CaptureState.Recording) {
             _state.value = current.copy(elapsedSeconds = seconds)
+        }
+    }
+
+    fun updateRecordingAutoSend(
+        clientCaptureId: String,
+        isCalibrating: Boolean,
+        sendProgress: Float,
+        cancelProgress: Float,
+    ) {
+        val current = _state.value
+        if (current is CaptureState.Recording && current.clientCaptureId == clientCaptureId) {
+            val clampedSend = sendProgress.coerceIn(0f, 1f)
+            val clampedCancel = cancelProgress.coerceIn(0f, 1f)
+            if (current.isCalibrating != isCalibrating ||
+                current.sendProgress != clampedSend ||
+                current.cancelProgress != clampedCancel
+            ) {
+                _state.value = current.copy(
+                    isCalibrating = isCalibrating,
+                    sendProgress = clampedSend,
+                    cancelProgress = clampedCancel,
+                )
+            }
         }
     }
 

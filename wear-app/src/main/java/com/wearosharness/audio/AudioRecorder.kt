@@ -12,64 +12,75 @@ import java.io.IOException
  */
 class AudioRecorder(private val context: Context) {
 
+    private val recorderLock = Any()
     private var recorder: MediaRecorder? = null
     private var currentFile: File? = null
 
-    fun start(clientCaptureId: String, onMaxDurationReached: () -> Unit): File {
-        stopSilently()
+    fun start(clientCaptureId: String, onMaxDurationReached: () -> Unit): File =
+        synchronized(recorderLock) {
+            stopSilently()
 
-        val capturesDir = File(context.filesDir, CAPTURES_DIR).apply { mkdirs() }
-        val outputFile = File(capturesDir, "$clientCaptureId.m4a")
-        if (outputFile.exists()) {
-            outputFile.delete()
-        }
-
-        val mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(context)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
-        }
-
-        try {
-            mediaRecorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(SAMPLE_RATE_HZ)
-                setAudioChannels(CHANNEL_COUNT)
-                setAudioEncodingBitRate(BIT_RATE_BPS)
-                setMaxDuration(MAX_DURATION_MS)
-                setOutputFile(outputFile.absolutePath)
-                setOnInfoListener { _, what, _ ->
-                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
-                        onMaxDurationReached()
-                    }
-                }
-                prepare()
-                start()
+            val capturesDir = File(context.filesDir, CAPTURES_DIR).apply { mkdirs() }
+            val outputFile = File(capturesDir, "$clientCaptureId.m4a")
+            if (outputFile.exists()) {
+                outputFile.delete()
             }
-            recorder = mediaRecorder
-            currentFile = outputFile
-            return outputFile
-        } catch (e: RuntimeException) {
-            mediaRecorder.release()
-            outputFile.delete()
-            throw IOException("Failed to start audio recording", e)
-        } catch (e: IOException) {
-            mediaRecorder.release()
-            outputFile.delete()
-            throw e
+
+            val mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+
+            try {
+                mediaRecorder.apply {
+                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioSamplingRate(SAMPLE_RATE_HZ)
+                    setAudioChannels(CHANNEL_COUNT)
+                    setAudioEncodingBitRate(BIT_RATE_BPS)
+                    setMaxDuration(MAX_DURATION_MS)
+                    setOutputFile(outputFile.absolutePath)
+                    setOnInfoListener { _, what, _ ->
+                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                            onMaxDurationReached()
+                        }
+                    }
+                    prepare()
+                    start()
+                }
+                recorder = mediaRecorder
+                currentFile = outputFile
+                outputFile
+            } catch (e: RuntimeException) {
+                mediaRecorder.release()
+                outputFile.delete()
+                throw IOException("Failed to start audio recording", e)
+            } catch (e: IOException) {
+                mediaRecorder.release()
+                outputFile.delete()
+                throw e
+            }
+        }
+
+    fun maxAmplitude(): Int = synchronized(recorderLock) {
+        val active = recorder ?: return 0
+        try {
+            active.maxAmplitude
+        } catch (_: RuntimeException) {
+            0
         }
     }
 
-    fun stop(): File? {
+    fun stop(): File? = synchronized(recorderLock) {
         val active = recorder ?: return null
         val file = currentFile
         recorder = null
         currentFile = null
 
-        return try {
+        try {
             active.stop()
             file?.takeIf { it.exists() && it.length() > 0L }
         } catch (_: RuntimeException) {
@@ -80,13 +91,13 @@ class AudioRecorder(private val context: Context) {
         }
     }
 
-    fun cancel() {
+    fun cancel() = synchronized(recorderLock) {
         val file = currentFile
         stopSilently()
         file?.delete()
     }
 
-    private fun stopSilently() {
+    private fun stopSilently() = synchronized(recorderLock) {
         val active = recorder ?: return
         recorder = null
         currentFile = null

@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -23,6 +24,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -65,7 +67,12 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -87,15 +94,23 @@ import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 import com.wearosharness.BuildConfig
+import com.wearosharness.audio.AudioLevelSource
 import com.wearosharness.audio.AudioRecorder
+import com.wearosharness.audio.AutoSendConfig
+import com.wearosharness.audio.AutoSendDetector
+import com.wearosharness.audio.AutoSendPhase
+import com.wearosharness.audio.AutoSendSnapshot
+import com.wearosharness.audio.MediaRecorderLevelSource
 import com.wearosharness.auth.KeystoreDeviceCredentialStore
 import com.wearosharness.data.AppDatabase
 import com.wearosharness.data.CaptureQueueManager
 import com.wearosharness.data.UploadCaptureWorker
 import com.wearosharness.network.WorkerApiClient
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
+import kotlin.math.abs
 
 /**
  * Main Wear OS launcher activity handling first-run pairing, voice capture,
@@ -106,6 +121,9 @@ class CaptureActivity : ComponentActivity() {
     private lateinit var controller: CaptureController
     private lateinit var audioRecorder: AudioRecorder
     private var activeRecordingPath: String? = null
+    private var activeRecordingId: String? = null
+    private var autoSendJob: Job? = null
+    private var elapsedJob: Job? = null
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -216,6 +234,8 @@ class CaptureActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
+            cancelRecordingJobs()
+            activeRecordingId = null
             audioRecorder.cancel()
         }
         super.onDestroy()
@@ -235,30 +255,125 @@ class CaptureActivity : ComponentActivity() {
     }
 
     private fun beginAudioCapture() {
-        val recording = controller.beginRecording() ?: return
+        cancelRecordingJobs()
+        val recording = controller.beginRecording(isCalibrating = true) ?: return
+        val captureId = recording.clientCaptureId
+        activeRecordingId = captureId
         try {
-            val file = audioRecorder.start(recording.clientCaptureId) {
-                runOnUiThread { stopAndSubmitRecording() }
+            val file = audioRecorder.start(captureId) {
+                runOnUiThread {
+                    if (activeRecordingId == captureId) {
+                        stopAndSubmitRecording()
+                    }
+                }
             }
             activeRecordingPath = file.absolutePath
-            vibratePattern(longArrayOf(0, 35))
-            lifecycleScope.launch {
+
+            elapsedJob = lifecycleScope.launch {
                 var elapsed = 0
-                while ((controller.state.value as? CaptureState.Recording)?.clientCaptureId == recording.clientCaptureId) {
+                while (isRecordingActive(captureId)) {
                     delay(1_000)
-                    if ((controller.state.value as? CaptureState.Recording)?.clientCaptureId == recording.clientCaptureId) {
+                    if (isRecordingActive(captureId)) {
                         controller.updateRecordingElapsed(++elapsed)
                     }
                 }
             }
+
+            val config = AutoSendConfig()
+            val levelSource: AudioLevelSource = MediaRecorderLevelSource { audioRecorder.maxAmplitude() }
+            val detector = AutoSendDetector(config)
+            val startMs = SystemClock.elapsedRealtime()
+
+            autoSendJob = lifecycleScope.launch {
+                var lastCalibrating = true
+                var lastSendProgress = 0f
+                var lastCancelProgress = 0f
+
+                fun processSnapshot(snapshot: AutoSendSnapshot): Boolean {
+                    if (!isRecordingActive(captureId)) return true
+                    when (snapshot.phase) {
+                        AutoSendPhase.AUTO_SEND -> {
+                            stopAndSubmitRecording()
+                            return true
+                        }
+                        AutoSendPhase.AUTO_CANCEL -> {
+                            cancelActiveRecording()
+                            return true
+                        }
+                        else -> Unit
+                    }
+                    if (snapshot.shouldTriggerCue) {
+                        vibratePattern(longArrayOf(0, 35))
+                    }
+                    val sendChanged = shouldPublishProgress(lastSendProgress, snapshot.sendProgress)
+                    val cancelChanged = shouldPublishProgress(lastCancelProgress, snapshot.cancelProgress)
+                    if (snapshot.isCalibrating != lastCalibrating || sendChanged || cancelChanged) {
+                        lastCalibrating = snapshot.isCalibrating
+                        lastSendProgress = snapshot.sendProgress
+                        lastCancelProgress = snapshot.cancelProgress
+                        controller.updateRecordingAutoSend(
+                            clientCaptureId = captureId,
+                            isCalibrating = snapshot.isCalibrating,
+                            sendProgress = snapshot.sendProgress,
+                            cancelProgress = snapshot.cancelProgress,
+                        )
+                    }
+                    return false
+                }
+
+                // Discard the wake-up transient at 150 ms so the baseline read covers a clean 50 ms slice.
+                val warmupDelay = (config.warmupMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(0L)
+                delay(warmupDelay)
+                if (!isRecordingActive(captureId)) return@launch
+                levelSource.readLevelDb()
+
+                // Lock baseline with a single read after at least 50 ms (unless already past no-speech timeout).
+                val calibrationEndMs = config.warmupMs + config.baselineWindowMs
+                val afterDiscardMs = SystemClock.elapsedRealtime() - startMs
+                if (afterDiscardMs < config.noSpeechTimeoutMs) {
+                    val baselineDelay = maxOf(config.baselineWindowMs, calibrationEndMs - afterDiscardMs)
+                    delay(baselineDelay)
+                    if (!isRecordingActive(captureId)) return@launch
+                }
+                val baselineElapsed = maxOf(SystemClock.elapsedRealtime() - startMs, calibrationEndMs)
+                if (processSnapshot(detector.onSample(baselineElapsed, levelSource.readLevelDb()))) {
+                    return@launch
+                }
+
+                // Poll raw dB readings every 40 ms.
+                while (isRecordingActive(captureId)) {
+                    delay(config.sampleIntervalMs)
+                    if (!isRecordingActive(captureId)) return@launch
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    if (processSnapshot(detector.onSample(elapsedMs, levelSource.readLevelDb()))) {
+                        return@launch
+                    }
+                }
+            }
         } catch (_: IOException) {
+            cancelRecordingJobs()
+            activeRecordingId = null
             activeRecordingPath = null
             controller.cancelRecording()
         }
     }
 
+    private fun isRecordingActive(clientCaptureId: String): Boolean =
+        activeRecordingId == clientCaptureId &&
+            (controller.state.value as? CaptureState.Recording)?.clientCaptureId == clientCaptureId
+
+    private fun cancelRecordingJobs() {
+        autoSendJob?.cancel()
+        autoSendJob = null
+        elapsedJob?.cancel()
+        elapsedJob = null
+    }
+
     private fun stopAndSubmitRecording() {
         val current = controller.state.value as? CaptureState.Recording ?: return
+        if (activeRecordingId != current.clientCaptureId) return
+        cancelRecordingJobs()
+        activeRecordingId = null
         val file = audioRecorder.stop()
         val path = file?.absolutePath ?: activeRecordingPath
         activeRecordingPath = null
@@ -278,6 +393,8 @@ class CaptureActivity : ComponentActivity() {
     }
 
     private fun cancelActiveRecording() {
+        cancelRecordingJobs()
+        activeRecordingId = null
         audioRecorder.cancel()
         val path = activeRecordingPath
         activeRecordingPath = null
@@ -311,6 +428,12 @@ internal fun isLauncherRelaunchIntent(
 ): Boolean =
     action == Intent.ACTION_MAIN &&
         (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+
+private fun shouldPublishProgress(previous: Float, next: Float): Boolean {
+    if (previous == next) return false
+    if (next == 0f || next == 1f) return true
+    return abs(next - previous) >= 0.01f
+}
 
 @Composable
 private fun CaptureScreenContent(
@@ -551,6 +674,31 @@ private fun RecordingScreen(
     val secs = state.elapsedSeconds % 60
     val formattedElapsed = "%02d:%02d".format(mins, secs)
 
+    val sendProgress = state.sendProgress.coerceIn(0f, 1f)
+    val cancelProgress = if (sendProgress == 0f) state.cancelProgress.coerceIn(0f, 1f) else 0f
+    val micAlpha = when {
+        state.isCalibrating -> 0.45f
+        cancelProgress > 0f -> 1f - 0.35f * cancelProgress
+        else -> 1f
+    }
+    val micScale = if (state.isCalibrating) 0.92f else 1f
+    val pulseAlphaEffective = when {
+        state.isCalibrating -> 0f
+        cancelProgress > 0f -> pulseAlpha * (1f - 0.65f * cancelProgress)
+        else -> pulseAlpha
+    }
+    val statusText = when {
+        state.isCalibrating -> "Starting…"
+        sendProgress > 0.55f -> "Sending…"
+        cancelProgress > 0.7f -> "Closing…"
+        else -> "Tap to send"
+    }
+    val statusColor = if (state.isCalibrating || cancelProgress > 0.7f) {
+        WearPalette.TextSecondary
+    } else {
+        WearPalette.TextPrimary
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -558,6 +706,54 @@ private fun RecordingScreen(
             .clickable(onClick = onStopAndSend),
         contentAlignment = Alignment.Center,
     ) {
+        if (sendProgress > 0f || cancelProgress > 0f) {
+            val washFraction = ((sendProgress - 0.45f) / 0.55f).coerceIn(0f, 1f)
+            val edgeWashAlpha = 0.06f * sendProgress + 0.34f * washFraction
+            val centerWashAlpha = 0.02f * sendProgress + 0.16f * washFraction * washFraction
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (sendProgress > 0f) {
+                    val maxRadius = size.maxDimension / 2f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                WearPalette.Recording.copy(alpha = centerWashAlpha),
+                                WearPalette.Recording.copy(alpha = edgeWashAlpha),
+                            ),
+                            center = center,
+                            radius = maxRadius,
+                        ),
+                        radius = maxRadius,
+                        center = center,
+                    )
+                }
+
+                val strokeDp = if (sendProgress > 0f) {
+                    (4f + 5f * sendProgress) * scale
+                } else {
+                    3.5f * scale
+                }
+                val strokePx = strokeDp.dp.toPx()
+                val inset = (3f * scale).dp.toPx() + strokePx / 2f
+                val diameter = (size.minDimension - inset * 2f).coerceAtLeast(0f)
+                val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f)
+                val arcSize = Size(diameter, diameter)
+                val arcColor = if (sendProgress > 0f) {
+                    WearPalette.Recording.copy(alpha = 0.85f + 0.15f * sendProgress)
+                } else {
+                    WearPalette.TextSecondary.copy(alpha = 0.55f)
+                }
+                val sweepAngle = (if (sendProgress > 0f) sendProgress else cancelProgress) * 360f
+                drawArc(
+                    color = arcColor,
+                    startAngle = -90f,
+                    sweepAngle = sweepAngle,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                )
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -584,12 +780,19 @@ private fun RecordingScreen(
                 modifier = Modifier
                     .padding(vertical = (10 * scale).dp)
                     .size((64 * scale).dp)
+                    .graphicsLayer {
+                        scaleX = micScale
+                        scaleY = micScale
+                        alpha = micAlpha
+                    }
                     .drawBehind {
-                        drawCircle(
-                            color = WearPalette.Recording.copy(alpha = pulseAlpha),
-                            radius = (size.minDimension / 2f) * pulseRadius,
-                            style = Stroke(width = (1.5f * scale).dp.toPx()),
-                        )
+                        if (pulseAlphaEffective > 0f) {
+                            drawCircle(
+                                color = WearPalette.Recording.copy(alpha = pulseAlphaEffective),
+                                radius = (size.minDimension / 2f) * pulseRadius,
+                                style = Stroke(width = (1.5f * scale).dp.toPx()),
+                            )
+                        }
                     }
                     .background(WearPalette.Recording, CircleShape),
                 contentAlignment = Alignment.Center,
@@ -602,9 +805,9 @@ private fun RecordingScreen(
                 )
             }
             Text(
-                text = "Tap to send",
+                text = statusText,
                 fontSize = (17 * scale).sp,
-                color = WearPalette.TextPrimary,
+                color = statusColor,
                 fontWeight = FontWeight.Medium,
             )
             Text(

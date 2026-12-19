@@ -37,6 +37,9 @@ sealed interface CaptureState {
         val timezone: String,
         val elapsedSeconds: Int = 0,
         val isFollowUp: Boolean = false,
+        val isCalibrating: Boolean = false,
+        val sendProgress: Float = 0f,
+        val cancelProgress: Float = 0f,
     ) : CaptureState
 
     data class Uploading(

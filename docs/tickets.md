@@ -761,3 +761,110 @@ Use the existing voice recording interaction for general questions, personal-dat
   - [x] Unit tests in `wear-app/src/test/java/com/wearosharness/QueuedRetryFlowTest.kt` cover success clearing count + setting `hasUnread`, offline/unreachable failure setting `queueSyncError` even when `isOnlineProvider` returns `false`, `Sending…` guard preventing duplicate launches, auth/reconnect transitions, concurrent lock skip, and not clobbering an active recording started mid-sync.
   - [x] Figma `Wear OS` page updated with idle / sending / retry-error `Ready` states.
   - [x] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes (47/47 unit tests passed).
+
+### `WEAR-010` — Audio Level Abstraction and Auto-Send Silence Detector
+
+- **Status:** `DONE`
+- **Depends on:** `WEAR-009`
+- **Files:**
+  - `wear-app/src/main/java/com/wearosharness/audio/AudioRecorder.kt`
+  - `wear-app/src/main/java/com/wearosharness/audio/AudioLevelSource.kt`
+  - `wear-app/src/main/java/com/wearosharness/audio/AutoSendDetector.kt`
+  - `wear-app/src/test/java/com/wearosharness/AutoSendDetectorTest.kt`
+- **Summary:** Introduce a swappable `AudioLevelSource` abstraction backed by `MediaRecorder.getMaxAmplitude()` (raw dB readings, no averaging) and a pure Kotlin `AutoSendDetector` state machine that silently calibrates a single baseline read, guards against the startup haptic buzz, uses dual-cushion hysteresis (`+12 dB` start / `+6 dB` hold), and signals `AUTO_SEND` after `2_000 ms` of trailing silence or `AUTO_CANCEL` after `4_000 ms` from recording start without speech.
+- **Implementation Details:**
+  1. Add `fun maxAmplitude(): Int` to `AudioRecorder` returning `recorder?.maxAmplitude ?: 0` safely (catching `IllegalStateException`/`RuntimeException` and returning `0`).
+  2. Create `AudioLevelSource.kt` in `com.wearosharness.audio` with:
+     - `interface AudioLevelSource { fun readLevelDb(): Float }`
+     - `fun amplitudeToDb(amplitude: Int): Float = (20.0 * kotlin.math.log10(amplitude.coerceAtLeast(0) + 1.0)).toFloat()`
+     - `class MediaRecorderLevelSource(private val amplitudeProvider: () -> Int) : AudioLevelSource` implementing `readLevelDb()` using `amplitudeToDb(amplitudeProvider())` (constructor takes lambda so it is easily unit-testable and keeps `AudioRecorder` swappable with a future `AudioRecord` PCM source).
+  3. Create `AutoSendDetector.kt` (pure Kotlin, zero Android imports) with:
+     - `data class AutoSendConfig`:
+       - `warmupMs: Long = 150L` (silent warmup before baseline read, discards mic wake-up transient)
+       - `baselineWindowMs: Long = 50L` (single `getMaxAmplitude()` read at `t >= warmupMs + baselineWindowMs`, i.e. `200 ms`)
+       - `hapticGuardMs: Long = 150L` (post-cue guard window `200–350 ms` ignoring amplitude spikes from the 35 ms startup haptic buzz)
+       - `sampleIntervalMs: Long = 40L`
+       - `baselineMinDb: Float = 32f`
+       - `baselineMaxDb: Float = 66f`
+       - `startCushionDb: Float = 12f`
+       - `holdCushionDb: Float = 6f`
+       - `silenceTimeoutMs: Long = 2_000L`
+       - `noSpeechTimeoutMs: Long = 4_000L` (counted from recording start `t = 0`)
+       - `sendIndicatorDelayMs: Long = 350L` (stay quiet during first 350 ms of silence to avoid flicker on word gaps)
+       - `cancelIndicatorStartMs: Long = 1_500L` (dim arc fades in after 1.5 s with no speech)
+     - `enum class AutoSendPhase { WARMUP, CALIBRATING, HAPTIC_GUARD, ARMED, SPEAKING, TRAILING_SILENCE, AUTO_SEND, AUTO_CANCEL }`
+     - `data class AutoSendSnapshot(val phase: AutoSendPhase, val isCalibrating: Boolean, val shouldTriggerCue: Boolean, val sendProgress: Float, val cancelProgress: Float, val baselineDb: Float? = null)`
+     - `class AutoSendDetector(private val config: AutoSendConfig = AutoSendConfig())` with `fun onSample(elapsedMs: Long, levelDb: Float): AutoSendSnapshot`:
+       - `elapsedMs < config.warmupMs`: discard reading, return `WARMUP`, `isCalibrating = true`, `shouldTriggerCue = false`.
+       - `config.warmupMs <= elapsedMs < config.warmupMs + config.baselineWindowMs`: do not consume or discard the quiet window; return `CALIBRATING` with `isCalibrating = true` (the activity only polls `readLevelDb()` at `elapsedMs == 150` to discard/reset the meter and at `elapsedMs >= 200` for the single baseline read covering `150..200 ms`, then every `40 ms`).
+       - First sample at `elapsedMs >= config.warmupMs + config.baselineWindowMs` (and not yet calibrated): lock `baselineDb = levelDb.coerceIn(config.baselineMinDb, config.baselineMaxDb)`, emit `shouldTriggerCue = true` **once**, `isCalibrating = false`, phase `HAPTIC_GUARD` (starting guard until `calibratedAtMs + config.hapticGuardMs`).
+       - `elapsedMs < calibratedAtMs + config.hapticGuardMs`: ignore `levelDb`, return `HAPTIC_GUARD` (`isCalibrating = false`).
+       - Active (`ARMED`, `SPEAKING`, `TRAILING_SILENCE`):
+         - Raw readings, no averaging.
+         - If no speech yet (`ARMED`):
+           - If `levelDb > baselineDb + config.startCushionDb` → transition to `SPEAKING`, `lastAboveHoldAtMs = elapsedMs`.
+           - Else if `elapsedMs >= config.noSpeechTimeoutMs` → `AUTO_CANCEL` (`cancelProgress = 1f`).
+           - Else compute `cancelProgress` ramping `0f..1f` from `config.cancelIndicatorStartMs` to `config.noSpeechTimeoutMs`.
+         - If speech already detected (`SPEAKING` or `TRAILING_SILENCE`):
+           - If `levelDb > baselineDb + config.holdCushionDb` → `SPEAKING`, `lastAboveHoldAtMs = elapsedMs`, `sendProgress = 0f`.
+           - Else `silenceMs = elapsedMs - lastAboveHoldAtMs`:
+             - If `silenceMs >= config.silenceTimeoutMs` → `AUTO_SEND`, `sendProgress = 1f`.
+             - Else `TRAILING_SILENCE`, `sendProgress = ((silenceMs - config.sendIndicatorDelayMs).coerceAtLeast(0L).toFloat() / (config.silenceTimeoutMs - config.sendIndicatorDelayMs).toFloat()).coerceIn(0f, 1f)`.
+       - Terminal phases (`AUTO_SEND`, `AUTO_CANCEL`) remain sticky on subsequent calls.
+- **Acceptance Criteria:**
+  - [x] `AudioRecorder.maxAmplitude()` safely wraps `MediaRecorder.maxAmplitude` and returns `0` when idle or throwing.
+  - [x] `AudioLevelSource` interface decouples level reading from `MediaRecorder`; `amplitudeToDb` converts linear peak `0..32767` via `20 * log10(amp + 1)`.
+  - [x] `AutoSendDetector` is pure Kotlin with zero Android imports and no sample averaging.
+  - [x] Warmup discards readings before baseline; single baseline read at `>= 200 ms` is clamped to `[32f, 66f]` dB and emits `shouldTriggerCue = true` exactly once.
+  - [x] Haptic guard (`200–350 ms`) ignores startup buzz spikes so they do not falsely trigger speech.
+  - [x] Dual-cushion hysteresis uses `baseline + 12 dB` to enter `SPEAKING` and `baseline + 6 dB` to hold/reset the `2_000 ms` silence timer.
+  - [x] Silence for `2_000 ms` after speech emits `AUTO_SEND`; `sendProgress` stays `0f` for the first `350 ms` of silence and ramps linearly to `1f` at `2_000 ms`.
+  - [x] No speech by `4_000 ms` from recording start emits `AUTO_CANCEL`; `cancelProgress` stays `0f` before `1_500 ms` and ramps linearly to `1f` at `4_000 ms`.
+  - [x] Comprehensive unit tests in `AutoSendDetectorTest.kt` cover warmup, clamping, single cue emission, buzz guard, start/hold hysteresis, pause recovery, `AUTO_SEND`, `AUTO_CANCEL`, and sticky terminal states (13/13 tests passed).
+  - [x] `:wear-app:testDebugUnitTest` passes.
+
+### `WEAR-011` — Recording Calibration Cue and Auto-Send Bezel Ring UI
+
+- **Status:** `DONE` (manual watch verification pending)
+- **Design references:** [Calibrating](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=30-58), [Auto-send ring](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=30-68), [Auto-send takeover](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=30-79), [No-speech closing](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=30-91).
+- **Depends on:** `WEAR-010`
+- **Files:**
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureState.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureController.kt`
+  - `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`
+  - `wear-app/src/test/java/com/wearosharness/AutoSendControllerTest.kt` *(optional lightweight state-update tests if added)*
+- **Summary:** Wire `AudioLevelSource` + `AutoSendDetector` into the recording lifecycle so recording starts immediately while the mic stays dimmed/depressed during the ~200 ms baseline capture, fires the 35 ms haptic cue once calibrated, displays a calm bezel progress arc + soft inward screen takeover as the 2 s auto-send approaches (and a distinct dimmer arc for the 4 s no-speech cancel), and triggers `stopAndSubmitRecording()` / `cancelActiveRecording()` automatically while keeping manual controls authoritative.
+- **Implementation Details:**
+  1. Extend `CaptureState.Recording` with defaulted fields (preserving existing callers/tests):
+     - `val isCalibrating: Boolean = false`
+     - `val sendProgress: Float = 0f`
+     - `val cancelProgress: Float = 0f`
+  2. Add a small update method on `CaptureController` (e.g., `updateRecordingAutoSend(clientCaptureId: String, isCalibrating: Boolean, sendProgress: Float, cancelProgress: Float)`) that updates only if the active recording ID still matches.
+  3. In `CaptureActivity.beginAudioCapture()`:
+     - Start `audioRecorder.start(...)` immediately (never delay saving audio).
+     - Set initial recording state with `isCalibrating = true`.
+     - Move `vibratePattern(longArrayOf(0, 35))` from immediate start to the moment `snapshot.shouldTriggerCue` becomes `true`.
+     - Poll `AutoSendDetector` in a coroutine tied to `recording.clientCaptureId` using monotonic elapsed time (`SystemClock.elapsedRealtime()`):
+       - At `150 ms`: call `levelSource.readLevelDb()` once and discard to clear the wake-up transient so `150–200 ms` is a clean quiet slice.
+       - At `200 ms`: call `levelSource.readLevelDb()` once to lock baseline and fire the 35 ms buzz cue.
+       - Then every `40 ms`: feed `levelSource.readLevelDb()` into `detector.onSample(elapsedMs, db)`.
+       - Update `controller.updateRecordingAutoSend(...)` when values change meaningfully.
+       - On `AUTO_SEND` → call `stopAndSubmitRecording()`.
+       - On `AUTO_CANCEL` → call `cancelActiveRecording()` (no upload).
+     - Manual tap-to-send, Cancel, relaunch-to-stop, or max-duration stop cancel/exit the polling loop naturally because the `clientCaptureId` no longer matches `CaptureState.Recording`.
+     - Ensure if the user taps Cancel or stops manually *before* `200 ms`, the haptic cue never fires after exit.
+  4. Update `RecordingScreen` in `CaptureActivity.kt`:
+     - **Calibrating (`state.isCalibrating`):** red mic circle slightly dimmed (e.g. `alpha = 0.45f`) and subtly scaled down (`scale = 0.92f`, depressed look), no pulse ring yet, neutral label (e.g. `"Listening…"` or subtle blank/dimmed `"Tap to send"` — keep calm, e.g. `"Starting…"` or `"Tap to send"` dimmed).
+     - **Active:** full brightness pulsing red mic (`1.0f`).
+     - **Auto-send ring (`state.sendProgress > 0f`):** round bezel arc sweeping clockwise from 12 o'clock (`-90f`) using `WearPalette.Recording` / warm bright stroke, thickening and adding a soft translucent radial/full-screen wash as `sendProgress` approaches `1f` (soft takeover), shifting label `"Tap to send"` → `"Sending…"` once `sendProgress > 0.55f`. Keep Cancel pill crisp and clickable on top of the wash.
+     - **No-speech cancel ring (`state.cancelProgress > 0f` and `state.sendProgress == 0f`):** distinct dimmer arc (`WearPalette.TextSecondary` / low alpha) sweeping around the bezel, shifting label to `"Closing…"` once `cancelProgress > 0.7f`.
+  5. Keep `Wear OS` page in Figma (`Y09YMPmXYTq5PKMm6BStwO`, `node-id=0-1`) updated with the recording states: Calibrating (depressed/dimmed mic), Active, Auto-send countdown (~50% bezel arc), Auto-send takeover (~92% thick arc + wash + `"Sending…"`), and No-speech auto-cancel (~65% dim arc).
+- **Acceptance Criteria:**
+  - [x] `CaptureState.Recording` defaults keep all existing tests compiling without modification.
+  - [x] Recording starts immediately; mic displays dimmed/depressed during baseline calibration (~200 ms) and transitions to pulsing active mic with the 35 ms haptic cue once calibrated.
+  - [x] Cancelling or stopping before calibration completes never fires the delayed haptic cue or triggers auto-send/cancel later.
+  - [x] Bezel ring stays hidden for the first 350 ms of trailing silence, then sweeps clockwise and softly washes the screen as `sendProgress` approaches `1f` while keeping Cancel readable and clickable.
+  - [x] No-speech cancel ring is visually distinct and dimmer, triggering `cancelActiveRecording()` with zero upload at `4_000 ms`.
+  - [x] Manual tap-to-send, Cancel, and relaunch-to-stop immediately override auto-send/cancel.
+  - [x] Figma `Wear OS` page updated (`30:58`, `30:68`, `30:79`, `30:91`).
+  - [x] `:wear-app:testDebugUnitTest :wear-app:assembleDebug` passes (63/63 unit tests passed).
