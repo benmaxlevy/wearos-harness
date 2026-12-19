@@ -5,10 +5,11 @@ data class AutoSendConfig(
     val baselineWindowMs: Long = 50L,
     val hapticGuardMs: Long = 150L,
     val sampleIntervalMs: Long = 40L,
-    val baselineMinDb: Float = 32f,
+    val baselineMinDb: Float = 44f,
     val baselineMaxDb: Float = 66f,
-    val startCushionDb: Float = 12f,
-    val holdCushionDb: Float = 6f,
+    val startCushionDb: Float = 15f,
+    val holdCushionDb: Float = 10f,
+    val resumeConfirmSamples: Int = 2,
     val silenceTimeoutMs: Long = 2_000L,
     val noSpeechTimeoutMs: Long = 4_000L,
     val sendIndicatorDelayMs: Long = 350L,
@@ -48,6 +49,7 @@ class AutoSendDetector(
     private var baselineDb: Float? = null
     private var calibratedAtMs: Long = -1L
     private var lastAboveHoldAtMs: Long? = null
+    private var consecutiveAboveHold: Int = 0
 
     fun onSample(elapsedMs: Long, levelDb: Float): AutoSendSnapshot {
         val t = maxOf(elapsedMs, lastElapsedMs)
@@ -121,9 +123,20 @@ class AutoSendDetector(
         }
 
         if (levelDb > currentBaseline + config.holdCushionDb) {
-            phase = AutoSendPhase.SPEAKING
-            lastAboveHoldAtMs = t
-            return snapshot(AutoSendPhase.SPEAKING)
+            if (phase == AutoSendPhase.SPEAKING) {
+                lastAboveHoldAtMs = t
+                consecutiveAboveHold = 0
+                return snapshot(AutoSendPhase.SPEAKING)
+            }
+            consecutiveAboveHold++
+            if (consecutiveAboveHold >= config.resumeConfirmSamples.coerceAtLeast(1)) {
+                phase = AutoSendPhase.SPEAKING
+                lastAboveHoldAtMs = t
+                consecutiveAboveHold = 0
+                return snapshot(AutoSendPhase.SPEAKING)
+            }
+        } else {
+            consecutiveAboveHold = 0
         }
 
         val silenceMs = t - lastSpeechMs
