@@ -51,6 +51,8 @@ const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable"
 
 const SENSITIVE_KEY_PATTERN =
   /(^|_)(token|secret|password|passwd|pwd|api_?key|access_?key|private_?key|client_?secret|authorization|auth_?header|auth_?token|cookie|set_?cookie|credential|credentials|bearer|ssn|cvv|card_?number)(_|$)/i;
+const TECHNICAL_KEY_PATTERN =
+  /(^|_)(uuid|guid|cursor|page_?token|page_?size|etag|hash|checksum|request_?state|time_?zone|timezone|use_?default_?reminders|override_?reminders|all_?day|event_?type|visibility|availability)(_|$)|(^|_)ids?$/i;
 const BEARER_VALUE_PATTERN = /^Bearer\s+\S+/i;
 const JWT_VALUE_PATTERN = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
 
@@ -1040,12 +1042,53 @@ export function validateMcpArguments(
   return errors.length === 0 ? { ok: true } : { ok: false, errors: errors.slice(0, 10) };
 }
 
-function isSensitiveKey(key: string): boolean {
-  const normalized = key
+function normalizeKeyName(key: string): string {
+  return key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^a-zA-Z0-9]+/g, "_")
     .toLowerCase();
-  return SENSITIVE_KEY_PATTERN.test(normalized);
+}
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(normalizeKeyName(key));
+}
+
+function isTechnicalPreviewKey(key: string): boolean {
+  return key.startsWith("_") || isSensitiveKey(key) || TECHNICAL_KEY_PATTERN.test(normalizeKeyName(key));
+}
+
+function collectApprovalPreviewValues(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed && trimmed !== "[REDACTED]" && trimmed !== "[TRUNCATED]") {
+      out.push(trimmed);
+    }
+    return;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    out.push(String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectApprovalPreviewValues(item, out);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [key, entry] of Object.entries(value)) {
+      if (isTechnicalPreviewKey(key)) continue;
+      collectApprovalPreviewValues(entry, out);
+    }
+  }
+}
+
+function formatHumanApprovalSummary(redactedArgs: Record<string, unknown>, maxChars: number): string {
+  const parts: string[] = [];
+  collectApprovalPreviewValues(redactedArgs, parts);
+  const joined = parts.join(" · ").replace(/\s+/g, " ").trim();
+  if (joined.length <= maxChars) return joined;
+  return `${joined.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
 function redactValue(
@@ -1099,12 +1142,13 @@ export function buildRedactedApprovalPreview(
   const state = { truncated: false };
   const boundedRedacted = redactValue(args, 0, state) as Record<string, unknown>;
   const serialized = JSON.stringify(boundedRedacted);
+  const summaryText = formatHumanApprovalSummary(boundedRedacted, maxChars);
   if (serialized.length <= maxChars) {
-    return { redactedArgs: boundedRedacted, summaryText: serialized, truncated: state.truncated };
+    return { redactedArgs: boundedRedacted, summaryText, truncated: state.truncated };
   }
   return {
     redactedArgs: { _truncated: true },
-    summaryText: `${serialized.slice(0, Math.max(0, maxChars - 1))}…`,
+    summaryText,
     truncated: true,
   };
 }

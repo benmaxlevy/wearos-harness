@@ -524,6 +524,27 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     expect(tiny.redactedArgs).toEqual({ _truncated: true });
     expect(tiny.summaryText).not.toContain("sk-live-secret");
 
+    // Technical IDs and metadata are omitted from human-facing summaryText while remaining in redactedArgs.
+    const undoTaskPreview = buildRedactedApprovalPreview({ taskId: "MDM2MjM5ODQ=" });
+    expect(undoTaskPreview.summaryText).toBe("");
+    expect(undoTaskPreview.redactedArgs).toEqual({ taskId: "MDM2MjM5ODQ=" });
+
+    const undoEventPreview = buildRedactedApprovalPreview({ calendarId: "primary", eventId: "evt_123" });
+    expect(undoEventPreview.summaryText).toBe("");
+
+    const createTaskPreview = buildRedactedApprovalPreview({
+      taskListId: "~default",
+      title: "Buy milk",
+      scheduledDate: "2026-12-20",
+      timeZone: "UTC",
+      apiKey: "secret-key",
+    });
+    expect(createTaskPreview.summaryText).toBe("Buy milk · 2026-12-20");
+    expect(createTaskPreview.summaryText).not.toContain("taskListId");
+    expect(createTaskPreview.summaryText).not.toContain("default");
+    expect(createTaskPreview.summaryText).not.toContain("UTC");
+    expect(createTaskPreview.summaryText).not.toContain("REDACTED");
+
     const boundedText = formatBoundedToolResult(
       { connectionId: "c1", connectionName: "Notes", toolName: "read" },
       {

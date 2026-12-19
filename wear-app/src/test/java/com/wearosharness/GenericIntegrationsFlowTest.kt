@@ -489,6 +489,68 @@ class GenericIntegrationsFlowTest {
         assertNull(localApproval.detailText)
         assertEquals("title=Fix login", localApproval.argumentsPreview)
 
+        val undoTaskApproval = formatApprovalDisplayCopy(
+            ApprovalPromptDto(
+                id = "id2",
+                service = "Google Tasks",
+                tool = "delete_task",
+                message = "Allow Google Tasks to run delete_task?",
+                question = "Allow delete_task on Google Tasks?",
+                allowOnce = true,
+                kind = "mcp_tool",
+                source = "local_permission",
+                connectionId = "conn-t",
+                connectionName = "Google Tasks",
+                actionLabel = "Google Tasks: delete_task",
+                argumentsPreview = """{"taskId":"MDM2MjM5ODQ="}""",
+                redactedArguments = mapOf("taskId" to "MDM2MjM5ODQ="),
+            ),
+        )
+        assertNull(undoTaskApproval.argumentsPreview)
+
+        val createTaskApproval = formatApprovalDisplayCopy(
+            ApprovalPromptDto(
+                id = "id3",
+                service = "Google Tasks",
+                tool = "create_task",
+                message = "Allow Google Tasks to run create_task?",
+                question = "Allow create_task on Google Tasks?",
+                allowOnce = true,
+                kind = "mcp_tool",
+                source = "local_permission",
+                connectionId = "conn-t",
+                connectionName = "Google Tasks",
+                actionLabel = "Google Tasks: create_task",
+                argumentsPreview = """{"taskListId":"~default","title":"Buy milk","scheduledDate":"2026-12-20","timeZone":"UTC","apiKey":"[REDACTED]"}""",
+                redactedArguments = mapOf(
+                    "taskListId" to "~default",
+                    "title" to "Buy milk",
+                    "scheduledDate" to "2026-12-20",
+                    "timeZone" to "UTC",
+                    "apiKey" to "[REDACTED]",
+                ),
+            ),
+        )
+        assertEquals("Buy milk · 2026-12-20", createTaskApproval.argumentsPreview)
+
+        val rawJsonOnly = formatApprovalDisplayCopy(
+            ApprovalPromptDto(
+                id = "id4",
+                service = "Google Calendar",
+                tool = "delete_event",
+                message = "Allow?",
+                question = "Allow?",
+                allowOnce = true,
+                kind = "mcp_tool",
+                source = "local_permission",
+                connectionId = "conn-cal",
+                connectionName = "Google Calendar",
+                actionLabel = "Google Calendar: delete_event",
+                argumentsPreview = """{"calendarId":"primary","eventId":"evt_123"}""",
+            ),
+        )
+        assertNull(rawJsonOnly.argumentsPreview)
+
         assertEquals("Create issue not completed", formatDeclinedActionLabel("create_issue", null, "GitHub"))
         assertEquals("Issue created · GitHub", formatConfirmedSubtitle(CaptureState.Confirmed("cap", "Issue created", "", "unavailable", "completed", 1, listOf(McpActionDto("i", "c", "GitHub", "create_issue", false, false, "Issue created", false, false)))))
         assertEquals("No actions undone", formatPartialUndoRevertedText(CaptureState.PartialUndo("cap", 0, 1, 0, "Incomplete")))
