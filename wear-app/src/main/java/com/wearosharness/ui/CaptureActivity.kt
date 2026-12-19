@@ -115,14 +115,17 @@ class CaptureActivity : ComponentActivity() {
     private lateinit var audioRecorder: AudioRecorder
     private var activeRecordingPath: String? = null
     private var activeRecordingId: String? = null
+    private var pendingFreshRecording = false
     private var autoSendJob: Job? = null
     private var elapsedJob: Job? = null
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val fresh = pendingFreshRecording
+        pendingFreshRecording = false
         if (granted) {
-            beginAudioCapture()
+            beginAudioCapture(fresh = fresh)
         } else {
             controller.cancelRecording()
         }
@@ -151,15 +154,23 @@ class CaptureActivity : ComponentActivity() {
             autoStartPairingOnUnauthorized = true,
         )
 
+        val startRecordingOnCreate = isHomeButtonLaunchIntent(
+            action = intent?.action,
+            categories = intent?.categories,
+            flags = intent?.flags ?: 0,
+        )
+
         lifecycleScope.launch {
-            val initial = controller.initialize()
+            val initial = controller.initialize(resumeInteractive = !startRecordingOnCreate)
             when (initial) {
                 is CaptureState.LinkRequired -> controller.startPairingInBackground(initial.errorMessage)
                 is CaptureState.Ready -> {
                     if (initial.pendingCount > 0 && isNetworkValidated()) {
                         UploadCaptureWorker.enqueue(applicationContext)
                     }
-                    startOrRequestMicPermission()
+                    if (startRecordingOnCreate) {
+                        startOrRequestMicPermission(fresh = true)
+                    }
                 }
                 else -> Unit
             }
@@ -215,10 +226,10 @@ class CaptureActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (!isLauncherRelaunchIntent(intent.action, intent.flags)) return
+        if (!isHomeButtonLaunchIntent(intent.action, intent.categories, intent.flags)) return
         when {
             controller.shouldStopRecordingOnRelaunch() -> stopAndSubmitRecording()
-            controller.state.value is CaptureState.Ready -> startOrRequestMicPermission()
+            controller.shouldStartRecordingOnHomeLaunch() -> startOrRequestMicPermission(fresh = true)
         }
     }
 
@@ -231,22 +242,23 @@ class CaptureActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun startOrRequestMicPermission() {
+    private fun startOrRequestMicPermission(fresh: Boolean = false) {
         val granted = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
 
         if (granted) {
-            beginAudioCapture()
+            beginAudioCapture(fresh = fresh)
         } else {
+            pendingFreshRecording = fresh
             requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    private fun beginAudioCapture() {
+    private fun beginAudioCapture(fresh: Boolean = false) {
         cancelRecordingJobs()
-        val recording = controller.beginRecording(isCalibrating = true) ?: return
+        val recording = controller.beginRecording(isCalibrating = true, fresh = fresh) ?: return
         val captureId = recording.clientCaptureId
         activeRecordingId = captureId
         try {
@@ -412,12 +424,14 @@ class CaptureActivity : ComponentActivity() {
     }
 }
 
-internal fun isLauncherRelaunchIntent(
+internal fun isHomeButtonLaunchIntent(
     action: String?,
+    categories: Set<String>?,
     flags: Int,
 ): Boolean =
     action == Intent.ACTION_MAIN &&
-        (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0 &&
+        categories?.contains(Intent.CATEGORY_LAUNCHER) != true
 
 private fun shouldPublishProgress(previous: Float, next: Float): Boolean {
     if (previous == next) return false

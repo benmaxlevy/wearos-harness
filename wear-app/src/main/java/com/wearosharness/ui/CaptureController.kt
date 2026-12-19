@@ -81,7 +81,7 @@ class CaptureController(
     private var lastPendingCount = 0
     private var lastPausedAuthCount = 0
 
-    suspend fun initialize(): CaptureState {
+    suspend fun initialize(resumeInteractive: Boolean = true): CaptureState {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             transitionToLinkRequired(
@@ -106,9 +106,11 @@ class CaptureController(
             hasUnread = unreadAnswers.isNotEmpty(),
             pausedAuthCount = lastPausedAuthCount,
         )
-        val blockedByApproval = resumeInteractiveQueue(credential)
-        if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
-            showPausedReconnect(pausedAuth.first())
+        if (resumeInteractive) {
+            val blockedByApproval = resumeInteractiveQueue(credential)
+            if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
+                showPausedReconnect(pausedAuth.first())
+            }
         }
         return _state.value
     }
@@ -340,7 +342,7 @@ class CaptureController(
         throw CancellationException("Pairing cancelled")
     }
 
-    fun beginRecording(isCalibrating: Boolean = false): CaptureState.Recording? {
+    fun beginRecording(isCalibrating: Boolean = false, fresh: Boolean = false): CaptureState.Recording? {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) {
             startPairingInBackground(errorMessage = "Link watch to record")
@@ -350,8 +352,16 @@ class CaptureController(
         historyGeneration++
         interactiveResumeGeneration++
         queueSyncGeneration++
-        previousAnswer = _state.value as? CaptureState.Answer
-        previousConfirmed = _state.value as? CaptureState.Confirmed
+        if (fresh) {
+            previousAnswer = null
+            previousConfirmed = null
+            reconnectCapture = null
+            reconnectSyncConnectionId = null
+            reconnectSyncClientCaptureId = null
+        } else {
+            previousAnswer = _state.value as? CaptureState.Answer
+            previousConfirmed = _state.value as? CaptureState.Confirmed
+        }
         val replyClientCaptureId = previousReplyClientCaptureId()
         val recording = CaptureState.Recording(
             clientCaptureId = uuidProvider(),
@@ -370,6 +380,14 @@ class CaptureController(
         if (_state.value !is CaptureState.Recording) return false
         val startedAt = recordingStartedAtMs ?: return false
         return (monotonicMillisProvider() - startedAt) >= debounceMs
+    }
+
+    fun shouldStartRecordingOnHomeLaunch(): Boolean = when (_state.value) {
+        is CaptureState.LinkRequired,
+        is CaptureState.Recording,
+        is CaptureState.Uploading,
+        -> false
+        else -> true
     }
 
     fun updateRecordingElapsed(seconds: Int) {
