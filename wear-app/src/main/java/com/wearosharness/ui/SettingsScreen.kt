@@ -61,7 +61,7 @@ fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUpdate: ((AppSet
                 item { ChoiceRow("No speech", "${settings.noSpeechTimeoutMs / 1000}s", { onUpdate { s -> s.copy(noSpeechTimeoutMs = (s.noSpeechTimeoutMs - 1000).coerceAtLeast(1000)) } }, { onUpdate { s -> s.copy(noSpeechTimeoutMs = (s.noSpeechTimeoutMs + 1000).coerceAtMost(10000)) } }) }
                 item { ChoiceRow("Max duration", "${settings.maxDurationSeconds}s", { onUpdate { s -> s.copy(maxDurationSeconds = (listOf(15,30,45,60).lastOrNull { it < s.maxDurationSeconds } ?: 15)) } }, { onUpdate { s -> s.copy(maxDurationSeconds = (listOf(15,30,45,60).firstOrNull { it > s.maxDurationSeconds } ?: 60)) } }) }
                 item { SettingRow("Haptics", settings.haptics) { onUpdate { s -> s.copy(haptics = !s.haptics) } } }
-                item { SettingRow("Auto-record on launch", settings.autoRecordOnLaunch) { onUpdate { s -> s.copy(autoRecordOnLaunch = !s.autoRecordOnLaunch) } } }
+                item { SettingRow("Auto-record on gesture", settings.autoRecordOnLaunch) { onUpdate { s -> s.copy(autoRecordOnLaunch = !s.autoRecordOnLaunch) } } }
                 item { ChoiceRow("Sensitivity", settings.sensitivity.name.lowercase().replaceFirstChar { it.uppercase() }, { onUpdate { s -> s.copy(sensitivity = Sensitivity.entries[(s.sensitivity.ordinal + 2) % 3]) } }, { onUpdate { s -> s.copy(sensitivity = Sensitivity.entries[(s.sensitivity.ordinal + 1) % 3]) } }) }
                 item { WearPillButton("Worker endpoint", { endpoint = settings.workerEndpoint; page = "endpoint" }) }
                 item { WearPillButton("Relink watch", onRelink, enabled = canRelink) }
@@ -81,7 +81,7 @@ fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUpdate: ((AppSet
     if (confirmDefaults) Alert("Restore defaults?", "Settings and server will be restored.", "Restore", "Cancel", { confirmDefaults = false; onRestoreDefaults() }, { confirmDefaults = false })
 }
 
-@Composable private fun SettingRow(label: String, value: Boolean, click: () -> Unit) { Row(Modifier.fillMaxWidth().background(WearPalette.Surface, RoundedCornerShape(18.dp)).clickable(onClick = click).padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) { Text(label, color = WearPalette.TextPrimary, fontSize = 13.sp); Text(if (value) "On" else "Off", color = if (value) WearPalette.Primary else WearPalette.TextSecondary, fontWeight = FontWeight.Bold) } }
+@Composable private fun SettingRow(label: String, value: Boolean, click: () -> Unit) { Row(Modifier.fillMaxWidth().background(WearPalette.Surface, RoundedCornerShape(18.dp)).clickable(onClick = click).padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) { Text(label, modifier = Modifier.weight(1f).padding(end = 8.dp), color = WearPalette.TextPrimary, fontSize = 13.sp); Text(if (value) "On" else "Off", color = if (value) WearPalette.Primary else WearPalette.TextSecondary, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) } }
 @Composable
 private fun ChoiceRow(label: String, value: String, minus: () -> Unit, plus: () -> Unit) {
     Column(
