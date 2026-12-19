@@ -154,26 +154,3 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
   ./gradlew :wear-app:testDebugUnitTest :wear-app:assembleDebug
   ```
   *(If `gradle-wrapper.jar` is unavailable locally, invoke Gradle 8.9 directly or run from Android Studio with JDK 21.)*
-
----
-
-## Verification Status (`WKR-028`)
-
-### Verified locally (automated, zero live external calls)
-
-- **Worker TypeScript strict check (`npm run typecheck`):** Strict mode (`strict`, `noImplicitAny`, `noUncheckedIndexedAccess`), zero errors.
-- **Worker test suite (`npm test`):** Mocked `fetch` / KV + real local Miniflare D1 across unit, integration, dashboard, catalog/dispatcher, legacy Undo/Keep removal, concurrency/atomic invocation claims (`mcp_execution_invocations`), and end-to-end fresh-deployment rollout (`worker/test/e2e/migrationRollout.e2e.test.ts`).
-- **Local D1 migrations (`0001`–`0006`):** Verified ordered application via both Miniflare (`createMockD1`) and `wrangler d1 migrations apply --local --persist-to ...` on a fresh database (all 16 tables, indexes, FK, and CHECK constraints).
-- **Wear OS unit tests & APK build:** `:wear-app:testDebugUnitTest` and `:wear-app:assembleDebug` covering Room `v4` migrations, pairing/relinking, account isolation, generic approval/reconnect/results, partial Undo, unknown outcome, and offline queue delivery.
-
-### Remaining manual live checks & environment blockers
-
-These checks were **not** executed in this headless verification environment:
-
-| Check | Prerequisites | Environment status / blocker |
-| :--- | :--- | :--- |
-| Live **Google Tasks MCP** & **Google Calendar MCP** (OAuth profile, offline refresh, scheduling, reminders, server elicitation, Undo, Android notifications) | Google Cloud project with Tasks MCP & Calendar MCP enabled, AI-agent Web OAuth client registering `/setup/integrations/oauth/callback`, live `GEMINI_API_KEY`, `INTEGRATION_ENCRYPTION_KEY`, and test Google account | Blocked in headless CI/local sandbox: no live credentials or external network calls permitted |
-| Live **non-Google remote HTTPS Streamable HTTP MCP server** (static token and/or OAuth CIMD/DCR, permissions, irreversible action, partial Undo) | Reachable public HTTPS MCP server (non-private IP; outbound SSRF guard blocks localhost/private IPs) + valid credentials | Blocked: no live external MCP server URL/credentials provided |
-| Live **Cloudflare Worker egress protection / DNS rebinding check** | Deployed Worker environment | Requires live deployed Worker (local `workerd` has no raw DNS API; see [`docs/custom-mcp-plan.md`](docs/custom-mcp-plan.md#spike-findings-wkr-021)) |
-| Physical **Samsung Galaxy Watch Ultra** (`WEAR-001` / `WEAR-006` / `WEAR-007` visual + rotary + haptics + offline sync + pairing/revocation/relink) | Physical watch on same Wi-Fi, Wireless Debugging, `adb`, deployed or ADB-forwarded Worker | Blocked: `adb` is present at `$ANDROID_HOME/platform-tools/adb` (not on `$PATH`), and `adb devices -l` reports no physical Galaxy Watch attached in this environment |
-| Optional **Google Search grounding** (`GEMINI_SEARCH_ENABLED = "true"`) | Paid Gemini project + compliant isolated rendering for `search_suggestions_html` | Intentionally disabled (`"false"`) until rendering/policy UX is completed |

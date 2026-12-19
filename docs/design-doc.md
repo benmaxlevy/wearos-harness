@@ -1,6 +1,6 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–11 are implemented (`WKR-001`–`WKR-027`, `WEAR-002`–`WEAR-005`, `WEAR-007`) and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0006`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Verification Status](../README.md#verification-status-wkr-028) and [Section 7.5](#75-pending-manual-live-checks)).
+**Status:** Waves 1–11 are implemented (`WKR-001`–`WKR-027`, `WEAR-002`–`WEAR-005`, `WEAR-007`) and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0006`). Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
