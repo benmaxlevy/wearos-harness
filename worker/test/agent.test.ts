@@ -277,6 +277,28 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(store.has("gemini-0")).toBe(true);
   });
 
+  it("retries a transient Gemini failure without repeating a completed tool call", async () => {
+    const createFn = await toolFnName("create_task");
+    const { journal } = makeMemoryJournal();
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      reply(load(createFn)),
+      reply(call(createFn, { title: "one" })),
+      new Response("unavailable", { status: 502 }),
+      reply({ text: JSON.stringify({ status: "ok", transcript: "q", display_summary: "Created", display_subtitle: "" }) }),
+    ]);
+    const result = await runCaptureAgent(env, userId, input, journal);
+    expect(result.failure).toBeUndefined();
+    expect(mcpCalls).toHaveLength(1);
+    expect(geminiBodies).toHaveLength(4);
+    expect(geminiBodies[3]).toEqual(geminiBodies[2]);
+  });
+
+  it("limits transient failures to one retry", async () => {
+    const { geminiBodies } = createRoutingFetch([new Response("unavailable", { status: 503 })]);
+    await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ status: 503, reason: "http_error" });
+    expect(geminiBodies).toHaveLength(2);
+  });
+
   it("completes multi-step discovery (list_task_lists -> list_tasks -> update_task -> final JSON) within 5 turns", async () => {
     const listListsFn = await toolFnName("list_task_lists");
     const listTasksFn = await toolFnName("list_tasks");

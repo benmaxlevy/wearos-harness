@@ -143,6 +143,7 @@ export async function runCaptureAgent(
           `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`,
           {
             method: "POST",
+            signal: AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
             headers: {
               "Content-Type": "application/json",
               "x-goog-api-key": env.GEMINI_API_KEY,
@@ -173,7 +174,28 @@ export async function runCaptureAgent(
         journal && !searched
           ? await journal.get<GeminiJournalTurn>(`gemini-${turn}`)
           : null;
-      const response = previous?.value ?? (await generate().catch((error) => {
+      const generateWithRetry = async () => {
+        try {
+          return await generate();
+        } catch (error) {
+          if (
+            !(error instanceof UpstreamError) ||
+            ![500, 502, 503, 504].includes(error.status) ||
+            (error.reason !== "http_error" && error.reason !== "network_failure") ||
+            Date.now() + 2_000 >= deadlineMs
+          ) throw error;
+          console.warn("[capture-agent] Retrying Gemini request", {
+            captureId: fallbackCaptureId,
+            turn,
+            model: env.GEMINI_MODEL,
+            status: error.status,
+            reason: error.reason,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          return generate();
+        }
+      };
+      const response = previous?.value ?? (await generateWithRetry().catch((error) => {
         console.error("[capture-agent] Gemini request failed", {
           captureId: fallbackCaptureId,
           turn,
@@ -181,6 +203,7 @@ export async function runCaptureAgent(
           declaredTools: allDeclarations.length,
           status: error instanceof UpstreamError ? error.status : undefined,
           service: error instanceof UpstreamError ? error.service : undefined,
+          reason: error instanceof UpstreamError ? error.reason : undefined,
           message: error instanceof Error ? error.message : String(error),
         });
         throw error;
@@ -246,7 +269,7 @@ export async function runCaptureAgent(
           hasContent: Boolean(content),
           partsCount: Array.isArray(content?.parts) ? content.parts.length : null,
         });
-        throw new UpstreamError(502, "gemini");
+        throw new UpstreamError(502, "gemini", "missing_content_parts");
       }
       if (
         content.parts.some(
@@ -262,7 +285,7 @@ export async function runCaptureAgent(
           turn,
           finishReason,
         });
-        throw new UpstreamError(502, "gemini");
+        throw new UpstreamError(502, "gemini", "malformed_function_call");
       }
       const calls = content.parts
         .filter((p): p is GeminiPart & { functionCall: Call } => "functionCall" in p)
@@ -291,7 +314,7 @@ export async function runCaptureAgent(
             finishReason,
             textLength: text.length,
           });
-          throw new UpstreamError(502, "gemini");
+          throw new UpstreamError(502, "gemini", "invalid_model_json");
         }
         const status = parsed.status;
         if (
@@ -320,7 +343,7 @@ export async function runCaptureAgent(
             hasDisplaySubtitle: typeof parsed.display_subtitle === "string",
             answerType: typeof parsed.answer,
           });
-          throw new UpstreamError(502, "gemini");
+          throw new UpstreamError(502, "gemini", "invalid_response_shape");
         }
         return {
           ...result(
@@ -354,14 +377,14 @@ export async function runCaptureAgent(
           discoveryTurns >= MAX_DISCOVERY_TURNS ||
           (!previous && !loaderAvailable)
         ) {
-          throw new UpstreamError(502, "gemini");
+          throw new UpstreamError(502, "gemini", "invalid_tool_discovery");
         }
         discoveryTurns++;
         // Restore the original discovery result on retry, including tools that
         // have since been denied or removed. Only current declarations are exposed.
         let discovery = previous?.discovery;
         if (!discovery) {
-          if (previous) throw new UpstreamError(502, "gemini");
+          if (previous) throw new UpstreamError(502, "gemini", "missing_discovery_journal");
           const selected = new Set<string>();
           const parts: GeminiPart[] = loaderCalls.map((call) => {
             const requested = call.args.tool_names;
@@ -406,7 +429,7 @@ export async function runCaptureAgent(
               toolName: call.name,
             });
           }
-          throw new UpstreamError(502, "gemini");
+          throw new UpstreamError(502, "gemini", "unexposed_tool_call");
         }
         if (!dynamicCatalog.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
           console.error("[capture-agent] Gemini called unknown function", {
@@ -415,7 +438,7 @@ export async function runCaptureAgent(
             finishReason,
             functionName: call.name,
           });
-          throw new UpstreamError(502, "gemini");
+          throw new UpstreamError(502, "gemini", "unknown_function");
         }
       }
       if (executionTurns >= MAX_AGENT_TURNS) throw new UpstreamError(502, "answer_unavailable");

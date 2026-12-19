@@ -1,5 +1,9 @@
 export class UpstreamError extends Error {
-  constructor(public readonly status: number, public readonly service: string) {
+  constructor(
+    public readonly status: number,
+    public readonly service: string,
+    public readonly reason?: string,
+  ) {
     super(`Upstream ${service} failed with status ${status}`);
     this.name = "UpstreamError";
   }
@@ -14,9 +18,9 @@ export async function checkedFetch(
   try {
     response = await fetch(url, init);
   } catch {
-    throw new UpstreamError(502, service);
+    throw new UpstreamError(502, service, "network_failure");
   }
-  if (!response.ok) throw new UpstreamError(response.status, service);
+  if (!response.ok) throw new UpstreamError(response.status, service, "http_error");
   return response;
 }
 
@@ -29,7 +33,7 @@ export async function fetchJson<T>(
   try {
     return JSON.parse(await response.text()) as T;
   } catch {
-    throw new UpstreamError(502, service);
+    throw new UpstreamError(502, service, "invalid_json");
   }
 }
 
