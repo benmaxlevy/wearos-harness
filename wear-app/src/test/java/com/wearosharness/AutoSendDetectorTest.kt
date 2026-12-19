@@ -113,7 +113,7 @@ class AutoSendDetectorTest {
     }
 
     @Test
-    fun trailingSilenceRampsAfterDelayIgnoresSingleFrameAndAutoSendsAt2000Ms() {
+    fun trailingSilenceRampsAfterDelayIgnoresSingleFrameAndAutoSendsAt1000Ms() {
         val detector = AutoSendDetector()
         detector.onFrame(elapsedMs = 0L, speechProbability = 0f)
         detector.onFrame(elapsedMs = 468L, speechProbability = 0.80f)
@@ -124,47 +124,47 @@ class AutoSendDetectorTest {
         assertEquals(AutoSendPhase.TRAILING_SILENCE, silence350.phase)
         assertEquals(0f, silence350.sendProgress, 0.0001f)
 
-        // Midpoint of 350..2000 ms is silenceMs = 1175 ms -> elapsedMs = 1675 ms.
-        val silenceMid = detector.onFrame(elapsedMs = 1_675L, speechProbability = 0.10f)
+        // Midpoint of 350..1000 ms is silenceMs = 675 ms -> elapsedMs = 1175 ms.
+        val silenceMid = detector.onFrame(elapsedMs = 1_175L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, silenceMid.phase)
         assertEquals(0.5f, silenceMid.sendProgress, 0.0001f)
 
         // Single frame above holdProb does NOT interrupt countdown.
-        val singleResume = detector.onFrame(elapsedMs = 1_707L, speechProbability = 0.45f)
+        val singleResume = detector.onFrame(elapsedMs = 1_207L, speechProbability = 0.45f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, singleResume.phase)
         assertTrue(singleResume.sendProgress > 0.5f)
 
         // Quiet frame resets resume confirmation counter.
-        val backQuiet = detector.onFrame(elapsedMs = 1_739L, speechProbability = 0.10f)
+        val backQuiet = detector.onFrame(elapsedMs = 1_239L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, backQuiet.phase)
 
-        // Two consecutive frames above holdProb confirm resumed speech and reset 2 s timer.
-        val resumeFirst = detector.onFrame(elapsedMs = 1_868L, speechProbability = 0.40f)
+        // Two consecutive frames above holdProb confirm resumed speech and reset 1 s timer.
+        val resumeFirst = detector.onFrame(elapsedMs = 1_368L, speechProbability = 0.40f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, resumeFirst.phase)
-        val resumed = detector.onFrame(elapsedMs = 1_900L, speechProbability = 0.40f)
+        val resumed = detector.onFrame(elapsedMs = 1_400L, speechProbability = 0.40f)
         assertEquals(AutoSendPhase.SPEAKING, resumed.phase)
         assertEquals(0f, resumed.sendProgress, 0.0001f)
 
-        // Just before 2000 ms since resumed speech (1900 + 1999 = 3899).
-        val almostSend = detector.onFrame(elapsedMs = 3_899L, speechProbability = 0.10f)
+        // Just before 1000 ms since resumed speech (1400 + 999 = 2399).
+        val almostSend = detector.onFrame(elapsedMs = 2_399L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, almostSend.phase)
         assertTrue(almostSend.sendProgress >= 0.99f && almostSend.sendProgress < 1f)
 
-        // Single frame above holdProb right at 2000 ms still triggers AUTO_SEND.
-        val autoSend = detector.onFrame(elapsedMs = 3_900L, speechProbability = 0.95f)
+        // Single frame above holdProb right at 1000 ms still triggers AUTO_SEND.
+        val autoSend = detector.onFrame(elapsedMs = 2_400L, speechProbability = 0.95f)
         assertEquals(AutoSendPhase.AUTO_SEND, autoSend.phase)
         assertEquals(1f, autoSend.sendProgress, 0.0001f)
         assertEquals(0f, autoSend.cancelProgress, 0.0001f)
 
         // Terminal state is sticky even if high-probability audio arrives afterward.
-        val stickyLoud = detector.onFrame(elapsedMs = 4_200L, speechProbability = 1.0f)
+        val stickyLoud = detector.onFrame(elapsedMs = 2_700L, speechProbability = 1.0f)
         assertEquals(AutoSendPhase.AUTO_SEND, stickyLoud.phase)
         assertEquals(1f, stickyLoud.sendProgress, 0.0001f)
         assertFalse(stickyLoud.shouldTriggerCue)
     }
 
     @Test
-    fun noSpeechRampsCancelProgressFrom1500MsAndAutoCancelsAt4000Ms() {
+    fun noSpeechRampsCancelProgressFrom1500MsAndAutoCancelsAt2000Ms() {
         val detector = AutoSendDetector()
         detector.onFrame(elapsedMs = 0L, speechProbability = 0f)
 
@@ -176,23 +176,23 @@ class AutoSendDetectorTest {
         assertEquals(AutoSendPhase.ARMED, atStart.phase)
         assertEquals(0f, atStart.cancelProgress, 0.0001f)
 
-        // Midpoint of 1500..4000 ms is 2750 ms.
-        val midpoint = detector.onFrame(elapsedMs = 2_750L, speechProbability = 0.10f)
+        // Midpoint of 1500..2000 ms is 1750 ms.
+        val midpoint = detector.onFrame(elapsedMs = 1_750L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.ARMED, midpoint.phase)
         assertEquals(0.5f, midpoint.cancelProgress, 0.0001f)
 
-        val beforeCancel = detector.onFrame(elapsedMs = 3_999L, speechProbability = 0.10f)
+        val beforeCancel = detector.onFrame(elapsedMs = 1_999L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.ARMED, beforeCancel.phase)
         assertTrue(beforeCancel.cancelProgress >= 0.99f && beforeCancel.cancelProgress < 1f)
 
-        // Single unconfirmed spike right at 4000 ms still triggers AUTO_CANCEL.
-        val autoCancel = detector.onFrame(elapsedMs = 4_000L, speechProbability = 0.90f)
+        // Single unconfirmed spike right at 2000 ms still triggers AUTO_CANCEL.
+        val autoCancel = detector.onFrame(elapsedMs = 2_000L, speechProbability = 0.90f)
         assertEquals(AutoSendPhase.AUTO_CANCEL, autoCancel.phase)
         assertEquals(1f, autoCancel.cancelProgress, 0.0001f)
         assertEquals(0f, autoCancel.sendProgress, 0.0001f)
 
         // Terminal state is sticky even if high-probability audio arrives afterward.
-        val stickyLoud = detector.onFrame(elapsedMs = 4_500L, speechProbability = 1.0f)
+        val stickyLoud = detector.onFrame(elapsedMs = 2_500L, speechProbability = 1.0f)
         assertEquals(AutoSendPhase.AUTO_CANCEL, stickyLoud.phase)
         assertEquals(1f, stickyLoud.cancelProgress, 0.0001f)
         assertFalse(stickyLoud.shouldTriggerCue)
@@ -203,13 +203,13 @@ class AutoSendDetectorTest {
         val detector = AutoSendDetector()
         detector.onFrame(elapsedMs = 0L, speechProbability = 0f)
 
-        val ramping = detector.onFrame(elapsedMs = 2_750L, speechProbability = 0.10f)
+        val ramping = detector.onFrame(elapsedMs = 1_750L, speechProbability = 0.10f)
         assertEquals(0.5f, ramping.cancelProgress, 0.0001f)
 
-        val firstSpeech = detector.onFrame(elapsedMs = 2_968L, speechProbability = 0.80f)
+        val firstSpeech = detector.onFrame(elapsedMs = 1_868L, speechProbability = 0.80f)
         assertEquals(AutoSendPhase.ARMED, firstSpeech.phase)
 
-        val speaking = detector.onFrame(elapsedMs = 3_000L, speechProbability = 0.80f)
+        val speaking = detector.onFrame(elapsedMs = 1_900L, speechProbability = 0.80f)
         assertEquals(AutoSendPhase.SPEAKING, speaking.phase)
         assertEquals(0f, speaking.cancelProgress, 0.0001f)
         assertEquals(0f, speaking.sendProgress, 0.0001f)
@@ -218,16 +218,16 @@ class AutoSendDetectorTest {
     @Test
     fun lateFirstFrameAtOrAfterNoSpeechTimeoutAutoCancelsWithoutCue() {
         val atTimeout = AutoSendDetector()
-        val cancelAt4000 = atTimeout.onFrame(elapsedMs = 4_000L, speechProbability = 0.20f)
-        assertEquals(AutoSendPhase.AUTO_CANCEL, cancelAt4000.phase)
-        assertFalse(cancelAt4000.shouldTriggerCue)
-        assertEquals(1f, cancelAt4000.cancelProgress, 0.0001f)
+        val cancelAt2000 = atTimeout.onFrame(elapsedMs = 2_000L, speechProbability = 0.20f)
+        assertEquals(AutoSendPhase.AUTO_CANCEL, cancelAt2000.phase)
+        assertFalse(cancelAt2000.shouldTriggerCue)
+        assertEquals(1f, cancelAt2000.cancelProgress, 0.0001f)
 
         val pastTimeout = AutoSendDetector()
-        val cancelPast4000 = pastTimeout.onFrame(elapsedMs = 4_500L, speechProbability = 0.99f)
-        assertEquals(AutoSendPhase.AUTO_CANCEL, cancelPast4000.phase)
-        assertFalse(cancelPast4000.shouldTriggerCue)
-        assertEquals(1f, cancelPast4000.cancelProgress, 0.0001f)
+        val cancelPast2000 = pastTimeout.onFrame(elapsedMs = 2_500L, speechProbability = 0.99f)
+        assertEquals(AutoSendPhase.AUTO_CANCEL, cancelPast2000.phase)
+        assertFalse(cancelPast2000.shouldTriggerCue)
+        assertEquals(1f, cancelPast2000.cancelProgress, 0.0001f)
     }
 
     @Test
@@ -248,15 +248,15 @@ class AutoSendDetectorTest {
         assertEquals(AutoSendPhase.SPEAKING, speaking.phase)
 
         // Non-finite frames during silence act as non-speech and do not reset silence timer.
-        val nanSilence = detector.onFrame(elapsedMs = 1_675L, speechProbability = Float.NaN)
+        val nanSilence = detector.onFrame(elapsedMs = 1_175L, speechProbability = Float.NaN)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, nanSilence.phase)
         assertEquals(0.5f, nanSilence.sendProgress, 0.0001f)
 
-        val infSilence = detector.onFrame(elapsedMs = 2_000L, speechProbability = Float.POSITIVE_INFINITY)
+        val infSilence = detector.onFrame(elapsedMs = 1_300L, speechProbability = Float.POSITIVE_INFINITY)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, infSilence.phase)
         assertTrue(infSilence.sendProgress > 0.5f)
 
-        val autoSend = detector.onFrame(elapsedMs = 2_500L, speechProbability = Float.NEGATIVE_INFINITY)
+        val autoSend = detector.onFrame(elapsedMs = 1_500L, speechProbability = Float.NEGATIVE_INFINITY)
         assertEquals(AutoSendPhase.AUTO_SEND, autoSend.phase)
         assertEquals(1f, autoSend.sendProgress, 0.0001f)
     }
@@ -306,24 +306,24 @@ class AutoSendDetectorTest {
     fun confirmedSpeechTakesPrecedenceAtExactTimeoutBoundaries() {
         val cancelBoundary = AutoSendDetector()
         cancelBoundary.onFrame(elapsedMs = 0L, speechProbability = 0f)
-        val firstConfirmCancel = cancelBoundary.onFrame(elapsedMs = 3_968L, speechProbability = 0.80f)
+        val firstConfirmCancel = cancelBoundary.onFrame(elapsedMs = 1_968L, speechProbability = 0.80f)
         assertEquals(AutoSendPhase.ARMED, firstConfirmCancel.phase)
-        val speechAt4000 = cancelBoundary.onFrame(elapsedMs = 4_000L, speechProbability = 0.80f)
-        assertEquals(AutoSendPhase.SPEAKING, speechAt4000.phase)
-        assertEquals(0f, speechAt4000.cancelProgress, 0.0001f)
+        val speechAt2000 = cancelBoundary.onFrame(elapsedMs = 2_000L, speechProbability = 0.80f)
+        assertEquals(AutoSendPhase.SPEAKING, speechAt2000.phase)
+        assertEquals(0f, speechAt2000.cancelProgress, 0.0001f)
 
         val sendBoundary = AutoSendDetector()
         sendBoundary.onFrame(elapsedMs = 0L, speechProbability = 0f)
         sendBoundary.onFrame(elapsedMs = 468L, speechProbability = 0.80f)
         sendBoundary.onFrame(elapsedMs = 500L, speechProbability = 0.80f)
-        // Enter TRAILING_SILENCE first, then confirm resumed speech on exact 2000 ms boundary.
+        // Enter TRAILING_SILENCE first, then confirm resumed speech on exact 1000 ms boundary.
         val silenceStart = sendBoundary.onFrame(elapsedMs = 900L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, silenceStart.phase)
-        val firstConfirmSend = sendBoundary.onFrame(elapsedMs = 2_468L, speechProbability = 0.45f)
+        val firstConfirmSend = sendBoundary.onFrame(elapsedMs = 1_468L, speechProbability = 0.45f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, firstConfirmSend.phase)
-        val holdAt2500 = sendBoundary.onFrame(elapsedMs = 2_500L, speechProbability = 0.45f)
-        assertEquals(AutoSendPhase.SPEAKING, holdAt2500.phase)
-        assertEquals(0f, holdAt2500.sendProgress, 0.0001f)
+        val holdAt1500 = sendBoundary.onFrame(elapsedMs = 1_500L, speechProbability = 0.45f)
+        assertEquals(AutoSendPhase.SPEAKING, holdAt1500.phase)
+        assertEquals(0f, holdAt1500.sendProgress, 0.0001f)
     }
 
     @Test
@@ -344,8 +344,8 @@ class AutoSendDetectorTest {
         assertEquals(AutoSendPhase.SPEAKING, regressedToGuard.phase)
         assertFalse(regressedToGuard.shouldTriggerCue)
 
-        // Silence midpoint at 1675 ms (0.5f progress), then stale 900 ms timestamp.
-        val silenceMid = detector.onFrame(elapsedMs = 1_675L, speechProbability = 0.10f)
+        // Silence midpoint at 1175 ms (0.5f progress), then stale 900 ms timestamp.
+        val silenceMid = detector.onFrame(elapsedMs = 1_175L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.TRAILING_SILENCE, silenceMid.phase)
         assertEquals(0.5f, silenceMid.sendProgress, 0.0001f)
 
@@ -353,8 +353,8 @@ class AutoSendDetectorTest {
         assertEquals(AutoSendPhase.TRAILING_SILENCE, stale.phase)
         assertEquals(0.5f, stale.sendProgress, 0.0001f)
 
-        // Reaching 2500 ms triggers AUTO_SEND on schedule.
-        val autoSend = detector.onFrame(elapsedMs = 2_500L, speechProbability = 0.10f)
+        // Reaching 1500 ms triggers AUTO_SEND on schedule.
+        val autoSend = detector.onFrame(elapsedMs = 1_500L, speechProbability = 0.10f)
         assertEquals(AutoSendPhase.AUTO_SEND, autoSend.phase)
         assertEquals(1f, autoSend.sendProgress, 0.0001f)
     }
@@ -367,8 +367,8 @@ class AutoSendDetectorTest {
         val speaking = detector.onFrame(elapsedMs = 500L, speechProbability = 0.80f)
         assertEquals(AutoSendPhase.SPEAKING, speaking.phase)
 
-        // Jumping directly to 2500 ms (silenceMs == 2000 ms) with one frame above hold must AUTO_SEND.
-        val gapNoise = detector.onFrame(elapsedMs = 2_500L, speechProbability = 0.40f)
+        // Jumping directly to 1500 ms (silenceMs == 1000 ms) with one frame above hold must AUTO_SEND.
+        val gapNoise = detector.onFrame(elapsedMs = 1_500L, speechProbability = 0.40f)
         assertEquals(AutoSendPhase.AUTO_SEND, gapNoise.phase)
         assertEquals(1f, gapNoise.sendProgress, 0.0001f)
     }

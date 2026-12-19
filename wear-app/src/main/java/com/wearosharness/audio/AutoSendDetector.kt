@@ -6,8 +6,8 @@ data class AutoSendConfig(
     val holdProb: Float = 0.35f,
     val startConfirmSamples: Int = 2,
     val resumeConfirmSamples: Int = 2,
-    val silenceTimeoutMs: Long = 2_000L,
-    val noSpeechTimeoutMs: Long = 4_000L,
+    val silenceTimeoutMs: Long = 1_000L,
+    val noSpeechTimeoutMs: Long = 2_000L,
     val sendIndicatorDelayMs: Long = 350L,
     val cancelIndicatorStartMs: Long = 1_500L,
 )
