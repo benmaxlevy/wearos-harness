@@ -14,8 +14,8 @@ export function renderHistoryListHtml(input: {
         <a class="card history-row" href="/setup/history/${encodeURIComponent(row.conversation_id)}">
           <div class="history-row-main">
             <strong class="history-row-title">${escapeHtml(row.title || "Conversation")}</strong>
-            ${formatTimestampHtml(row.updated_at)}
           </div>
+          ${formatTimestampHtml(row.updated_at)}
           <span class="history-row-arrow" aria-hidden="true">→</span>
         </a>`,
     )

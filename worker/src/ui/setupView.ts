@@ -1,3 +1,4 @@
+import { PAIRING_INPUT_SCRIPT } from "./pairingInput";
 import type { IntegrationSummaryCounts } from "../types/integrations";
 import type { SetupDeviceView, SetupPageViewModel } from "../types/setup";
 import {
@@ -53,10 +54,9 @@ function renderDeviceRow(device: SetupDeviceView, csrfToken: string): string {
 
   return `
     <li class="device-row">
-      <div>
-        <div class="device-title">${escapeHtml(device.label)} ${renderDeviceBadge(device)}</div>
-        <div class="meta">${timestamp}</div>
-      </div>
+      <div class="device-title">${escapeHtml(device.label)}</div>
+      ${renderDeviceBadge(device)}
+      <div class="meta device-time">${timestamp}</div>
       ${removeForm}
     </li>`;
 }
@@ -148,7 +148,7 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
   const body = `
     <div class="page-header">
       <div>
-        <h1>Wear OS Capture Setup</h1>
+        <h1>Setup</h1>
         <p class="subtitle">Manage your integrations and linked Wear OS watches.</p>
       </div>
     </div>
@@ -187,10 +187,10 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
         </div>
         <form method="post" action="/setup/devices/link" class="stack-form">
           <input type="hidden" name="csrf_token" value="${escapeHtml(model.csrfToken)}" />
-          <label class="field">
-            <span>Pairing code</span>
-            <input type="text" name="code" class="code-input" placeholder="ABCD-2345" maxlength="9" autocapitalize="characters" autocomplete="off" required />
-          </label>
+          <fieldset class="field">
+            <legend>Pairing code</legend>
+            <input type="text" name="code" class="code-input" data-pairing-code aria-label="Pairing code" placeholder="ABCD-2345" maxlength="9" autocapitalize="characters" autocomplete="off" spellcheck="false" required />
+          </fieldset>
           <label class="field">
             <span>Watch name (optional)</span>
             <input type="text" name="label" placeholder="Galaxy Watch Ultra" maxlength="64" />
@@ -200,6 +200,7 @@ export function renderSetupViewHtml(model: SetupPageViewModel): string {
       </section>
     </div>
     ${renderDevicesCard(model.devices, model.csrfToken)}
+    <script>${PAIRING_INPUT_SCRIPT}</script>
   `;
 
   return renderPageShell({

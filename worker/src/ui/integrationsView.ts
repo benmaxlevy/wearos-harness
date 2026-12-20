@@ -337,7 +337,6 @@ export function renderIntegrationsListHtml(input: {
           <div class="integration-card-main">
             <div class="integration-title-row">
               <a href="/setup/integrations/${encodedId}" class="integration-title">${escapeHtml(conn.name)}</a>
-              ${renderIntegrationStatusBadge(conn.status)}
             </div>
             <div class="integration-meta-row">
               <span class="mono">${escapeHtml(conn.endpointHost)}</span>
@@ -347,6 +346,7 @@ export function renderIntegrationsListHtml(input: {
             </div>
             ${errorLine}
           </div>
+          ${renderIntegrationStatusBadge(conn.status)}
           <div class="integration-actions">
             ${reconnectLink}
             <a href="/setup/integrations/${encodedId}/tools" class="btn btn-ghost btn-sm">Tools</a>
@@ -1514,7 +1514,6 @@ export function renderOAuthProfilesListHtml(input: {
           <div class="profile-card-main">
             <div class="profile-title-row">
               <a href="/setup/integrations/profiles/${encodedId}" class="integration-title">${escapeHtml(profile.name)}</a>
-              <span class="badge ${profile.hasClientSecret ? "badge-ok" : "badge-muted"}">${profile.hasClientSecret ? "Secret saved" : "No secret"}</span>
             </div>
             <div class="integration-meta-row">
               <span class="mono">${escapeHtml(profile.issuer)}</span>
@@ -1522,6 +1521,7 @@ export function renderOAuthProfilesListHtml(input: {
               <span>${escapeHtml(usageLabel)}</span>
             </div>
           </div>
+          <span class="badge ${profile.hasClientSecret ? "badge-ok" : "badge-muted"}">${profile.hasClientSecret ? "Secret saved" : "No secret"}</span>
           <div class="profile-actions">
             <a href="/setup/integrations/profiles/${encodedId}" class="btn btn-secondary btn-sm">Edit</a>
             <details class="confirm-remove">
