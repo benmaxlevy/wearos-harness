@@ -1283,4 +1283,21 @@ export const SHARED_STYLES = `
       justify-content: flex-start;
     }
   }
+
+  .memory-search { display: flex; gap: 12px; align-items: end; margin-bottom: 16px; }
+  .memory-search .field { flex: 1; min-width: 0; }
+  .memory-tags { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .memory-filters { margin-bottom: 20px; }
+  .memory-tag-selected { border-color: var(--link); color: var(--link); }
+  .memory-list { display: grid; gap: 12px; }
+  .memory-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .memory-heading h2 { margin: 0; }
+  .memory-content { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+  .memory-meta { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0; }
+  .memory-meta dt { color: var(--text-muted); }
+  .memory-meta dd { margin: 0; overflow-wrap: anywhere; }
+  @media (max-width: 520px) {
+    .memory-search { align-items: stretch; flex-direction: column; }
+    .memory-heading { align-items: start; flex-direction: column; }
+  }
 `;

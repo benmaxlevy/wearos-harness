@@ -12,3 +12,10 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
 ENROLLMENT_MODE = "open"
 ALLOWED_GOOGLE_SUBS = ""
+
+[[vectorize]]
+binding = "MEMORY_VECTORS"
+index_name = "wearos-harness-memories"
+
+[triggers]
+crons = ["* * * * *"]

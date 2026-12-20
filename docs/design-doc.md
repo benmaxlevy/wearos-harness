@@ -196,7 +196,7 @@ Google adapter server-side elicitation returns the same structure with `source: 
 #### Conversational Undo
 One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0008`)
+### 3.5 D1 Schema (`migrations/0001`–`0010`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -209,6 +209,8 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
 | `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, `search_nonreplayable`, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
 | `0008_gemini_token_usage.sql` | Nullable `prompt_tokens` columns on `capture_state` and `conversation_turns` for input token counts |
+| `0009_memories.sql` | `memories`, `memory_tags`, `memory_fts`, `memory_mutation_replay`, `memory_index_work` |
+| `0010_memory_index_leases.sql` | Per-memory index processing leases and submitted mutation tracking |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -316,7 +318,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 
 ### 7.1 Local D1, Key Configuration & Worker Startup
 1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
-2. Apply migrations `0001`–`0008` locally (or add `--remote` for deployed D1):
+2. Apply migrations `0001`–`0010` locally (or add `--remote` for deployed D1):
    ```bash
    cd worker
    npx wrangler d1 migrations apply wearos-harness --local
@@ -342,8 +344,8 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 > **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
 1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
-2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0008` schema.
-3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0008` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0010` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0010` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
 4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
 ### 7.5 Pending Manual Live Checks
@@ -354,3 +356,16 @@ Automated local suites are 100% mocked. Perform and record these separately when
 * **Deployed Worker egress protection:** Confirm private/internal destination blocking and DNS-rebinding behavior on the live Cloudflare Workers runtime.
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
 * **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.
+
+### Memory indexing and rollout
+
+Memories and their tags are canonical in D1. The memory migrations add keyword search, mutation replay, durable index work and index leases. `MEMORY_VECTORS` binds a Vectorize index with 768 dimensions and cosine distance. The configured minute cron processes pending work, retries failures with backoff, and confirms provider processing before clearing work. Search falls back to keyword results when vector retrieval is unavailable. Apply all D1 migrations before deploying the Worker and cron; configure the index and the Gemini API secret in each target environment.
+
+For recovery after recreating the same-model index, back up D1 and enqueue current versions without overwriting existing pending work:
+
+```sql
+INSERT OR IGNORE INTO memory_index_work(user_id, memory_id, version, operation, next_attempt_at)
+SELECT user_id, memory_id, version, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories;
+```
+
+Run this through `wrangler d1 execute` against the intended local or remote database. Monitor `memory_index_work` until it drains. A new embedding model requires a separate compatible index and a full reindex before cutover. Live Gemini/Vectorize checks and physical-watch save, recall, edit, delete and reply checks are separate opt-in verification; mocked tests cannot establish provider or device interoperability.

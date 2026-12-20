@@ -108,7 +108,7 @@ export function renderHistoryDetailHtml(input: {
         : "";
 
       return `
-        <article class="card turn-card">
+        <article class="card turn-card" id="capture-${escapeHtml(turn.client_capture_id)}">
           <div class="turn-meta">
             <span>Turn ${index + 1}</span>
             ${formatTimestampHtml(turn.created_at)}

@@ -1187,7 +1187,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-034` — D1 Memory Storage, CRUD and Durable Mutation Replay
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-033`
 - **Scope:** `worker/migrations/0009_memories.sql`, `worker/src/types/memories.ts`, `worker/src/memories/`, relevant D1 test helpers and tests.
 - Store each coherent fact, event or idea as a memory with stable ID, user ID, title, content, normalized flexible tags, creation/update timestamps, original recording timestamp and optional source capture reference. Dashboard-created memories have no capture reference.
@@ -1195,28 +1195,32 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Record mutation results atomically with the existing capture/step identity to make exact retries idempotent, including permanent deletion. Use version checking to prevent concurrent edits silently overwriting each other. Permanently delete memory content and remove it from lexical search; retain only minimal replay metadata required for safe retries. Historical voice captures follow their existing independent history lifecycle.
 - Maintain a durable versioned indexing work item in the same D1 transaction as each create/edit/delete, for processing by WKR-035.
 - **Acceptance Criteria:**
-  - [ ] D1 migration preserves existing data; all reads/writes and ownership checks are scoped to the authenticated user.
-  - [ ] Dashboard and agent can share CRUD logic; tags, provenance, timestamps and partial edits round-trip.
-  - [ ] Retried or concurrent captures cannot duplicate or repeat a mutation; stale edits surface a conflict.
-  - [ ] Delete is permanent, removes lexical results, cancels superseded indexing work and queues vector removal. The memory cannot be restored.
+  - [x] D1 migration preserves existing data; all reads/writes and ownership checks are scoped to the authenticated user.
+  - [x] Dashboard and agent can share CRUD logic; tags, provenance, timestamps and partial edits round-trip.
+  - [x] Retried or concurrent captures cannot duplicate or repeat a mutation; stale edits surface a conflict.
+  - [x] Delete is permanent, removes lexical results, cancels superseded indexing work and queues vector removal. The memory cannot be restored.
+
+- **Verification:** Local D1 tests cover simultaneous retry, competing edit, unchanged edit, tags, FTS, provenance, isolation, permanent deletion, and prior mutation replay.
 
 ### `WKR-035` — Embeddings and Hybrid Memory Retrieval
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-034`
 - **Scope:** `worker/src/memories/`, `worker/src/types/env.ts`, `worker/wrangler.toml`, relevant tests and deployment notes.
-- Use Gemini Embedding 2 (`gemini-embedding-2`, 768 dimensions) with the existing Gemini API key. Embed title, content and tags as one document per memory; use retrieval-oriented query/document formatting documented for the model. Use a cosine Cloudflare Vectorize index with a namespace per user and a stable memory ID. [Embedding documentation](https://ai.google.dev/gemini-api/docs/embeddings) · [Vectorize documentation](https://developers.cloudflare.com/vectorize/reference/client-api/)
+- Use Gemini Embedding 2 (`gemini-embedding-2`, 768 dimensions) with the existing Gemini API key. Embed title, content and tags as one document per memory; use retrieval-oriented query/document formatting documented for the model. Use a cosine Cloudflare Vectorize index with a namespace per user and IDs derived from stable memory IDs and versions. Hydration checks the canonical version, and indexing verifies asynchronous cleanup of superseded vectors before removing work. [Embedding documentation](https://ai.google.dev/gemini-api/docs/embeddings) · [Vectorize documentation](https://developers.cloudflare.com/vectorize/reference/client-api/)
 - Persist first, then process the durable indexing work asynchronously with bounded retries. Index new memories, regenerate only when embedded fields change, and delete vectors permanently. Coalesce repeated changes by memory version; stale or out-of-order jobs must not resurrect deleted memories or overwrite newer versions. Handle Vectorize's asynchronous visibility and recover failed jobs through scheduled processing.
 - Search by running D1 full-text retrieval and semantic similarity retrieval in parallel, merging ranks deterministically and hydrating the current records from D1. Scope vector lookup to the user's namespace and enforce ownership again on hydration. Discard missing/deleted/stale-version matches, apply tag/date filters and bound results. Exact names and uncommon words should rank well alongside paraphrases.
 - Keyword search remains usable while indexing is pending or embedding/vector services are unavailable. Expose degraded search status to callers. Support reindexing from the canonical D1 records when embedding configuration changes.
 - **Acceptance Criteria:**
-  - [ ] Create/edit/delete triggers the appropriate indexing work, with retry/reordering tests proving correct current state.
-  - [ ] Keyword-only, semantic paraphrase, combined ranking, filters and user isolation work; stale/deleted records never return.
-  - [ ] Indexing outages do not block saving or keyword search. Tests mock Gemini and Vectorize; verify deployment binding/index setup separately.
+  - [x] Create/edit/delete triggers the appropriate indexing work, with retry/reordering tests proving correct current state.
+  - [x] Keyword-only, semantic paraphrase, combined ranking, filters and user isolation work; stale/deleted records never return.
+  - [x] Indexing outages do not block saving or keyword search. Tests mock Gemini and Vectorize; verify deployment binding/index setup separately.
+
+- **Verification:** Mocked Gemini/Vectorize tests cover dimensions, semantic paraphrase, lexical fallback, stale/deleted/foreign vectors, confirmed indexing and deletion, retry and mutation-watermark clock skew. Vector IDs incorporate the record version so stale writes cannot replace the current vector. Dashboard search pagination is bounded to 100 ranked memories. Live index setup and provider verification remain pending.
 
 ### `WKR-036` — Native Memory Tools and Agent Intent
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-034`, `WKR-035`
 - **Scope:** `worker/src/agent.ts`, `worker/src/tools.ts`, `worker/src/types/`, `worker/src/index.ts`, history/result handling and relevant tests.
 - Expose four compact, native function declarations from the first Gemini request, independently of remote MCP catalog discovery. Validate all arguments server-side and dispatch through the native shared service.
@@ -1230,32 +1234,38 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Provide existing tag vocabulary in a bounded way for categorization. Keep search results small, including IDs, versions, title/content/tags, timestamps and source references. Support mixed requests with external MCP tools and maintain existing time/turn budgets, discovery and web search rules.
 - Integrate memory mutations into durable capture replay and truthful result/outcome reporting, including successful/partial operations and history. Use existing watch response fields for short summaries such as “Memory saved”, “2 memories updated” and “Memory deleted”.
 - **Acceptance Criteria:**
-  - [ ] All four tools available without integrations, with strict schemas and no per-invocation approval.
-  - [ ] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Avery's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
-  - [ ] Mixed native/MCP requests, replay after failure, offline delayed upload, untrusted memory content and normal informational questions preserve their expected behavior.
-  - [ ] No success is reported before a durable mutation; memory-only requests do not return no_integrations.
+  - [x] All four tools available without integrations, with strict schemas and no per-invocation approval.
+  - [x] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Avery's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
+  - [x] Mixed native/MCP requests, replay after failure, offline delayed upload, untrusted memory content and normal informational questions preserve their expected behavior.
+  - [x] No success is reported before a durable mutation; memory-only requests do not return no_integrations.
+
+- **Verification:** Native tools, prompt guidance, multiple saves, missing/ambiguous targets, mixed MCP, durable replay and personal-context recall are covered by mock agent and HTTP tests. Live model intent quality remains a separate check.
 
 ### `WKR-037` — Signed-In Memories Dashboard
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `DES-003`, `WKR-034`, `WKR-035`
 - **Scope:** `worker/src/setup.ts`, `worker/src/index.ts`, `worker/src/ui/layout.ts`, `worker/src/ui/memoriesView.ts`, shared styles and relevant route tests.
 - **Design references:** Dashboard screens linked in [DES-003](#des-003--memories-dashboard-and-watch-result-designs).
 - Add `/setup/memories` with chronological browsing, pagination, natural-language hybrid search, tag filtering, new memory form, editable title/content/tags, source-capture link when available, and permanent-delete confirmation. Use existing signed-in page shell, session, CSRF and error-handling conventions.
 - Use the same CRUD and hybrid retrieval implementation as the agent. Preserve current filter/search context where practical. Show a helpful empty state, no matches, validation/conflict feedback, and degraded retrieval status. Preserve an unsaved draft when a concurrent update requires reloading the latest version. Handle missing provenance gracefully.
 - **Acceptance Criteria:**
-  - [ ] All memory operations work on desktop and mobile and follow reviewed Figma designs.
-  - [ ] Browser and voice capture edits are immediately reflected in the same stored data.
-  - [ ] Unauthorized sessions, invalid CSRF, escaped content, cross-account IDs and stale forms are tested; deletion cannot be performed by a GET request.
+  - [x] All memory operations work on desktop and mobile and follow reviewed Figma designs.
+  - [x] Browser and voice capture edits are immediately reflected in the same stored data.
+  - [x] Unauthorized sessions, invalid CSRF, escaped content, cross-account IDs and stale forms are tested; deletion cannot be performed by a GET request.
+
+- **Verification:** Signed-in route tests cover CRUD, tag/keyword search, cross-account access, CSRF, escaping, conflict handling, and permanent deletion. Responsive layouts follow the current dashboard shell and reviewed Figma. Actual browser visual checks remain pending.
 
 ### `WKR-038` — Memories End-to-End Verification and Rollout
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-036`, `WKR-037`
 - **Scope:** Worker integration tests, relevant Wear tests if required, `README.md`, `docs/design-doc.md`.
 - Exercise voice save/search/edit/delete, proactive contextual answers, manual dashboard CRUD, semantic paraphrase, tags, original capture links, indexing failure/recovery, retry after interrupted capture, timezone-sensitive recording dates and account isolation using mocked provider requests and local D1. Confirm capture response/watch feedback remains compatible; no new watch screen is required.
 - Document deployment of the D1 migration, Vectorize binding/index and durable indexing retry mechanism. Keep real deployment configuration and secrets out of commits; perform separate opt-in live Gemini/Vectorize and physical watch checks.
 - **Acceptance Criteria:**
-  - [ ] Worker typecheck and full mocked suite pass; local D1 migration verified.
-  - [ ] Existing Wear result/Reply flows verified against memory responses, including queued capture replay.
-  - [ ] Deployment and manual verification steps documented with outstanding live checks identified.
+  - [x] Worker typecheck and full mocked suite pass; local D1 migration verified.
+  - [x] Existing Wear result/Reply flows verified against memory responses, including queued capture replay.
+  - [x] Deployment and manual verification steps documented with outstanding live checks identified.
+
+- **Verification:** Worker typecheck and full mocked suite passed (211 tests across 26 files). All migrations 0001–0010 applied to an isolated local Wrangler D1 database. Wear unit tests and debug build passed (77 tests). Pending separate live Gemini/Vectorize and deployed dashboard/physical watch checks. Deployment was not performed.

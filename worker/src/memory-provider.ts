@@ -1,0 +1,49 @@
+import type { Memory } from './types/memories';
+
+const MODEL = 'gemini-embedding-2';
+const DIMENSIONS = 768;
+
+/** Hash the user and memory IDs because Vectorize deletion is global by ID. */
+async function digest(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+}
+export async function memoryNamespace(userId: string): Promise<string> {
+  return await digest(JSON.stringify(userId));
+}
+export async function memoryVectorId(userId: string, memoryId: string, version: number): Promise<string> {
+  return await digest(JSON.stringify([userId, memoryId, version]));
+}
+
+async function embed(apiKey: string, text: string): Promise<number[]> {
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:embedContent`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(10000),
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify({ model: `models/${MODEL}`, content: { parts: [{ text }] }, outputDimensionality: DIMENSIONS }),
+  });
+  if (!response.ok) throw new Error(`Embedding request failed (${response.status})`);
+  const data = await response.json() as { embedding?: { values?: unknown } };
+  const values = data.embedding?.values;
+  if (!Array.isArray(values) || values.length !== DIMENSIONS || !values.every(v => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error('Invalid embedding response');
+  }
+  return values as number[];
+}
+export function embedMemoryQuery(apiKey: string, query: string): Promise<number[]> {
+  return embed(apiKey, `task: search result | query: ${query}`);
+}
+export function embedMemoryDocument(apiKey: string, memory: Pick<Memory, 'title' | 'content' | 'tags'>): Promise<number[]> {
+  return embed(apiKey, `title: ${memory.title || 'none'} | text: ${memory.content}\nTags: ${memory.tags.join(', ')}`);
+}
+export async function upsertMemoryVector(index: Vectorize, apiKey: string, memory: Memory): Promise<string> {
+  const values = await embedMemoryDocument(apiKey, memory);
+  return (await index.upsert([{ id: await memoryVectorId(memory.userId, memory.memoryId, memory.version), namespace: await memoryNamespace(memory.userId), values, metadata: { memoryId: memory.memoryId, version: memory.version } }])).mutationId;
+}
+export async function deleteMemoryVector(index: Vectorize, userId: string, memoryId: string, versions: number[]): Promise<string | null> {
+  return versions.length ? (await index.deleteByIds(await Promise.all(versions.map(version => memoryVectorId(userId, memoryId, version))))).mutationId : null;
+}
+export async function queryMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50): Promise<VectorizeMatches> {
+  const values = await embedMemoryQuery(apiKey, query);
+  return index.query(values, { namespace: await memoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
+}

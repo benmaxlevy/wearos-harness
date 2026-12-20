@@ -1,5 +1,6 @@
 export type Env = {
   DB: D1Database;
+  MEMORY_VECTORS?: Vectorize;
   GEMINI_MODEL: string;
   GEMINI_SEARCH_ENABLED?: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;

@@ -13,6 +13,12 @@ const MIGRATION_STATEMENTS = readdirSync(MIGRATIONS_DIR)
   );
 
 const RESET_TABLES = [
+  "memory_fts",
+  "memory_tags",
+  "memory_mutation_replay",
+  "memory_index_work",
+  "memory_index_leases",
+  "memories",
   "capture_journal_steps",
   "capture_state",
   "mcp_invocation_approvals",
