@@ -1,3 +1,5 @@
+export type AssistantMemorySource = 'manual' | 'import' | 'explicit' | 'auto';
+
 export type AssistantMemory = {
   userId: string;
   memoryId: string;
@@ -6,11 +8,13 @@ export type AssistantMemory = {
   createdAt: string;
   updatedAt: string;
   version: number;
+  source?: AssistantMemorySource;
 };
 
 export type AssistantMemoryInput = {
   content: string;
   core: boolean;
+  source?: AssistantMemorySource;
 };
 
 export type BackgroundMemoryExtractionInput = {

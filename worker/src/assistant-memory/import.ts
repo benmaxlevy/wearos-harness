@@ -1,6 +1,6 @@
 import { sha256Hex } from '../auth';
 import { primaryD1 } from '../db';
-import type { AssistantMemory } from '../types/assistant-memory';
+import type { AssistantMemory, AssistantMemorySource } from '../types/assistant-memory';
 import type {
   ImportCandidate,
   ImportResult,
@@ -52,6 +52,7 @@ type AssistantMemoryDbRow = {
   created_at: string;
   updated_at: string;
   version: number;
+  source: AssistantMemorySource | null;
 };
 
 type CanonicalFingerprintRow =
@@ -73,6 +74,7 @@ function mapMemoryRow(row: AssistantMemoryDbRow): AssistantMemory {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     version: row.version,
+    ...(row.source !== null && row.source !== undefined ? { source: row.source } : {}),
   };
 }
 
@@ -435,8 +437,8 @@ export async function confirmMemoryImport(
       statements.push(
         db
           .prepare(
-            `INSERT INTO assistant_memories (user_id, memory_id, content, is_core, created_at, updated_at, version)
-             SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (${claimClause})`,
+            `INSERT INTO assistant_memories (user_id, memory_id, content, is_core, created_at, updated_at, version, source)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (${claimClause})`,
           )
           .bind(
             userId,
@@ -446,6 +448,7 @@ export async function confirmMemoryImport(
             nowIso,
             nowIso,
             savedEntry.version,
+            'import',
             ...claimArgs,
           ),
       );

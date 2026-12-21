@@ -1,8 +1,13 @@
 import { primaryD1 } from "../db";
 import type { MemoryMutationIdentity, MemoryMutationResult } from "../types/memories";
 
-import type { AssistantMemory, AssistantMemoryInput } from "../types/assistant-memory";
-export type { AssistantMemory, AssistantMemoryInput } from "../types/assistant-memory";
+import type { AssistantMemory, AssistantMemoryInput, AssistantMemorySource } from "../types/assistant-memory";
+export type { AssistantMemory, AssistantMemoryInput, AssistantMemorySource } from "../types/assistant-memory";
+
+const ASSISTANT_MEMORY_SOURCES = new Set<AssistantMemorySource>(["manual", "import", "explicit", "auto"]);
+export function isAssistantMemorySource(value: unknown): value is AssistantMemorySource {
+  return typeof value === "string" && ASSISTANT_MEMORY_SOURCES.has(value as AssistantMemorySource);
+}
 
 // Estimate one token per three UTF-8 bytes, rounded up per record, plus four
 // tokens per record for separators and formatting. This is an estimate, not a
@@ -10,11 +15,12 @@ export type { AssistantMemory, AssistantMemoryInput } from "../types/assistant-m
 export const CORE_PROFILE_TOKEN_LIMIT = 500;
 type Row = {
   user_id: string; memory_id: string; content: string; is_core: number;
-  created_at: string; updated_at: string; version: number;
+  created_at: string; updated_at: string; version: number; source: AssistantMemorySource | null;
 };
 const map = (r: Row): AssistantMemory => ({
   userId: r.user_id, memoryId: r.memory_id, content: r.content, core: !!r.is_core,
   createdAt: r.created_at, updatedAt: r.updated_at, version: r.version,
+  ...(r.source !== null && r.source !== undefined ? { source: r.source } : {}),
 });
 export async function getAssistantMemory(db: D1Database, userId: string, id: string) {
   const row = await primaryD1(db).prepare("SELECT * FROM assistant_memories WHERE user_id=? AND memory_id=?").bind(userId, id).first<Row>();
@@ -47,9 +53,10 @@ function result(row: Replay, identity: MemoryMutationIdentity, op: Op, id: strin
 }
 function validate(input: AssistantMemoryInput): AssistantMemoryInput {
   if (typeof input.content !== "string" || typeof input.core !== "boolean") throw new Error("Invalid assistant memory");
+  if (input.source !== undefined && !isAssistantMemorySource(input.source)) throw new Error("Invalid assistant memory source");
   const content = input.content.trim();
   if (!content || content.length > 20000) throw new Error("Invalid assistant memory");
-  return { content, core: input.core };
+  return { content, core: input.core, ...(input.source !== undefined ? { source: input.source } : {}) };
 }
 async function mutate(db: D1Database, userId: string, id: string, op: Op, expected: number, input: AssistantMemoryInput | null, identity: MemoryMutationIdentity, now: string, unchanged = false): Promise<MemoryMutationResult> {
   if (!userId || !id || !identity.clientCaptureId || !identity.stepKey || !identity.fingerprint || !Number.isSafeInteger(expected) || expected < (op === "create" ? 0 : 1)) throw new Error("Invalid mutation identity");
@@ -82,9 +89,9 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   if (!unchanged) {
     if (op === "create" && data) {
       stmts.push(db.prepare(`INSERT INTO assistant_memories
-        (user_id,memory_id,content,is_core,created_at,updated_at,version)
-        SELECT ?,?,?,?,?,?,? WHERE EXISTS(${claim})`).bind(
-        userId, id, data.content, +data.core, now, now, version, ...args,
+        (user_id,memory_id,content,is_core,created_at,updated_at,version,source)
+        SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(${claim})`).bind(
+        userId, id, data.content, +data.core, now, now, version, data.source ?? null, ...args,
       ));
     } else if (op === "update" && data) {
       stmts.push(db.prepare(`UPDATE assistant_memories SET content=?,is_core=?,updated_at=?,version=?
@@ -117,7 +124,7 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   return result(row, identity, op, id, expected, token);
 }
 export function createAssistantMemory(db: D1Database, userId: string, id: string, input: AssistantMemoryInput, identity: MemoryMutationIdentity, now = new Date().toISOString()) { return mutate(db, userId, id, "create", 0, input, identity, now); }
-export async function updateAssistantMemory(db: D1Database, userId: string, id: string, expected: number, patch: Partial<AssistantMemoryInput>, identity: MemoryMutationIdentity, now = new Date().toISOString()) {
+export async function updateAssistantMemory(db: D1Database, userId: string, id: string, expected: number, patch: Partial<Pick<AssistantMemoryInput, "content" | "core">>, identity: MemoryMutationIdentity, now = new Date().toISOString()) {
   const old = await replay(db, userId, identity);
   if (old) return result(old, identity, "update", id, expected);
   const current = await getAssistantMemory(db, userId, id);

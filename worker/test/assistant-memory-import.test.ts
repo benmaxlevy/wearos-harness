@@ -78,8 +78,9 @@ describe('memory import', () => {
     memoryId: string,
     content: string,
     core = false,
+    source?: 'manual' | 'import' | 'explicit' | 'auto',
   ) =>
-    createAssistantMemory(db, userId, memoryId, { content, core }, {
+    createAssistantMemory(db, userId, memoryId, { content, core, ...(source ? { source } : {}) }, {
       clientCaptureId: crypto.randomUUID(),
       stepKey: 'seed',
       fingerprint: `fp-${memoryId}`,
@@ -123,6 +124,7 @@ describe('memory import', () => {
     const searchResult = await searchAssistantMemories(env, 'one', 'jasmine');
     expect(searchResult.memories).toHaveLength(1);
     expect(searchResult.memories[0]!.content).toBe('likes jasmine tea');
+    expect(searchResult.memories[0]!.source).toBe('import');
 
     const work = await db
       .prepare('SELECT * FROM assistant_memory_index_work WHERE user_id = ? AND memory_id = ?')
@@ -140,13 +142,15 @@ describe('memory import', () => {
   it('supports replacing an existing memory with version increment, FTS update, index work, and core token credit', async () => {
     // 1458 UTF-8 bytes => ceil(1458/3) + 4 = 490 core tokens.
     const longCore = 'a'.repeat(1458);
-    await seedMemory('one', 'mem-core', longCore, true);
-    await seedMemory('one', 'mem-tea', 'drinks green tea', false);
+    await seedMemory('one', 'mem-core', longCore, true, 'manual');
+    await seedMemory('one', 'mem-tea', 'drinks green tea', false, 'explicit');
 
     const review = await extract([
       { content: 'b'.repeat(1458), core: true },
       { content: 'drinks oolong tea', core: false },
     ]);
+    expect(review.existing.find((m) => m.memoryId === 'mem-core')?.source).toBe('manual');
+    expect(review.existing.find((m) => m.memoryId === 'mem-tea')?.source).toBe('explicit');
     const rows = toRows(review.candidates);
     rows[0]!.replace = { memoryId: 'mem-core', version: 1 };
     rows[1]!.replace = { memoryId: 'mem-tea', version: 1 };
@@ -157,9 +161,12 @@ describe('memory import', () => {
       { memoryId: 'mem-tea', version: 2 },
     ]);
 
+    const updatedCore = await getAssistantMemory(db, 'one', 'mem-core');
+    expect(updatedCore?.source).toBe('manual');
     const updatedTea = await getAssistantMemory(db, 'one', 'mem-tea');
     expect(updatedTea?.version).toBe(2);
     expect(updatedTea?.content).toBe('drinks oolong tea');
+    expect(updatedTea?.source).toBe('explicit');
     expect(await searchAssistantMemoryKeywords(db, 'one', 'green')).toHaveLength(0);
     expect(await searchAssistantMemoryKeywords(db, 'one', 'oolong')).toHaveLength(1);
 

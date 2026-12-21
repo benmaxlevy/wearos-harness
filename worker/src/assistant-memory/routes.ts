@@ -2,11 +2,12 @@ import { Hono, type Context } from 'hono';
 import { sha256Hex, timingSafeEqual } from '../auth';
 import { primaryD1 } from '../db';
 import { applySecurityHeaders, buildSessionNav, clearCookie, readCsrfToken, readFormFields, renderErrorHtml, resolveSession, SESSION_COOKIE } from '../setup';
+import type { AssistantMemorySource } from '../types/assistant-memory';
 import type { ImportRow } from '../types/assistant-memory-import';
 import type { AppVariables, Env } from '../types/env';
 import { escapeHtml as e, formatTimestampHtml, renderPageShell, type PageNavContext } from '../ui/layout';
 import { CORE_PROFILE_TOKEN_LIMIT, createAssistantMemory, deleteAssistantMemory, getAssistantMemory, updateAssistantMemory } from './repository';
-import { form, deletion } from '../ui/assistantMemoryView';
+import { form, deletion, renderMemorySourceBadge } from '../ui/assistantMemoryView';
 import { processAssistantMemoryIndexWork } from './indexing';
 import { searchAssistantMemories } from './search';
 import { extractMemoryImport, loadMemoryImport, confirmMemoryImport } from './import';
@@ -69,16 +70,17 @@ assistantMemoryRoutes.get('/', async (c) => {
     const db = primaryD1(a.db), user = a.session.user_id;
     const usedTokens = await coreUsage(a.db, user);
     const result = q ? await searchAssistantMemories(c.env, user, q, 100) : null;
-    const rows = result ? { results: result.memories.slice((page - 1) * 20, page * 20 + 1).map(m => ({ memory_id: m.memoryId, content: m.content, is_core: Number(m.core), updated_at: m.updatedAt, version: m.version })) } : await db.prepare('SELECT memory_id,content,is_core,updated_at,version FROM assistant_memories WHERE user_id=? ORDER BY created_at DESC,memory_id DESC LIMIT 21 OFFSET ?').bind(user, (page - 1) * 20).all<{
+    const rows = result ? { results: result.memories.slice((page - 1) * 20, page * 20 + 1).map(m => ({ memory_id: m.memoryId, content: m.content, is_core: Number(m.core), updated_at: m.updatedAt, version: m.version, source: m.source ?? null })) } : await db.prepare('SELECT memory_id,content,is_core,updated_at,version,source FROM assistant_memories WHERE user_id=? ORDER BY created_at DESC,memory_id DESC LIMIT 21 OFFSET ?').bind(user, (page - 1) * 20).all<{
       memory_id: string;
       content: string;
       is_core: number;
       updated_at: string;
       version: number;
+      source: AssistantMemorySource | null;
     }>();
     const url = (p: number) => `${base}?${new URLSearchParams({ q, page: String(p) })}`;
-    const items = rows.results.slice(0, 20).map(m => `<article class="card card-stack memory-card"><p class="memory-content">${e(m.content)}</p><form method="post" action="${path(m.memory_id)}/pin" class="inline-form"><input type="hidden" name="csrf_token" value="${e(a.nav.csrfToken)}"><input type="hidden" name="version" value="${m.version}"><input type="hidden" name="request_id" value="${crypto.randomUUID()}"><input type="hidden" name="core" value="${m.is_core ? '0' : '1'}"><button class="btn btn-ghost btn-sm">${m.is_core ? 'Pinned to core · Unpin' : 'Pin to core'}</button></form><p class="muted">Updated ${formatTimestampHtml(m.updated_at)}</p><a href="${path(m.memory_id)}">View details / Edit</a></article>`).join('');
-    return c.html(renderPageShell({ title: 'Memory · Wear OS Capture', nav: a.nav, body: `<div class="assistant-memory-page"><div class="page-header"><div><h1>Memory</h1><p class="subtitle">Pinned core facts enter assistant context automatically. Core capacity: ~${CORE_PROFILE_TOKEN_LIMIT} tokens.</p></div></div><form method="get" action="${base}" class="card assistant-memory-search"><div class="assistant-memory-search-row"><label class="field"><input aria-label="Search facts in your own words" name="q" type="search" maxlength="500" placeholder="Search facts in your own words" value="${e(q)}"></label><button class="btn btn-secondary">Search</button></div><p>Core profile: ~${usedTokens} of ~${CORE_PROFILE_TOKEN_LIMIT} tokens used</p></form><div class="assistant-memory-actions"><a class="btn btn-primary" href="${base}/new">+ Add fact</a><a class="btn btn-secondary" href="${base}/import">Import memories</a></div>${result?.degraded ? '<p class="notice notice-warn">Semantic search is temporarily unavailable. Showing keyword matches.</p>' : ''}${result && result.memories.length === 100 ? '<p class="muted">Showing up to 100 matching facts. Refine your search for more.</p>' : ''}<div class="memory-list">${items || `<section class="card card-stack"><h2>${q ? 'No matching memories' : 'No memories yet'}</h2><p>${q ? 'Try a different search.' : 'Add a fact here or ask your assistant to remember it.'}</p></section>`}</div><div class="pagination pagination-split"><span>Page ${page}</span>${page > 1 ? `<a href="${e(url(page - 1))}">← Previous</a>` : ''}${rows.results.length > 20 ? `<a href="${e(url(page + 1))}">Next →</a>` : ''}</div></div>` }));
+    const items = rows.results.slice(0, 20).map(m => `<article class="card card-stack memory-card"><p class="memory-content">${e(m.content)}</p><form method="post" action="${path(m.memory_id)}/pin" class="inline-form"><input type="hidden" name="csrf_token" value="${e(a.nav.csrfToken)}"><input type="hidden" name="version" value="${m.version}"><input type="hidden" name="request_id" value="${crypto.randomUUID()}"><input type="hidden" name="core" value="${m.is_core ? '0' : '1'}"><button class="btn btn-ghost btn-sm">${m.is_core ? 'Pinned to core · Unpin' : 'Pin to core'}</button></form><div class="assistant-memory-card-footer"><p class="muted">Updated ${formatTimestampHtml(m.updated_at)}</p>${renderMemorySourceBadge(m.source)}</div><a href="${path(m.memory_id)}">View details / Edit</a></article>`).join('');
+    return c.html(renderPageShell({ title: 'Memory · Wear OS Capture', nav: a.nav, body: `<div class="assistant-memory-page"><div class="page-header"><div><h1>Memory</h1><p class="subtitle">Pinned core facts enter assistant context automatically. Core capacity: ~${CORE_PROFILE_TOKEN_LIMIT} tokens.</p></div></div><form method="get" action="${base}" class="card assistant-memory-search"><div class="assistant-memory-search-row"><label class="field"><input aria-label="Search facts in your own words" name="q" type="search" maxlength="500" placeholder="Search facts in your own words" value="${e(q)}"></label><button class="btn btn-secondary">Search</button></div><p>Core profile: ~${usedTokens} of ~${CORE_PROFILE_TOKEN_LIMIT} tokens used</p></form><div class="assistant-memory-actions"><a class="btn btn-primary" href="${base}/new">+ Add fact</a><a class="btn btn-secondary" href="${base}/import">Import memories</a></div>${result?.degraded ? '<p class="notice notice-warn">Semantic search is temporarily unavailable. Showing keyword matches.</p>' : ''}${result && result.memories.length === 100 ? '<p class="muted">Showing up to 100 matching facts. Refine your search for more.</p>' : ''}<div class="memory-list">${items || `<section class="card card-stack"><h2>${q ? 'No matching memories' : 'No memories yet'}</h2><p>${q ? 'Try a different search.' : 'Add a fact here, ask your assistant to remember it, or share facts in conversations—they are saved automatically in the background.'}</p></section>`}</div><div class="pagination pagination-split"><span>Page ${page}</span>${page > 1 ? `<a href="${e(url(page - 1))}">← Previous</a>` : ''}${rows.results.length > 20 ? `<a href="${e(url(page + 1))}">Next →</a>` : ''}</div></div>` }));
   }
   catch {
     return renderErrorHtml(c, 503, 'Memory is unavailable. Please try again.', a.nav);
@@ -227,7 +229,7 @@ assistantMemoryRoutes.post('/new', async (c) => {
   if((f.request_id && !/^[a-f0-9-]{36}$/i.test(f.request_id)) || (f.core !== undefined && f.core !== '1')) return renderErrorHtml(c, 400, 'Invalid form fields.', a.nav);
   const draft = { content: f.content ?? '', core: f.core === '1' };
   try {
-    await createAssistantMemory(a.db, a.session.user_id, (/^[a-f0-9-]{36}$/i.test(f.request_id ?? '') ? f.request_id! : crypto.randomUUID()), draft, await identity(f));
+    await createAssistantMemory(a.db, a.session.user_id, (/^[a-f0-9-]{36}$/i.test(f.request_id ?? '') ? f.request_id! : crypto.randomUUID()), { ...draft, source: 'manual' }, await identity(f));
     return c.redirect(base, 303);
   }
   catch(err) {

@@ -11,7 +11,7 @@ it('isolates vector domains and falls back to lexical results', async () => {
   const {db,dispose} = await createMockD1();
   try {
     await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('u','u','2026','2026')").run();
-    await db.prepare("INSERT INTO assistant_memories VALUES ('u','id','green tea',0,'2026','2026',1)").run();
+    await db.prepare("INSERT INTO assistant_memories(user_id,memory_id,content,is_core,created_at,updated_at,version) VALUES ('u','id','green tea',0,'2026','2026',1)").run();
     await db.prepare("INSERT INTO assistant_memory_fts(user_id,memory_id,content) VALUES('u','id','green tea')").run();
     const result = await searchAssistantMemories({DB:db} as Env,'u','green');
     expect(result.degraded).toBe(true);
@@ -27,7 +27,7 @@ it('rejects stale, deleted, foreign and wrong-type vector matches', async () => 
   const {vi} = await import('vitest');
   try {
     for (const user of ['u','v']) await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES(?,?,?,?)").bind(user,user,'2026','2026').run();
-    for (const [user,id,version] of [['u','valid',1],['u','stale',2],['v','foreign',1]] as const) await db.prepare('INSERT INTO assistant_memories VALUES(?,?,?,?,?,?,?)').bind(user,id,'content',0,'2026','2026',version).run();
+    for (const [user,id,version] of [['u','valid',1],['u','stale',2],['v','foreign',1]] as const) await db.prepare('INSERT INTO assistant_memories(user_id,memory_id,content,is_core,created_at,updated_at,version) VALUES(?,?,?,?,?,?,?)').bind(user,id,'content',0,'2026','2026',version).run();
     const match = async (user:string,id:string,version:number,type='assistant-memory') => ({id:await assistantMemoryVectorId(user,id,version),score:1,metadata:{memoryId:id,version,type}});
     const matches = await Promise.all([match('u','valid',1),match('u','stale',1),match('u','deleted',1),match('v','foreign',1),match('u','valid',1,'note')]);
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({embedding:{values:Array(768).fill(0.1)}}))));
@@ -47,7 +47,7 @@ it('retries failures and processes a newer version and deletion after submission
   const due = async () => { await db.prepare("UPDATE assistant_memory_index_work SET next_attempt_at='2000'").run(); };
   try {
     await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('u','u','2026','2026')").run();
-    await db.prepare("INSERT INTO assistant_memories VALUES('u','id','tea',0,'2026','2026',1)").run();
+    await db.prepare("INSERT INTO assistant_memories(user_id,memory_id,content,is_core,created_at,updated_at,version) VALUES('u','id','tea',0,'2026','2026',1)").run();
     await db.prepare("INSERT INTO assistant_memory_index_work(user_id,memory_id,version,operation,next_attempt_at) VALUES('u','id',1,'upsert','2000')").run();
     vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => new Response(JSON.stringify({embedding:{values:Array(768).fill(0.1)}}))));
     await processAssistantMemoryIndexWork(env);

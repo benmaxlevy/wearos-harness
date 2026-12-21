@@ -206,6 +206,7 @@ export async function runBackgroundMemoryExtraction(
           stepKey,
           'remember',
           { content: candidate.content, core: false },
+          { source: 'auto' },
         );
         if (dispatched.response.success === true && dispatched.response.changed === true) {
           savedCount++;

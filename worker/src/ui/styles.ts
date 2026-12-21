@@ -151,13 +151,19 @@ export const SHARED_STYLES = `
   .assistant-memory-search-row .field { flex: 1; min-width: 0; }
   .assistant-memory-search p { margin: 0; color: #abc6e4; font-size: 0.85rem; }
   .assistant-memory-page .memory-card > .memory-content { font-weight: 600; }
+  .assistant-memory-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .assistant-memory-card-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+  .memory-source-badge { font-size: 0.76rem; white-space: nowrap; }
   .assistant-memory-page .subtitle { margin: 0; }
   .assistant-memory-form, .assistant-memory-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
   .assistant-memory-form > .card { width: 100%; }
   .assistant-memory-actions .btn { width: 220px; max-width: 100%; }
   .assistant-memory-warning { color: #efb4b4; }
   .assistant-memory-delete { color: var(--danger, #efb4b4); }
-  @media (max-width: 680px) { .assistant-memory-page { margin-inline: 8px; } }
+  @media (max-width: 680px) {
+    .assistant-memory-page { margin-inline: 8px; }
+    .assistant-memory-card-footer { justify-content: flex-start; }
+  }
 
   /* Main layout */
   .container {

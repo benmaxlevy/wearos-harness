@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createMockD1 } from './helpers/mockD1';
-import { dispatchAssistantMemory as dispatch } from '../src/assistant-memory/tools';
+import { ASSISTANT_MEMORY_TOOLS, dispatchAssistantMemory as dispatch } from '../src/assistant-memory/tools';
+import { getAssistantMemory } from '../src/assistant-memory/repository';
 import type { Env } from '../src/types/env';
 
 describe('native assistant memory tools',()=>{
@@ -29,5 +30,23 @@ describe('native assistant memory tools',()=>{
   const removed=await call('delete','forget',{memory_id:memory.memoryId,version:2},'tool-1-0');
   expect(removed.action?.op).toBe('delete');
   expect(await call('delete','forget',{memory_id:memory.memoryId,version:2},'tool-1-0')).toEqual(removed);
+ });
+ it('never exposes source in Gemini schema, defaults explicit, supports internal source, and preserves on update',async()=>{
+  const rememberTool=ASSISTANT_MEMORY_TOOLS.find(t=>t.name==='remember')!;
+  expect(rememberTool.parameters.properties).not.toHaveProperty('source');
+  await expect(call('bad-source','remember',{content:'Nope',source:'manual'})).rejects.toThrow('Invalid memory arguments');
+
+  const explicit=await call('explicit-cap','remember',{content:'User likes dark roast espresso',core:false});
+  const explicitId=explicit.response.memory_id as string;
+  expect((await getAssistantMemory(env.DB,'user',explicitId))?.source).toBe('explicit');
+
+  const auto=await dispatch(env,'user','auto-cap','bg-memory-0','remember',{content:'User bikes to work on Tuesdays',core:false},{source:'auto'});
+  const autoId=auto.response.memory_id as string;
+  expect((await getAssistantMemory(env.DB,'user',autoId))?.source).toBe('auto');
+
+  await call('preserve-src','recall',{query:'bikes to work'});
+  const updated=await call('preserve-src','remember',{memory_id:autoId,version:1,content:'User bikes to work on Wednesdays'},'tool-1-0');
+  expect(updated.action?.op).toBe('update');
+  expect((await getAssistantMemory(env.DB,'user',autoId))?.source).toBe('auto');
  });
 });

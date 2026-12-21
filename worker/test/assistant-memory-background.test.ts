@@ -130,6 +130,7 @@ describe('runBackgroundMemoryExtraction', () => {
     const memories = await listAssistantMemories(db, 'alice');
     expect(memories).toHaveLength(2);
     expect(memories.every((m) => m.core === false)).toBe(true);
+    expect(memories.every((m) => m.source === 'auto')).toBe(true);
     expect(memories.map((m) => m.content).sort()).toEqual([
       'User has a sister named Maya who lives in Seattle.',
       'User prefers oat milk lattes.',

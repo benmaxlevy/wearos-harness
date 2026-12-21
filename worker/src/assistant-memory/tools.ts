@@ -1,6 +1,7 @@
 import type { GeminiFunctionDeclaration } from '../types/gemini';
 import { primaryD1 } from '../db';
 import type { Env } from '../types/env';
+import type { AssistantMemorySource } from '../types/assistant-memory';
 import type { CaptureAction } from '../types/capture';
 import { searchAssistantMemories } from './search';
 import { createAssistantMemory, updateAssistantMemory, deleteAssistantMemory, getAssistantMemory } from './repository';
@@ -13,7 +14,7 @@ export const ASSISTANT_MEMORY_TOOLS: GeminiFunctionDeclaration[] = [
   { name: 'forget', description: 'Permanently delete an identified personal memory.', parameters: { type: 'OBJECT', properties: { memory_id: text, version: { type: 'INTEGER' } }, required: ['memory_id', 'version'] } },
 ];
 export const isAssistantMemoryTool = (name: string) => ['remember', 'recall', 'forget'].includes(name);
-export async function dispatchAssistantMemory(env: Env, userId: string, captureId: string, stepKey: string, name: string, args: Record<string, unknown>): Promise<{ response: Record<string, unknown>; action?: CaptureAction }> {
+export async function dispatchAssistantMemory(env: Env, userId: string, captureId: string, stepKey: string, name: string, args: Record<string, unknown>, options?: { source?: AssistantMemorySource }): Promise<{ response: Record<string, unknown>; action?: CaptureAction }> {
   const allowed: Record<string, string[]> = { remember: ['content', 'core', 'distinct', 'memory_id', 'version'], recall: ['query'], forget: ['memory_id', 'version'] };
   if (!allowed[name] || Object.keys(args).some(k => !allowed[name]!.includes(k))) throw new Error('Invalid memory arguments');
   const str = (key: string, required = false, max = 20000) => { const v = args[key]; if (v === undefined && !required) return undefined; if (typeof v !== 'string' || !v.trim() || v.length > max) throw new Error('Invalid memory arguments'); return v.trim(); };
@@ -61,6 +62,6 @@ export async function dispatchAssistantMemory(env: Env, userId: string, captureI
   if (plan.op === 'ambiguous') return { response: { success: false, status: 'ambiguous_target', message: 'Clarify which memory to update or whether to save a new memory.' } };
   if (plan.op === 'duplicate') return { response: { success: true, changed: false, memory_id: plan.id, version: plan.version, ...(args.core === true ? { message: 'Memory already exists; recall it and update its core flag if it needs to be pinned.' } : {}) } };
   const identity = { clientCaptureId: captureId, stepKey, fingerprint };
-  const result = plan.op === 'create' ? await createAssistantMemory(env.DB, userId, plan.id, { content: content!, core: args.core === true }, identity) : plan.op === 'update' ? await updateAssistantMemory(env.DB, userId, plan.id, plan.version, { content: content!, ...(args.core === undefined ? {} : { core: args.core as boolean }) }, identity) : await deleteAssistantMemory(env.DB, userId, plan.id, plan.version, identity);
+  const result = plan.op === 'create' ? await createAssistantMemory(env.DB, userId, plan.id, { content: content!, core: args.core === true, source: options?.source ?? 'explicit' }, identity) : plan.op === 'update' ? await updateAssistantMemory(env.DB, userId, plan.id, plan.version, { content: content!, ...(args.core === undefined ? {} : { core: args.core as boolean }) }, identity) : await deleteAssistantMemory(env.DB, userId, plan.id, plan.version, identity);
   return { response: { success: true, changed: result.changed, memory_id: result.memoryId, version: result.version }, ...(result.changed ? { action: { domain: 'assistant-memory' as const, op: plan.op, title: 'Memory', external_id: result.memoryId, detail: plan.detail ?? '', reversible: false } } : {}) };
 }

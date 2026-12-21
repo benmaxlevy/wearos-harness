@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0013 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0014 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -346,6 +346,7 @@ it("applies migrations 0001 through 0013 in order with expected tables, indexes,
     "0011_assistant_memories.sql",
     "0012_assistant_memory_plans.sql",
     "0013_assistant_memory_import.sql",
+    "0014_assistant_memory_source.sql",
   ]);
 
   const tableRows = await db
@@ -409,7 +410,7 @@ it("applies migrations 0001 through 0013 in order with expected tables, indexes,
   const memoryColumns = await db.prepare("PRAGMA table_info(assistant_memories)")
     .all<{ name: string; type: string; notnull: number }>();
   expect(memoryColumns.results.map((column) => column.name)).toEqual([
-    "user_id", "memory_id", "content", "is_core", "created_at", "updated_at", "version",
+    "user_id", "memory_id", "content", "is_core", "created_at", "updated_at", "version", "source",
   ]);
   const noteColumns = await db.prepare("PRAGMA table_info(memories)").all<{ name: string }>();
   expect(noteColumns.results.map((column) => column.name)).toEqual(expect.arrayContaining([
