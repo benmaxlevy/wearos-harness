@@ -42,6 +42,7 @@ function historyTurn(r: TurnRow & { response_json?: string | null }): HistoryTur
     ...(typeof response.remaining_count === "number" && Number.isFinite(response.remaining_count) ? { remaining_count: response.remaining_count } : {}),
     ...(r.search_used === null ? {} : { search_used: !!r.search_used }),
     ...(r.search_source_count === null ? {} : { search_source_count: r.search_source_count }),
+    ...(typeof response.memory_recall_count === "number" && Number.isSafeInteger(response.memory_recall_count) && response.memory_recall_count > 0 ? { memory_recall_count: response.memory_recall_count } : {}),
   };
 }
 async function resolve(db:D1Database,userId:string,id:string) { return primaryD1(db).prepare(`SELECT c.conversation_id FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.user_id=? AND c.deleted_at IS NULL`).bind(userId,id,userId).first<{conversation_id:string}>(); }

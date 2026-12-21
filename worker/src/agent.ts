@@ -61,6 +61,7 @@ export async function runCaptureAgent(
 ): Promise<AgentResult> {
   const mcpActions: DynamicMcpExecutionSummary[] = [];
   const actions: CaptureAction[] = [];
+  const recalledMemoryIds = new Set<string>();
   const vocabulary = await listMemoryTags(env.DB, userId);
   const coreProfile = await getCoreProfile(env.DB, userId);
   const transcript = input.kind === "text" ? input.transcript : "";
@@ -96,6 +97,7 @@ export async function runCaptureAgent(
     transcript: text,
     actions,
     ...(mcpActions.length ? { mcpActions } : {}),
+    ...(recalledMemoryIds.size ? { memory_recall_count: recalledMemoryIds.size } : {}),
     ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
     display_summary: formatDisplaySummary(summary),
     display_subtitle: formatDisplaySubtitle(subtitle),
@@ -496,6 +498,19 @@ export async function runCaptureAgent(
         const stepKey = `tool-${executionTurns - 1}-${index}`;
         if (isAssistantMemoryTool(command.name)) {
           const dispatched = await dispatchAssistantMemory(env, userId, fallbackCaptureId, stepKey, command.name, command.args);
+          if (command.name === "recall" && Array.isArray(dispatched.response.memories)) {
+            for (const memory of dispatched.response.memories) {
+              if (
+                memory &&
+                typeof memory === "object" &&
+                "memoryId" in memory &&
+                typeof memory.memoryId === "string" &&
+                memory.memoryId.trim()
+              ) {
+                recalledMemoryIds.add(memory.memoryId);
+              }
+            }
+          }
           if (dispatched.action) actions.push(dispatched.action);
           values.push(dispatched.response);
           continue;

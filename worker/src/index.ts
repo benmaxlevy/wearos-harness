@@ -618,6 +618,7 @@ app.post("/v1/capture", async (c) => {
             ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}),
           }
         : {}),
+      ...(result.memory_recall_count ? { memory_recall_count: result.memory_recall_count } : {}),
       ...(failure && {
         error: failure.error,
         ...(failure.message ? { message: failure.message } : {}),

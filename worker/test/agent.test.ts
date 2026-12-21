@@ -174,7 +174,79 @@ describe("assistant memory capture operations", () => {
     const {geminiBodies}=createRoutingFetch([reply(call("remember",{content:"Avery loves black tea"})),reply({text:JSON.stringify({status:"ambiguous_target",transcript:"change",display_summary:"Which memory?",display_subtitle:""})})]);
     const result=await runCaptureAgent(env,userId,{...input,clientCaptureId:`ambiguous-capture-${seq}`});
     expect(result.actions).toHaveLength(0);
+    expect(result.memory_recall_count).toBeUndefined();
     expect(JSON.stringify(geminiBodies[1])).toContain("ambiguous_target");
+  });
+
+  it("counts distinct recalled memory IDs across calls and ignores mutations and core profile", async () => {
+    const {createAssistantMemory} = await import("../src/assistant-memory/repository");
+    await createAssistantMemory(db,userId,`core-${seq}`,{content:"User prefers decaf espresso",core:true},{clientCaptureId:`seed-core-${seq}`,stepKey:"seed",fingerprint:"seed"});
+    await createAssistantMemory(db,userId,`tea-1-${seq}`,{content:"Avery loves green tea",core:false},{clientCaptureId:`seed-tea1-${seq}`,stepKey:"seed",fingerprint:"seed"});
+    await createAssistantMemory(db,userId,`tea-2-${seq}`,{content:"Sam enjoys jasmine tea",core:false},{clientCaptureId:`seed-tea2-${seq}`,stepKey:"seed",fingerprint:"seed"});
+    await createAssistantMemory(db,userId,`coffee-1-${seq}`,{content:"Jordan drinks black coffee",core:false},{clientCaptureId:`seed-coffee-${seq}`,stepKey:"seed",fingerprint:"seed"});
+    const done=reply({text:JSON.stringify({status:"ok",transcript:"drinks",answer:"Avery likes green tea, Sam likes jasmine tea, Jordan drinks coffee.",display_summary:"Done",display_subtitle:""})});
+
+    // No recall call (even with core profile + remember mutation) -> omitted
+    createRoutingFetch([reply(call("remember",{content:"Pat likes sparkling water"})),done]);
+    const noRecall=await runCaptureAgent(env,userId,{...input,clientCaptureId:`no-recall-${seq}`});
+    expect(noRecall.memory_recall_count).toBeUndefined();
+
+    // Recall returning 0 memories -> omitted
+    createRoutingFetch([reply(call("recall",{query:"kumquat"})),done]);
+    const emptyRecall=await runCaptureAgent(env,userId,{...input,clientCaptureId:`empty-recall-${seq}`});
+    expect(emptyRecall.memory_recall_count).toBeUndefined();
+
+    // Single recall returning 2 memories -> memory_recall_count: 2
+    createRoutingFetch([reply(call("recall",{query:"tea"})),done]);
+    const singleRecall=await runCaptureAgent(env,userId,{...input,clientCaptureId:`single-recall-${seq}`});
+    expect(singleRecall.memory_recall_count).toBe(2);
+
+    // Multiple recall calls with overlapping memoryId + remember mutation + forget -> deduplicated to 3
+    createRoutingFetch([
+      reply(call("recall",{query:"tea"})),
+      reply(call("recall",{query:"Avery"})),
+      reply(call("recall",{query:"coffee"})),
+      reply(call("remember",{content:"Taylor likes oolong",distinct:true})),
+      reply(call("forget",{memory_id:`coffee-1-${seq}`,version:1})),
+      done,
+    ]);
+    const multiRecall=await runCaptureAgent(env,userId,{...input,clientCaptureId:`multi-recall-${seq}`});
+    expect(multiRecall.memory_recall_count).toBe(3);
+  });
+
+  it("preserves memory_recall_count alongside web search and on partial failure", async () => {
+    const {createAssistantMemory} = await import("../src/assistant-memory/repository");
+    await createAssistantMemory(db,userId,`search-tea-${seq}`,{content:"Avery loves matcha tea",core:false},{clientCaptureId:`seed-st-${seq}`,stepKey:"seed",fingerprint:"seed"});
+    await createAssistantMemory(db,userId,`search-tea2-${seq}`,{content:"Sam loves chamomile tea",core:false},{clientCaptureId:`seed-st2-${seq}`,stepKey:"seed",fingerprint:"seed"});
+
+    // Recall + grounded web search together -> both counts present
+    createRoutingFetch([
+      reply(call("recall",{query:"tea"})),
+      new Response(JSON.stringify({
+        candidates: [{
+          content: { role: "model", parts: [{ text: JSON.stringify({ status: "ok", transcript: "tea info", answer: "Tea info.", display_summary: "Tea", display_subtitle: "" }) }] },
+          groundingMetadata: {
+            webSearchQueries: ["tea benefits"],
+            searchEntryPoint: { renderedContent: "<div>suggestions</div>" },
+            groundingChunks: [{ web: { uri: "https://example.com/1" } }, { web: { uri: "https://example.com/2" } }],
+          },
+        }],
+      })),
+    ]);
+    const withSearch=await runCaptureAgent({...env,GEMINI_SEARCH_ENABLED:"true"},userId,{...input,clientCaptureId:`recall-search-${seq}`});
+    expect(withSearch.memory_recall_count).toBe(2);
+    expect(withSearch.search_used).toBe(true);
+    expect(withSearch.search_source_count).toBe(2);
+
+    // Partial failure after recall + mutation -> memory_recall_count still returned
+    createRoutingFetch([
+      reply(call("recall",{query:"tea"})),
+      reply(call("remember",{content:"Chris prefers rooibos",distinct:true})),
+      new Response("quota",{status:429}),
+    ]);
+    const partial=await runCaptureAgent(env,userId,{...input,clientCaptureId:`recall-partial-${seq}`});
+    expect(partial.failure).toMatchObject({status:429});
+    expect(partial.memory_recall_count).toBe(2);
   });
 });
 

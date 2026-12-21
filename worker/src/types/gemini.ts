@@ -51,6 +51,7 @@ export type AgentFinalSummary = {
   search_used?: boolean;
   search_source_count?: number;
   search_suggestions_html?: string;
+  memory_recall_count?: number;
 };
 export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }
