@@ -60,6 +60,8 @@ data class McpActionDto(
     val truncated: Boolean,
 )
 
+data class NotificationMemory(val id: String, val content: String, val version: Long)
+
 data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
 data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null)
 data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
@@ -194,6 +196,25 @@ class WorkerApiClient(
         } catch (_: IOException) { HistoryResult.Unavailable }
     }
 
+    suspend fun getMemoryNotification(deviceToken: String, eventId: String): HistoryResult<List<NotificationMemory>> = withContext(Dispatchers.IO) {
+        val url = "$normalizedBaseUrl/v1/memory-notifications".toHttpUrl().newBuilder().addPathSegment(eventId).build()
+        historyRequest(deviceToken, url.toString()) { json ->
+            val rows = json.getJSONArray("memories")
+            (0 until rows.length()).map { i -> rows.getJSONObject(i).let { NotificationMemory(it.getString("memory_id"), it.getString("content"), it.getLong("version")) } }
+        }
+    }
+
+    suspend fun forgetNotificationMemory(deviceToken: String, eventId: String, memoryId: String, version: Long, mutationId: String): HistoryResult<Unit> = withContext(Dispatchers.IO) {
+        val url = "$normalizedBaseUrl/v1/memory-notifications".toHttpUrl().newBuilder().addPathSegment(eventId).addPathSegment("memories").addPathSegment(memoryId).build()
+        val body = JSONObject().put("version", version).put("mutation_id", mutationId).toString().toRequestBody("application/json".toMediaType())
+        val request = Request.Builder().url(url).header("Authorization", "Bearer $deviceToken").delete(body).build()
+        try {
+            httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build().newCall(request).execute().use { response ->
+                when (response.code) { 204 -> HistoryResult.Success(Unit); 401 -> HistoryResult.Unauthorized; 404, 409, 410 -> HistoryResult.NotFound; else -> HistoryResult.Unavailable }
+            }
+        } catch (_: IOException) { HistoryResult.Unavailable }
+    }
+
     suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url("$normalizedBaseUrl/health").get().build()
@@ -244,7 +265,7 @@ class WorkerApiClient(
                     200 -> try { HistoryResult.Success(parse(JSONObject(response.body?.string().orEmpty()))) }
                            catch (_: JSONException) { HistoryResult.Unavailable }
                     401 -> HistoryResult.Unauthorized
-                    404 -> HistoryResult.NotFound
+                    404, 410 -> HistoryResult.NotFound
                     else -> HistoryResult.Unavailable
                 }
             }

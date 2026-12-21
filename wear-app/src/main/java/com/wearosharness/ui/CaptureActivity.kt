@@ -124,6 +124,7 @@ class CaptureActivity : ComponentActivity() {
     private var elapsedJob: Job? = null
     private var activeFrameChannel: Channel<Pair<Long, ShortArray>>? = null
     private lateinit var settingsStore: SettingsStore
+    private var memoryReview by mutableStateOf<Pair<String, String>?>(null)
     private var currentSettings = com.wearosharness.settings.AppSettings()
 
     private val requestMicPermission = registerForActivityResult(
@@ -143,6 +144,7 @@ class CaptureActivity : ComponentActivity() {
 
         settingsStore = SettingsStore(applicationContext)
         currentSettings = settingsStore.current
+        openMemoryReview(intent)
         com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
         val endpoint = RuntimeEndpointFactory(applicationContext).forSettings(currentSettings)
         val credentialStore = endpoint.credentialStore
@@ -172,7 +174,7 @@ class CaptureActivity : ComponentActivity() {
             autoStartPairingOnUnauthorized = true,
         )
 
-        val startRecordingOnCreate = !intent.getBooleanExtra(EXTRA_SKIP_AUTO_RECORD, false) && currentSettings.autoRecordOnLaunch && isHomeButtonLaunchIntent(
+        val startRecordingOnCreate = memoryReview == null && !intent.getBooleanExtra(EXTRA_SKIP_AUTO_RECORD, false) && currentSettings.autoRecordOnLaunch && isHomeButtonLaunchIntent(
             action = intent?.action,
             categories = intent?.categories,
             flags = intent?.flags ?: 0,
@@ -226,7 +228,10 @@ class CaptureActivity : ComponentActivity() {
                 LaunchedEffect(state) {
                     if (state !is CaptureState.Ready && state !is CaptureState.LinkRequired) settingsOpen = false
                 }
-                CaptureScreenContent(
+                val review = memoryReview
+                if (review != null && state !is CaptureState.Recording) {
+                    MemoryReviewScreen(review.first, review.second) { memoryReview = null }
+                } else CaptureScreenContent(
                     state = state,
                     onRequestNewCode = { controller.startPairingInBackground() },
                     onStartRecording = { startOrRequestMicPermission() },
@@ -292,16 +297,30 @@ class CaptureActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
+        com.wearosharness.push.cancelObsoleteMemoryNotifications(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == com.wearosharness.push.ACTION_REVIEW) {
+            openMemoryReview(intent)
+            return
+        }
         if (!isHomeButtonLaunchIntent(intent.action, intent.categories, intent.flags)) return
         when {
             controller.shouldStopRecordingOnRelaunch() -> stopAndSubmitRecording()
             controller.shouldStartRecordingOnHomeLaunch() && currentSettings.autoRecordOnLaunch -> startOrRequestMicPermission(fresh = true)
         }
+    }
+
+    private fun openMemoryReview(intent: Intent?) {
+        if (intent?.action != com.wearosharness.push.ACTION_REVIEW) return
+        memoryReview = null
+        val event = intent.getStringExtra(com.wearosharness.push.EXTRA_EVENT) ?: return
+        val generation = intent.getStringExtra(com.wearosharness.push.EXTRA_GENERATION) ?: return
+        val parsed = com.wearosharness.push.parseMemoryPush(mapOf("type" to "memory_notification", "event_id" to event, "generation" to generation)) ?: return
+        if (com.wearosharness.push.activeGeneration(applicationContext) == parsed.generation) memoryReview = parsed.eventId to parsed.generation
     }
 
     override fun onDestroy() {

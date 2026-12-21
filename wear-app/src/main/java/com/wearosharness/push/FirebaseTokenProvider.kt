@@ -34,6 +34,9 @@ object FirebaseTokenProvider {
 
 /** Called by FCM when a token changes; reconciliation will consume this signal. */
 class PushMessagingService : FirebaseMessagingService() {
+    override fun onMessageReceived(message: com.google.firebase.messaging.RemoteMessage) {
+        MemoryPushReceiver.receive(applicationContext, message.data)
+    }
     override fun onNewToken(token: String) {
         PushRegistrationWorker.invalidate(applicationContext)
     }
