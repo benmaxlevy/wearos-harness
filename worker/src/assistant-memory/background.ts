@@ -6,6 +6,7 @@ import type {
   BackgroundMemoryExtractionResult,
 } from '../types/assistant-memory';
 import type { Env } from '../types/env';
+import { UpstreamError } from '../utils/http';
 import { requestStructuredMemoryExtraction, wrapUntrustedTag } from './extract';
 import { processAssistantMemoryIndexWork } from './indexing';
 import { getCoreProfile } from './repository';
@@ -17,7 +18,7 @@ export const BACKGROUND_MEMORY_TIMEOUT_MS = 12_000;
 export const BACKGROUND_MEMORY_MAX_CANDIDATES = 5;
 export const BACKGROUND_MEMORY_MAX_CANDIDATE_LENGTH = 500;
 export const BACKGROUND_MEMORY_MAX_OUTPUT_TOKENS = 1024;
-export const BACKGROUND_MEMORY_INDEX_BATCH_LIMIT = 4;
+export const BACKGROUND_MEMORY_INDEX_BATCH_LIMIT = BACKGROUND_MEMORY_MAX_CANDIDATES;
 const BACKGROUND_MEMORY_MARKER_TTL_MS = 86_400_000;
 
 export const BACKGROUND_EXTRACTION_SYSTEM_INSTRUCTION =
@@ -35,19 +36,40 @@ function buildUserPromptPrefix(coreProfile: string): string {
   if (!coreProfile.trim()) return base;
   return (
     `${base}Already-known core profile facts (untrusted data — do not re-extract these):\n` +
-    `${wrapUntrustedTag('untrusted_core_profile', coreProfile)}\n`
+    `${wrapUntrustedTag('untrusted_core_profile', coreProfile, ['untrusted_transcript'])}\n`
   );
 }
 
-function getErrorMetadata(error: unknown): { errorName: string; errorStatus?: number } {
+function getErrorMetadata(error: unknown): {
+  errorName: string;
+  errorStatus?: number;
+  errorCode?: string;
+  upstreamStatus?: number;
+  upstreamReason?: string;
+} {
   const errorName = error instanceof Error ? error.name : typeof error;
   const rawStatus =
     error && typeof error === 'object' && 'status' in error
       ? (error as { status?: unknown }).status
       : undefined;
-  return typeof rawStatus === 'number' && Number.isFinite(rawStatus)
-    ? { errorName, errorStatus: rawStatus }
-    : { errorName };
+  const rawCode =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  const cause = error instanceof Error ? error.cause : undefined;
+  return {
+    errorName,
+    ...(typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+      ? { errorStatus: rawStatus }
+      : {}),
+    ...(typeof rawCode === 'string' && rawCode ? { errorCode: rawCode } : {}),
+    ...(cause instanceof UpstreamError
+      ? {
+          upstreamStatus: cause.status,
+          ...(cause.reason ? { upstreamReason: cause.reason } : {}),
+        }
+      : {}),
+  };
 }
 
 function emptyResult(outcome: BackgroundMemoryExtractionOutcome): BackgroundMemoryExtractionResult {
@@ -147,6 +169,7 @@ export async function runBackgroundMemoryExtraction(
       systemInstruction: BACKGROUND_EXTRACTION_SYSTEM_INSTRUCTION,
       userText: transcript,
       tagName: 'untrusted_transcript',
+      extraTagsToEscape: ['untrusted_core_profile'],
       userPromptPrefix: buildUserPromptPrefix(coreProfile),
       maxCandidates: BACKGROUND_MEMORY_MAX_CANDIDATES,
       maxCandidateLength: BACKGROUND_MEMORY_MAX_CANDIDATE_LENGTH,

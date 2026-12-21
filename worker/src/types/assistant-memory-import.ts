@@ -47,7 +47,7 @@ export type GeminiExtractionResponse = {
   candidates?: {
     finishReason?: string;
     content?: {
-      parts?: { text?: string }[];
+      parts?: { text?: string; thought?: boolean }[];
     };
   }[];
   usageMetadata?: {
@@ -70,6 +70,7 @@ export type StructuredMemoryExtractionOptions = ExtractionParseOptions & {
   systemInstruction: string;
   userText: string;
   tagName: string;
+  extraTagsToEscape?: string[];
   userPromptPrefix?: string;
   maxOutputTokens?: number;
   timeoutMs?: number;

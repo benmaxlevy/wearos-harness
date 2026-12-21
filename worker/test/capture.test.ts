@@ -937,4 +937,85 @@ it("triggers background memory extraction only for eligible ok captures and neve
   } finally {
     env.DB = originalDb;
   }
+
+  // Follow-up whose conversation was deleted mid-flight (404 context_not_found) skips extraction.
+  const rootDelId = "550e8400-e29b-41d4-a716-446655440530";
+  const followDelId = "550e8400-e29b-41d4-a716-446655440531";
+  const followDelWithActionId = "550e8400-e29b-41d4-a716-446655440532";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok",
+    transcript: "Root question",
+    actions: [],
+    display_summary: "Answer",
+    display_subtitle: "",
+    answer: "Root answer",
+  });
+  expect((await sendWithCtx({ ...body, client_capture_id: rootDelId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(5);
+
+  vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
+    await deleteConversation(db, "alice", rootDelId, new Date().toISOString());
+    return {
+      status: "ok",
+      transcript: "Follow up after delete",
+      actions: [],
+      display_summary: "Answer",
+      display_subtitle: "",
+      answer: "Should return 404",
+    };
+  });
+  const deleted404 = await sendWithCtx({
+    ...body,
+    client_capture_id: followDelId,
+    previous_client_capture_id: rootDelId,
+    transcript: "Follow up after delete",
+  });
+  expect(deleted404.status).toBe(404);
+  expect(await deleted404.json()).toMatchObject({ error: "context_not_found" });
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(5);
+
+  // Follow-up with mcp_actions whose conversation was deleted mid-flight sets threadDeleted and skips extraction.
+  const rootDelActionId = "550e8400-e29b-41d4-a716-446655440533";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok",
+    transcript: "Root question 2",
+    actions: [],
+    display_summary: "Answer",
+    display_subtitle: "",
+    answer: "Root answer 2",
+  });
+  expect((await sendWithCtx({ ...body, client_capture_id: rootDelActionId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(6);
+
+  vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
+    await deleteConversation(db, "alice", rootDelActionId, new Date().toISOString());
+    return {
+      status: "ok",
+      transcript: "Follow up with action after delete",
+      actions: [],
+      mcpActions: [
+        {
+          invocationId: "inv-del-1",
+          connectionId: "conn-1",
+          connectionName: "Remote",
+          toolName: "write",
+          isReadOnly: false,
+          isError: false,
+          summary: "Write confirmed",
+          truncated: false,
+          undoAvailable: false,
+        },
+      ],
+      display_summary: "Done",
+      display_subtitle: "",
+    };
+  });
+  const deletedWithAction = await sendWithCtx({
+    ...body,
+    client_capture_id: followDelWithActionId,
+    previous_client_capture_id: rootDelActionId,
+    transcript: "Follow up with action after delete",
+  });
+  expect(deletedWithAction.status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(6);
 });

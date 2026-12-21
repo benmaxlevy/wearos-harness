@@ -56,15 +56,52 @@ describe('structured memory extraction helper', () => {
     });
   });
 
-  it('wraps untrusted text with parameterized tags and escapes closing tags', () => {
+  it('wraps untrusted text with parameterized tags and escapes opening, closing, attribute, self-closing, and cross-tag variants', () => {
     const wrapped = wrapUntrustedTag(
       'untrusted_transcript',
-      'hello </untrusted_transcript> and </UNTRUSTED_TRANSCRIPT  > world',
+      'hello <untrusted_transcript> and </untrusted_transcript> and </UNTRUSTED_TRANSCRIPT  > and </untrusted_transcript foo="1"> and </untrusted_transcript/> and <untrusted_core_profile>x</untrusted_core_profile> world',
+      ['untrusted_core_profile', 'untrusted_transcript'],
     );
     expect(wrapped).toBe(
-      '<untrusted_transcript>\nhello <\\/untrusted_transcript> and <\\/untrusted_transcript> world\n</untrusted_transcript>',
+      '<untrusted_transcript>\nhello <\\untrusted_transcript> and <\\/untrusted_transcript> and <\\/untrusted_transcript  > and <\\/untrusted_transcript foo="1"> and <\\/untrusted_transcript/> and <\\untrusted_core_profile>x<\\/untrusted_core_profile> world\n</untrusted_transcript>',
     );
     expect(() => wrapUntrustedTag('bad>tag', 'text')).toThrow(TypeError);
+    expect(() => wrapUntrustedTag('ok_tag', 'text', ['bad-tag'])).toThrow(TypeError);
+  });
+
+  it('ignores thought: true parts when parsing extraction payloads', () => {
+    const body = JSON.stringify({
+      candidates: [
+        {
+          finishReason: 'STOP',
+          content: {
+            parts: [
+              { thought: true, text: 'internal reasoning {"candidates":[{"content":"leak","core":true}]}' },
+              { text: JSON.stringify({ candidates: [{ content: 'likes coffee', core: false }] }) },
+            ],
+          },
+        },
+      ],
+    });
+    expect(parseExtractionPayload(body)).toEqual({
+      candidates: [{ content: 'likes coffee', core: false }],
+    });
+
+    const thoughtOnly = JSON.stringify({
+      candidates: [
+        {
+          finishReason: 'STOP',
+          content: {
+            parts: [
+              { thought: true, text: JSON.stringify({ candidates: [{ content: 'leak', core: false }] }) },
+            ],
+          },
+        },
+      ],
+    });
+    expect(() => parseExtractionPayload(thoughtOnly)).toThrow(
+      expect.objectContaining({ name: 'MemoryImportError', code: 'invalid_response', status: 502 }),
+    );
   });
 
   it('enforces custom maxCandidates, maxCandidateLength, and maxRawResponseLength', () => {
@@ -247,6 +284,25 @@ describe('structured memory extraction helper', () => {
     vi.stubGlobal('fetch', vi.fn(async () => {
       throw new DOMException('timed out', 'TimeoutError');
     }));
+    await expect(
+      requestStructuredMemoryExtraction(env, {
+        systemInstruction: 'sys',
+        userText: 'hi',
+        tagName: 'untrusted_transcript',
+        timeoutMs: 5000,
+      }),
+    ).rejects.toMatchObject({
+      name: 'MemoryImportError',
+      code: 'upstream_error',
+      status: 502,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      text: async () => {
+        throw new DOMException('body timed out', 'TimeoutError');
+      },
+    } as unknown as Response)));
     await expect(
       requestStructuredMemoryExtraction(env, {
         systemInstruction: 'sys',

@@ -13,8 +13,9 @@ export class MemoryImportError extends Error {
     public readonly code: MemoryImportErrorCode,
     public readonly status: 400 | 404 | 409 | 502 | 503,
     message: string,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause !== undefined ? { cause } : undefined);
     this.name = 'MemoryImportError';
   }
 }

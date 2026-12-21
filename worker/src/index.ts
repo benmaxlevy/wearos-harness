@@ -531,24 +531,6 @@ app.post("/v1/capture", async (c) => {
         try { c.executionCtx.waitUntil(Promise.all(jobs)); } catch { /* local app.request */ }
       }
     }
-    if (
-      !(result instanceof McpApprovalRequired) &&
-      result.status === "ok" &&
-      result.failure === undefined &&
-      result.transcript.trim().length > 0 &&
-      !result.actions.some((action) => action.domain === "assistant-memory")
-    ) {
-      try {
-        c.executionCtx.waitUntil(
-          runBackgroundMemoryExtraction(c.env, {
-            userId,
-            clientCaptureId: client_capture_id,
-            transcript: result.transcript,
-            expiresAt: nextExpiry(),
-          }),
-        );
-      } catch { /* local app.request */ }
-    }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
@@ -705,6 +687,24 @@ app.post("/v1/capture", async (c) => {
         responseStatus: failure ? failureStatus(failure.error) : 200,
         expiresAt: nextExpiry(),
       });
+    }
+    if (
+      !threadDeleted &&
+      result.status === "ok" &&
+      result.failure === undefined &&
+      result.transcript.trim().length > 0 &&
+      !result.actions.some((action) => action.domain === "assistant-memory")
+    ) {
+      try {
+        c.executionCtx.waitUntil(
+          runBackgroundMemoryExtraction(c.env, {
+            userId,
+            clientCaptureId: client_capture_id,
+            transcript: result.transcript,
+            expiresAt: nextExpiry(),
+          }),
+        );
+      } catch { /* local app.request */ }
     }
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {

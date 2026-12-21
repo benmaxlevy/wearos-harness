@@ -47,12 +47,28 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function wrapUntrustedTag(tagName: string, text: string): string {
-  if (!/^[a-z][a-z0-9_]*$/i.test(tagName)) {
-    throw new TypeError(`Invalid untrusted input tag name: ${tagName}`);
+export function wrapUntrustedTag(
+  tagName: string,
+  text: string,
+  extraTagsToEscape: string[] = [],
+): string {
+  const seen = new Set<string>();
+  const tagsToEscape: string[] = [];
+  for (const name of [tagName, ...extraTagsToEscape]) {
+    if (!/^[a-z][a-z0-9_]*$/i.test(name)) {
+      throw new TypeError(`Invalid untrusted input tag name: ${name}`);
+    }
+    const key = name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      tagsToEscape.push(name);
+    }
   }
-  const closingTagPattern = new RegExp(`</\\s*${escapeRegExp(tagName)}\\s*>`, 'gi');
-  const safeText = text.replace(closingTagPattern, `<\\/${tagName}>`);
+  let safeText = text;
+  for (const name of tagsToEscape) {
+    const tagPattern = new RegExp(`<(/?)\\s*${escapeRegExp(name)}(?=[\\s/>])`, 'gi');
+    safeText = safeText.replace(tagPattern, (_match, slash: string) => `<\\${slash}${name}`);
+  }
   return `<${tagName}>\n${safeText}\n</${tagName}>`;
 }
 
@@ -83,7 +99,13 @@ export function parseExtractionPayload(
   const firstCandidate = Array.isArray(typedBody.candidates) ? typedBody.candidates[0] : undefined;
   const parts = firstCandidate?.content?.parts;
   const rawJson = Array.isArray(parts)
-    ? parts.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('')
+    ? parts
+        .filter(
+          (part): part is { text: string; thought?: boolean } =>
+            Boolean(part && !part.thought && typeof part.text === 'string'),
+        )
+        .map((part) => part.text)
+        .join('')
     : undefined;
 
   if (
@@ -160,9 +182,9 @@ export async function requestStructuredMemoryExtraction(
   const userPromptPrefix = options.userPromptPrefix ?? DEFAULT_USER_PROMPT_PREFIX;
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`;
 
-  let response: Response;
+  let rawBody: string;
   try {
-    response = await checkedFetch(
+    const response = await checkedFetch(
       endpoint,
       {
         method: 'POST',
@@ -178,7 +200,11 @@ export async function requestStructuredMemoryExtraction(
           contents: [
             {
               role: 'user',
-              parts: [{ text: `${userPromptPrefix}${wrapUntrustedTag(options.tagName, options.userText)}` }],
+              parts: [
+                {
+                  text: `${userPromptPrefix}${wrapUntrustedTag(options.tagName, options.userText, options.extraTagsToEscape)}`,
+                },
+              ],
             },
           ],
           generationConfig: {
@@ -191,18 +217,23 @@ export async function requestStructuredMemoryExtraction(
       },
       'gemini',
     );
+    rawBody = await response.text();
   } catch (err) {
-    if (err instanceof UpstreamError) {
+    const errName =
+      err && typeof err === 'object' && 'name' in err
+        ? (err as { name?: unknown }).name
+        : undefined;
+    if (err instanceof UpstreamError || errName === 'TimeoutError' || errName === 'AbortError') {
       throw new MemoryImportError(
         'upstream_error',
         502,
         'Memory extraction is temporarily unavailable. Please try again.',
+        err,
       );
     }
     throw err;
   }
 
-  const rawBody = await response.text();
   return parseExtractionPayload(rawBody, {
     maxCandidates: options.maxCandidates,
     maxCandidateLength: options.maxCandidateLength,
