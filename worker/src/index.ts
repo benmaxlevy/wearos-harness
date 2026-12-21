@@ -1,3 +1,5 @@
+import { memoryRoutes } from "./memories/routes";
+import { processMemoryIndexWork } from "./memories/indexing";
 import { historyRoutes } from "./history-routes";
 import { getHistoryContext, getSavedHistoryResponse, isDeletedHistoryCapture, saveHistoryTurn } from "./history";
 import { Hono, type Context } from "hono";
@@ -240,6 +242,7 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
+app.route("/setup/memories", memoryRoutes);
 app.get("/setup/history", handleHistoryList);
 app.get("/setup/history/:conversation_id", handleHistoryDetail);
 app.get("/setup/history/:conversation_id/delete", handleHistoryDeleteConfirm);
@@ -510,6 +513,10 @@ app.post("/v1/capture", async (c) => {
       }
     };
     const result = await run();
+    if (!(result instanceof McpApprovalRequired) && result.actions.length && c.env.MEMORY_VECTORS) {
+      // Durable work is already committed; scheduled processing backs up this immediate attempt.
+      try { c.executionCtx.waitUntil(processMemoryIndexWork(c.env, 4)); } catch { /* local app.request */ }
+    }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
@@ -532,7 +539,7 @@ app.post("/v1/capture", async (c) => {
       return c.json(
         approvalResponse(result.failure, {
           capture_id: saved.capture_id,
-          actions: [],
+          actions: result.actions,
           ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
           undo_available: "unavailable",
         }),
@@ -553,7 +560,7 @@ app.post("/v1/capture", async (c) => {
       });
     }
     const confirmedActionCount =
-      result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0;
+      (result.mcpActions?.filter((action) => !action.isReadOnly && !action.isError).length ?? 0) + result.actions.length;
     const unknownOutcome = failure?.error === "write_outcome_unknown";
     const failedIntegration = result.mcpActions?.some((action) => action.isError) ?? false;
     const outcome = unknownOutcome
@@ -579,14 +586,14 @@ app.post("/v1/capture", async (c) => {
     const awaitingAuthorization = failure?.error === "connection_authorization_required";
     const shouldSave =
       !awaitingAuthorization &&
-      (!!result.answer || !!durable || !!result.mcpActions?.length);
+      (!!result.answer || !!durable || !!result.mcpActions?.length || !!result.actions.length);
     const conversationId = shouldSave ? (durable?.conversation_id ?? client_capture_id) : undefined;
     const persistedResponse: CaptureResponse = {
       capture_id: saved.capture_id,
       client_capture_id,
       ...(conversationId ? { conversation_id: conversationId } : {}),
       transcript: result.transcript,
-      actions: [],
+      actions: result.actions,
       ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
       undo_available: "unavailable",
       confirmed_action_count: confirmedActionCount,
@@ -625,7 +632,7 @@ app.post("/v1/capture", async (c) => {
         clientCaptureId: client_capture_id,
         blockJson: JSON.stringify({
           capture_id: saved.capture_id,
-          actions: [],
+          actions: result.actions,
           ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
         }),
         expiresAt: nextExpiry(),
@@ -642,14 +649,14 @@ app.post("/v1/capture", async (c) => {
         question: result.transcript,
         answer: result.answer,
         createdAt: new Date().toISOString(),
-        actions: [],
+        actions: result.actions,
         searchUsed: result.search_used,
         searchSourceCount: result.search_source_count,
         fingerprint,
         responseJson: JSON.stringify(persistedResponse),
       });
       if (durable && !storedId) {
-        if (!result.mcpActions?.length) {
+        if (!result.mcpActions?.length && !result.actions.length) {
           return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
         }
         delete response.conversation_id;
@@ -675,4 +682,9 @@ app.post("/v1/capture", async (c) => {
   }
 });
 export { app };
-export default { fetch: app.fetch };
+export default {
+  fetch: app.fetch,
+  scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(processMemoryIndexWork(env));
+  },
+};

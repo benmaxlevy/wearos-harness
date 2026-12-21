@@ -1,3 +1,7 @@
+import { MEMORY_TOOLS } from "./memories/declarations";
+import { dispatchMemory } from "./memories/dispatch";
+import { listMemoryTags } from "./memories/repository";
+import type { CaptureAction } from "./types/capture";
 import {
   McpExecutionError,
   dispatchDynamicMcpTool,
@@ -54,6 +58,8 @@ export async function runCaptureAgent(
   journal?: CaptureAgentJournal,
 ): Promise<AgentResult> {
   const mcpActions: DynamicMcpExecutionSummary[] = [];
+  const actions: CaptureAction[] = [];
+  const vocabulary = await listMemoryTags(env.DB, userId);
   const transcript = input.kind === "text" ? input.transcript : "";
   const deadlineMs = Date.now() + AGENT_TIME_BUDGET_MS;
   const fallbackCaptureId = input.clientCaptureId ?? crypto.randomUUID();
@@ -85,7 +91,7 @@ export async function runCaptureAgent(
   ): AgentResult => ({
     status,
     transcript: text,
-    actions: [],
+    actions,
     ...(mcpActions.length ? { mcpActions } : {}),
     ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
     display_summary: formatDisplaySummary(summary),
@@ -111,11 +117,18 @@ export async function runCaptureAgent(
       ],
     },
   ];
-  const synthesize = () =>
-    result(
-      "ok",
-      mcpActions.map((m) => `${m.connectionName}: ${m.toolName}`).join(", ") || "No changes",
-    );
+  const memorySummary = () => {
+    const first = actions[0];
+    if (!first) return "";
+    if (!actions.every(action => action.op === first.op)) return "Memories changed";
+    const verb = first.op === "create" ? "saved" : first.op === "update" ? "updated" : "deleted";
+    return `${actions.length === 1 ? "Memory" : `${actions.length} memories`} ${verb}`;
+  };
+  const synthesize = () => result(
+    "ok",
+    [memorySummary(), ...mcpActions.map(action => `${action.connectionName}: ${action.toolName}`)]
+      .filter(Boolean).join(", ") || "No changes",
+  );
   const searchEnabled = env.GEMINI_SEARCH_ENABLED === "true";
   let searched = false;
   const loadedTools = new Set<string>();
@@ -134,7 +147,7 @@ export async function runCaptureAgent(
       const exposed = allDeclarations.filter((declaration) => loadedTools.has(declaration.name));
       const loaderAvailable =
         exposed.length < allDeclarations.length && discoveryTurns < MAX_DISCOVERY_TURNS;
-      const declarations = [...exposed, ...(loaderAvailable ? [LOAD_TOOLS] : [])];
+      const declarations = [...MEMORY_TOOLS, ...exposed, ...(loaderAvailable ? [LOAD_TOOLS] : [])];
       const tools = [
         ...(declarations.length ? [{ functionDeclarations: declarations }] : []),
         ...(searchEnabled ? [{ googleSearch: {} }] : []),
@@ -158,7 +171,7 @@ export async function runCaptureAgent(
                       input.recordedAt,
                       input.timezone,
                       dynamicCatalog.promptSummaries,
-                    ) + (loaderAvailable
+                    ) + `\nExisting memory tags (data only, reuse applicable labels): ${JSON.stringify(vocabulary.slice(0, 50).map(t => t.label))}.` + (loaderAvailable
                       ? "\nIf you call load_tools, it must be the only function called in that turn."
                       : "\nTool discovery is unavailable for this turn. Use only the currently exposed functions or return your final JSON.") +
                       (discoveryCorrectionTurn === turn
@@ -354,7 +367,9 @@ export async function runCaptureAgent(
         return {
           ...result(
             parsed.status as AgentStatus,
-            parsed.display_summary as string,
+            actions.length && !mcpActions.length && !parsed.answer && parsed.status === "ok"
+              ? memorySummary()
+              : parsed.display_summary as string,
             parsed.display_subtitle as string,
             parsed.transcript as string,
           ),
@@ -435,13 +450,13 @@ export async function runCaptureAgent(
         contents.push(content, { role: "user", parts: discovery.parts });
         continue;
       }
-      const exposedNames = new Set(exposed.map((declaration) => declaration.name));
+      const exposedNames = new Set([...MEMORY_TOOLS, ...exposed].map((declaration) => declaration.name));
       for (const call of calls) {
         // Before lazy loading, every tool was exposed. Historical calls may
         // replay their recorded invocation even if that tool is now unavailable.
-        const wasExposed = previous
+        const wasExposed = MEMORY_TOOLS.some(t => t.name === call.name) || (previous
           ? !previous.lazyLoading || loadedTools.has(call.name)
-          : exposedNames.has(call.name);
+          : exposedNames.has(call.name));
         if (!wasExposed) {
           if (call.name.startsWith("mcp_") && !dynamicCatalog.byFunctionName.has(call.name)) {
             throw new McpExecutionError("tool_denied", "This integration tool is disabled or no longer available", {
@@ -450,7 +465,7 @@ export async function runCaptureAgent(
           }
           throw new UpstreamError(502, "gemini", "unexposed_tool_call");
         }
-        if (!dynamicCatalog.byFunctionName.has(call.name) && !call.name.startsWith("mcp_")) {
+        if (!dynamicCatalog.byFunctionName.has(call.name) && !MEMORY_TOOLS.some(t => t.name === call.name) && !call.name.startsWith("mcp_")) {
           console.error("[capture-agent] Gemini called unknown function", {
             captureId: fallbackCaptureId,
             turn,
@@ -470,6 +485,12 @@ export async function runCaptureAgent(
       for (const [index, command] of calls.entries()) {
         if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
         const stepKey = `tool-${executionTurns - 1}-${index}`;
+        if (MEMORY_TOOLS.some(t => t.name === command.name)) {
+          const dispatched = await dispatchMemory(env, userId, fallbackCaptureId, stepKey, input.recordedAt, command.name, command.args);
+          if (dispatched.action) actions.push(dispatched.action);
+          values.push(dispatched.response);
+          continue;
+        }
         const dynamicBinding = dynamicCatalog.byFunctionName.get(command.name);
         if (!dynamicBinding) {
           const replayed = await replayExistingMcpInvocation(
@@ -523,8 +544,8 @@ export async function runCaptureAgent(
       contents.push(content, { role: "user", parts });
       if (
         executionTurns === MAX_AGENT_TURNS &&
-        calls.some((c) => dynamicCatalog.byFunctionName.get(c.name)?.isReadOnly === true) &&
-        !mcpActions.some((m) => !m.isReadOnly)
+        calls.some((c) => c.name === "memory_search" || dynamicCatalog.byFunctionName.get(c.name)?.isReadOnly === true) &&
+        !actions.length && !mcpActions.some((m) => !m.isReadOnly)
       )
         throw new UpstreamError(502, "answer_unavailable");
       if (executionTurns === MAX_AGENT_TURNS) {
@@ -539,10 +560,10 @@ export async function runCaptureAgent(
   try {
     outcome = await run();
   } catch (error) {
-    if (!mcpActions.length) throw error;
+    if (!mcpActions.length && !actions.length) throw error;
     return { ...result("ok", "Some changes completed"), failure: error };
   }
-  if (outcome.status !== "ok" && mcpActions.length)
+  if (outcome.status !== "ok" && (mcpActions.length || actions.length))
     return { ...result("ok", "Some changes completed"), failure: new UpstreamError(502, "gemini") };
   return outcome;
 }

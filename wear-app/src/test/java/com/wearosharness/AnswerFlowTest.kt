@@ -102,7 +102,7 @@ class AnswerFlowTest {
             // Action-only capture after dismissing answer -> Confirmed carries clientCaptureId and supports Reply
             controller.dismissAnswer()
             assertTrue(controller.state.value is CaptureState.Ready)
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_act","transcript":"Buy milk","actions":[{"domain":"tasks","op":"create","title":"Buy milk","external_id":"t2","detail":"Tasks"}],"display_summary":"Task added","display_subtitle":"Buy milk"}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_act","transcript":"Remember Avery likes tea","actions":[{"domain":"memory","op":"create","title":"Avery likes tea","external_id":"m2","detail":""}],"display_summary":"Memory saved","display_subtitle":"Avery likes tea"}"""))
             val actRec = controller.beginRecording()!!; files.put("act")
             assertFalse(actRec.isFollowUp)
             val confirmed = controller.submitRecording(actRec.clientCaptureId, "act") as CaptureState.Confirmed

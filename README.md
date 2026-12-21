@@ -41,7 +41,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0008_gemini_token_usage.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0010_memory_index_leases.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -157,3 +157,15 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
   cd wear-app
   ./gradlew testDebugUnitTest assembleDebug
   ```
+
+### Memory search deployment
+
+Apply all D1 migrations before deploying the Worker. Create a Cloudflare Vectorize index named `wearos-harness-memories` with **768 dimensions** and **cosine** distance, and bind it as `MEMORY_VECTORS` in the target Wrangler environment. The Worker uses `GEMINI_API_KEY` for embeddings. Deploy the configured minute cron trigger as well: it processes the durable indexing queue and retries failures. D1 is the source of truth. Keyword search remains available in degraded mode while embeddings or Vectorize are unavailable. Create the index from the Worker directory with `npx wrangler vectorize create wearos-harness-memories --dimensions=768 --metric=cosine`. Local development can use keyword-only mode by omitting the Vectorize binding from a local Wrangler configuration; a separate test index is needed to exercise the live semantic provider.
+
+After an index is lost or recreated with the same embedding model, enqueue the current D1 records for rebuilding (first back up D1; choose `--local` or `--remote` deliberately):
+
+```sh
+npx wrangler d1 execute wearos-harness --remote --command "INSERT OR IGNORE INTO memory_index_work(user_id,memory_id,version,operation,next_attempt_at) SELECT user_id,memory_id,version,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories"
+```
+
+The cron drains this work in batches; inspect `memory_index_work` for pending attempts and check Worker logs and provider configuration if it does not drain. Replacing an embedding model requires a separate compatible index and a planned full reindex before cutover; do not mix vectors from different models. Local/mock tests do not prove live provider access: separately opt in to test a real Gemini embedding and Vectorize write/query/delete, and verify save, recall, edit, delete and reply on a physical watch.

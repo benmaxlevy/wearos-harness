@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0008 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0010 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -341,6 +341,8 @@ it("applies migrations 0001 through 0008 in order with expected tables, indexes,
     "0006_grant_rotation_lineage.sql",
     "0007_capture_workflow.sql",
     "0008_gemini_token_usage.sql",
+    "0009_memories.sql",
+    "0010_memory_index_leases.sql",
   ]);
 
   const tableRows = await db
@@ -367,6 +369,7 @@ it("applies migrations 0001 through 0008 in order with expected tables, indexes,
     "capture_state",
     "capture_journal_steps",
     "mcp_invocation_approvals",
+    "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }
@@ -535,7 +538,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     actions: [],
     answer: "Water boils at 100°C (212°F) at standard atmospheric pressure.",
   });
-  expect(geminiRequests[0]?.tools).toBeUndefined();
+  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["memory_add", "memory_search", "memory_edit", "memory_delete"]);
 
   geminiQueue.push([
     finalJson({
@@ -670,7 +673,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     ]);
     const res = await postCapture(captureId, "List available tools");
     expect(res.status).toBe(201);
-    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools") ?? [];
+    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("memory_")) ?? [];
   };
   const initialDeclared = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440103");
   const readFnName = initialDeclared.find((n) => n.includes("read_note"));
