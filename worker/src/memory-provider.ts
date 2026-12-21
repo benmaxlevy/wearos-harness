@@ -47,3 +47,21 @@ export async function queryMemoryVectors(index: Vectorize, apiKey: string, userI
   const values = await embedMemoryQuery(apiKey, query);
   return index.query(values, { namespace: await memoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
 }
+
+/** Assistant memories use a distinct domain for both namespaces and global vector IDs. */
+export async function assistantMemoryNamespace(userId: string): Promise<string> {
+  return digest(JSON.stringify(['assistant-memory', userId]));
+}
+export async function assistantMemoryVectorId(userId: string, memoryId: string, version: number): Promise<string> {
+  return digest(JSON.stringify(['assistant-memory', userId, memoryId, version]));
+}
+export async function upsertAssistantMemoryVector(index: Vectorize, apiKey: string, memory: {userId: string; memoryId: string; version: number; content: string}): Promise<string> {
+  const values = await embed(apiKey, `text: ${memory.content}`);
+  return (await index.upsert([{ id: await assistantMemoryVectorId(memory.userId, memory.memoryId, memory.version), namespace: await assistantMemoryNamespace(memory.userId), values, metadata: { memoryId: memory.memoryId, version: memory.version, type: 'assistant-memory' } }])).mutationId;
+}
+export async function deleteAssistantMemoryVector(index: Vectorize, userId: string, memoryId: string, versions: number[]): Promise<string | null> {
+  return versions.length ? (await index.deleteByIds(await Promise.all(versions.map(version => assistantMemoryVectorId(userId, memoryId, version))))).mutationId : null;
+}
+export async function queryAssistantMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50): Promise<VectorizeMatches> {
+  return index.query(await embedMemoryQuery(apiKey, query), { namespace: await assistantMemoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
+}

@@ -1299,11 +1299,12 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-040` — Dedicated Memory Records and Retrieval
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-039`
 - Add dedicated per-user memory records with stable IDs, content, timestamps, version and optional core flag. Share suitable D1/FTS, embedding and Vectorize infrastructure with Notes while isolating record types, namespaces, indexing work and hydration checks. Use durable versioned indexing and lexical fallback; deletes and stale jobs must not resurrect records.
 - Build a deterministic, bounded core profile of approximately 500 tokens for automatic prompt inclusion. Enforce capacity on add, edit and pin, with actionable errors; unpinned memories remain available through on-demand recall. Treat stored content as untrusted data.
 - **Acceptance:** Migration preserves Notes; CRUD, ownership, conflict handling, search fallback, indexing retries and deletion are tested. Notes never appear in Memory retrieval or core context, and users cannot access each other's records. The core profile stays within its documented bound.
+- **Verification:** Independent Terra review passed after corrections. Worker typecheck and all 218 mocked tests passed. Local D1 migration 0011 applied to existing migrated schema. Core profile uses a deterministic 500 estimated-token capacity (UTF-8 bytes divided by three, rounded up, plus per-record overhead).
 
 ### `WKR-041` — Native Remember, Recall and Forget
 

@@ -1,3 +1,4 @@
+import { processAssistantMemoryIndexWork } from "./assistant-memory/indexing";
 import { memoryRoutes } from "./memories/routes";
 import { processMemoryIndexWork } from "./memories/indexing";
 import { historyRoutes } from "./history-routes";
@@ -686,6 +687,6 @@ export { app };
 export default {
   fetch: app.fetch,
   scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(processMemoryIndexWork(env));
+    ctx.waitUntil(Promise.all([processMemoryIndexWork(env), processAssistantMemoryIndexWork(env)]));
   },
 };

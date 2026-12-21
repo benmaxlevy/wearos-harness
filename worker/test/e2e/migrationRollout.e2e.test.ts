@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0010 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0011 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -343,6 +343,7 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "0008_gemini_token_usage.sql",
     "0009_memories.sql",
     "0010_memory_index_leases.sql",
+    "0011_assistant_memories.sql",
   ]);
 
   const tableRows = await db
@@ -370,6 +371,8 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "capture_journal_steps",
     "mcp_invocation_approvals",
     "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
+    "assistant_memories", "assistant_memory_fts", "assistant_memory_index_work",
+    "assistant_memory_index_leases", "assistant_memory_mutation_replay",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }
@@ -395,9 +398,21 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "idx_capture_state_expires_at",
     "idx_capture_steps_expires_at",
     "idx_mcp_invocation_approvals_capture",
+    "idx_assistant_memory_work_due",
+    "idx_assistant_memory_replay_memory",
   ]) {
     expect(indexes.has(expected), `Missing D1 index: ${expected}`).toBe(true);
   }
+
+  const memoryColumns = await db.prepare("PRAGMA table_info(assistant_memories)")
+    .all<{ name: string; type: string; notnull: number }>();
+  expect(memoryColumns.results.map((column) => column.name)).toEqual([
+    "user_id", "memory_id", "content", "is_core", "created_at", "updated_at", "version",
+  ]);
+  const noteColumns = await db.prepare("PRAGMA table_info(memories)").all<{ name: string }>();
+  expect(noteColumns.results.map((column) => column.name)).toEqual(expect.arrayContaining([
+    "user_id", "memory_id", "title", "content", "tags_json", "version",
+  ]));
 
   // Verify CHECK constraint independently with valid parent rows
   const checkUser = `usr_check_${crypto.randomUUID()}`;
@@ -422,6 +437,13 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
       )
       .bind(checkUser, checkConn)
       .run(),
+  ).rejects.toThrow(/CHECK/i);
+
+  await expect(
+    db.prepare(`INSERT INTO assistant_memories
+      (user_id,memory_id,content,is_core,created_at,updated_at,version)
+      VALUES (?, 'invalid', 'content', 2, '2026-01-01', '2026-01-01', 1)`)
+      .bind(checkUser).run(),
   ).rejects.toThrow(/CHECK/i);
 
   // Verify FK enforcement independently with distinct grant IDs and missing parents
