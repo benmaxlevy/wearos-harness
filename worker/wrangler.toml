@@ -2,6 +2,11 @@ name = "wearos-harness"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 keep_vars = true
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [[d1_databases]]
 binding = "DB"
 database_name = "wearos-harness"
