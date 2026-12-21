@@ -288,7 +288,7 @@ it("answers general questions for a fresh user with zero integrations and minima
   const res = await capture();
   expect(res.status).toBe(201);
   expect(await res.json()).toMatchObject({ answer: "Four.", actions: [] });
-  expect(requests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["memory_add", "memory_search", "memory_edit", "memory_delete"]);
+  expect(requests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete"]);
 });
 
 it("shares delayed watch memories with the dashboard, recalls edits, and deletes durably", async () => {
@@ -297,7 +297,7 @@ it("shares delayed watch memories with the dashboard, recalls edits, and deletes
   await db.prepare("INSERT INTO sessions(id,token_hash,user_id,csrf_token,expires_at,created_at) VALUES(?,?,?,?,?,?)")
     .bind(crypto.randomUUID(),await sha256Hex(token),userA(),"csrf", "2027-01-01T00:00:00Z", "2026-12-15T00:00:00Z").run();
   const cookie = {Cookie:`setup_session=${token}`};
-  parts.push([call("memory_add",{title:"Avery allergy",content:"Avery cannot eat peanuts",tags:["family"]})], [final]);
+  parts.push([call("note_add",{title:"Avery allergy",content:"Avery cannot eat peanuts",tags:["family"]})], [final]);
   const save = await capture(key,id,{},"Remember Avery cannot eat peanuts");
   expect(save.status).toBe(201);
   const saved = await save.json() as CaptureResponse;
@@ -315,15 +315,15 @@ it("shares delayed watch memories with the dashboard, recalls edits, and deletes
   const dashboardEdit = await app.request(`/setup/memories/${memoryId}`, {method:"POST",headers:{...cookie,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({csrf_token:"csrf",version:"1",title:"Avery allergy",content:"Avery cannot eat peanuts or walnuts",tags:"family",request_id:crypto.randomUUID()}).toString()},env);
   expect(dashboardEdit.status).toBe(303);
   const recallId = "550e8400-e29b-41d4-a716-446655440012";
-  parts.push([call("memory_search",{query:"Avery"})],[{text:JSON.stringify({status:"ok",transcript:"What should I cook for Avery?",display_summary:"Dinner idea",display_subtitle:"",answer:"Avoid peanuts and walnuts."})}]);
+  parts.push([call("note_search",{query:"Avery"})],[{text:JSON.stringify({status:"ok",transcript:"What should I cook for Avery?",display_summary:"Dinner idea",display_subtitle:"",answer:"Avoid peanuts and walnuts."})}]);
   const recall = await capture(key,recallId,{},"What should I cook for Avery?");
   expect((await recall.json() as CaptureResponse).answer).toBe("Avoid peanuts and walnuts.");
   expect(JSON.stringify(requests.at(-1)?.contents)).toContain("Avery cannot eat peanuts or walnuts");
   const editId = "550e8400-e29b-41d4-a716-446655440013";
-  parts.push([call("memory_edit",{memory_id:memoryId,version:2,content:"Avery cannot eat peanuts"})],[final]);
+  parts.push([call("note_edit",{memory_id:memoryId,version:2,content:"Avery cannot eat peanuts"})],[final]);
   expect((await (await capture(key,editId,{},"Correct Avery's allergy")).json() as CaptureResponse).actions[0]?.op).toBe("update");
   const deleteId = "550e8400-e29b-41d4-a716-446655440014";
-  parts.push([call("memory_delete",{memory_id:memoryId,version:3})],[final]);
+  parts.push([call("note_delete",{memory_id:memoryId,version:3})],[final]);
   expect((await (await capture(key,deleteId,{},"Forget Avery's allergy")).json() as CaptureResponse).actions[0]?.op).toBe("delete");
   expect((await app.request(`/setup/memories/${memoryId}`,{headers:cookie},env)).status).toBe(404);
 });
@@ -418,7 +418,7 @@ it("enforces Deny, local Ask, and Google server elicitation independently on dyn
   const declaredRes = await capture(key, "550e8400-e29b-41d4-a716-446655440011");
   expect(declaredRes.status).toBe(201);
   const declaredNames = requests[0]?.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
-  expect(declaredNames.filter(name => !name.startsWith("memory_"))).toEqual(["load_tools"]);
+  expect(declaredNames.filter(name => !name.startsWith("note_"))).toEqual(["load_tools"]);
   expect(JSON.stringify(requests[0])).toContain(createEventFn);
   expect(JSON.stringify(requests[0])).not.toContain("delete_event");
 

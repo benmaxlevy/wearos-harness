@@ -538,7 +538,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     actions: [],
     answer: "Water boils at 100°C (212°F) at standard atmospheric pressure.",
   });
-  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["memory_add", "memory_search", "memory_edit", "memory_delete"]);
+  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete"]);
 
   geminiQueue.push([
     finalJson({
@@ -673,7 +673,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     ]);
     const res = await postCapture(captureId, "List available tools");
     expect(res.status).toBe(201);
-    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("memory_")) ?? [];
+    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("note_")) ?? [];
   };
   const initialDeclared = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440103");
   const readFnName = initialDeclared.find((n) => n.includes("read_note"));

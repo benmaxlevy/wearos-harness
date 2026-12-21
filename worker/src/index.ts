@@ -242,6 +242,7 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
+app.route("/setup/notes", memoryRoutes);
 app.route("/setup/memories", memoryRoutes);
 app.get("/setup/history", handleHistoryList);
 app.get("/setup/history/:conversation_id", handleHistoryDetail);

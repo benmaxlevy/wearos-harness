@@ -64,7 +64,7 @@ function renderTopBar(nav: PageNavContext): string {
         <nav class="topnav" aria-label="Setup navigation">
           <a href="/setup" class="nav-link${setupActive ? " is-active" : ""}"${setupActive ? ' aria-current="page"' : ""}>Setup</a>
           <a href="/setup/history" class="nav-link${historyActive ? " is-active" : ""}"${historyActive ? ' aria-current="page"' : ""}>History</a>
-          <a href="/setup/memories" class="nav-link${memoriesActive ? " is-active" : ""}"${memoriesActive ? ' aria-current="page"' : ""}>Memories</a>
+          <a href="/setup/notes" class="nav-link${memoriesActive ? " is-active" : ""}"${memoriesActive ? ' aria-current="page"' : ""}>Notes</a>
           <a href="/setup/integrations" class="nav-link${integrationsActive ? " is-active" : ""}"${integrationsActive ? ' aria-current="page"' : ""}>Integrations</a>
         </nav>
       </div>

@@ -1,4 +1,4 @@
-import { MEMORY_TOOLS } from "./memories/declarations";
+import { MEMORY_TOOLS, isNoteTool } from "./memories/declarations";
 import { dispatchMemory } from "./memories/dispatch";
 import { listMemoryTags } from "./memories/repository";
 import type { CaptureAction } from "./types/capture";
@@ -120,9 +120,9 @@ export async function runCaptureAgent(
   const memorySummary = () => {
     const first = actions[0];
     if (!first) return "";
-    if (!actions.every(action => action.op === first.op)) return "Memories changed";
+    if (!actions.every(action => action.op === first.op)) return "Notes changed";
     const verb = first.op === "create" ? "saved" : first.op === "update" ? "updated" : "deleted";
-    return `${actions.length === 1 ? "Memory" : `${actions.length} memories`} ${verb}`;
+    return `${actions.length === 1 ? "Note" : `${actions.length} notes`} ${verb}`;
   };
   const synthesize = () => result(
     "ok",
@@ -454,7 +454,7 @@ export async function runCaptureAgent(
       for (const call of calls) {
         // Before lazy loading, every tool was exposed. Historical calls may
         // replay their recorded invocation even if that tool is now unavailable.
-        const wasExposed = MEMORY_TOOLS.some(t => t.name === call.name) || (previous
+        const wasExposed = (MEMORY_TOOLS.some(t => t.name === call.name) || (previous && isNoteTool(call.name))) || (previous
           ? !previous.lazyLoading || loadedTools.has(call.name)
           : exposedNames.has(call.name));
         if (!wasExposed) {
@@ -465,7 +465,7 @@ export async function runCaptureAgent(
           }
           throw new UpstreamError(502, "gemini", "unexposed_tool_call");
         }
-        if (!dynamicCatalog.byFunctionName.has(call.name) && !MEMORY_TOOLS.some(t => t.name === call.name) && !call.name.startsWith("mcp_")) {
+        if (!dynamicCatalog.byFunctionName.has(call.name) && !isNoteTool(call.name) && !call.name.startsWith("mcp_")) {
           console.error("[capture-agent] Gemini called unknown function", {
             captureId: fallbackCaptureId,
             turn,
@@ -485,7 +485,7 @@ export async function runCaptureAgent(
       for (const [index, command] of calls.entries()) {
         if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
         const stepKey = `tool-${executionTurns - 1}-${index}`;
-        if (MEMORY_TOOLS.some(t => t.name === command.name)) {
+        if (isNoteTool(command.name)) {
           const dispatched = await dispatchMemory(env, userId, fallbackCaptureId, stepKey, input.recordedAt, command.name, command.args);
           if (dispatched.action) actions.push(dispatched.action);
           values.push(dispatched.response);
@@ -544,7 +544,7 @@ export async function runCaptureAgent(
       contents.push(content, { role: "user", parts });
       if (
         executionTurns === MAX_AGENT_TURNS &&
-        calls.some((c) => c.name === "memory_search" || dynamicCatalog.byFunctionName.get(c.name)?.isReadOnly === true) &&
+        calls.some((c) => (c.name === "memory_search" || c.name === "note_search") || dynamicCatalog.byFunctionName.get(c.name)?.isReadOnly === true) &&
         !actions.length && !mcpActions.some((m) => !m.isReadOnly)
       )
         throw new UpstreamError(502, "answer_unavailable");

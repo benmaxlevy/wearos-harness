@@ -11,7 +11,7 @@ import { processMemoryIndexWork } from "./indexing";
 
 type App = { Bindings: Env; Variables: AppVariables };
 const PAGE_SIZE = 20;
-const base = "/setup/memories";
+const base = "/setup/notes";
 export const memoryRoutes = new Hono<App>();
 memoryRoutes.use("*", async (c, next) => {
   await next();
@@ -21,18 +21,18 @@ memoryRoutes.use("*", async (c, next) => {
   }
 });
 const notices: Record<string, string> = {
-  saved: "Memory saved.",
-  updated: "Memory updated.",
-  deleted: "Memory permanently deleted.",
+  saved: "Note saved.",
+  updated: "Note updated.",
+  deleted: "Note permanently deleted.",
 };
 
 async function authenticate(c: Context<App>) {
   applySecurityHeaders(c);
-  if (!c.env.DB) return { response: renderErrorHtml(c, 503, "Memories are unavailable.") } as const;
+  if (!c.env.DB) return { response: renderErrorHtml(c, 503, "Notes are unavailable.") } as const;
   const { session, hadSessionCookie } = await resolveSession(c);
   if (!session) {
     if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
-    return { response: c.req.method === "GET" ? c.redirect("/setup", 302) : renderErrorHtml(c, 401, "Sign in to manage memories.") } as const;
+    return { response: c.req.method === "GET" ? c.redirect("/setup", 302) : renderErrorHtml(c, 401, "Sign in to manage notes.") } as const;
   }
   const nav = buildSessionNav(session, "memories");
   if (!nav.signedIn) throw new Error("Missing signed-in navigation");
@@ -94,7 +94,7 @@ memoryRoutes.get("/", async c => {
       degraded, notice: Object.hasOwn(notices, c.req.query("status") ?? "") ? notices[c.req.query("status")!] : undefined,
     }));
   } catch {
-    return renderErrorHtml(c, 503, "Memories are unavailable. Please try again.", auth.nav);
+    return renderErrorHtml(c, 503, "Notes are unavailable. Please try again.", auth.nav);
   }
 });
 
@@ -115,7 +115,7 @@ memoryRoutes.post("/new", async c => {
     await createMemory(auth.db, auth.session.user_id, mutation.clientCaptureId, { ...parseInput(draft), recordedAt: new Date().toISOString() }, mutation);
     return c.redirect(`${base}?status=saved`, 303);
   } catch {
-    return c.html(renderMemoryForm({ nav: auth.nav, draft, error: "Could not save memory. Check the title, content and tags and try again." }), 400);
+    return c.html(renderMemoryForm({ nav: auth.nav, draft, error: "Could not save note. Check the title, content and tags and try again." }), 400);
   }
 });
 
@@ -123,7 +123,7 @@ memoryRoutes.get("/:memory_id", async c => {
   const auth = await authenticate(c);
   if ("response" in auth) return auth.response;
   const memory = await getMemory(auth.db, auth.session.user_id, c.req.param("memory_id"));
-  if (!memory) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
+  if (!memory) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
   return c.html(renderMemoryForm({ nav: auth.nav, memory, sourceUrl: await sourceUrl(auth.db, auth.session.user_id, memory) }));
 });
 
@@ -137,17 +137,17 @@ memoryRoutes.post("/:memory_id", async c => {
   const draft = parseDraft(fields);
   const version = Number(draft.version);
   const memory = await getMemory(auth.db, userId, id);
-  if (!memory) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
+  if (!memory) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
   try {
     await updateMemory(auth.db, userId, id, version, parseInput(draft), await identity(fields));
     return c.redirect(`${base}?status=updated`, 303);
   } catch {
     const latest = await getMemory(auth.db, userId, id);
-    if (!latest) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
+    if (!latest) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
     const conflict = latest.version !== version;
     return c.html(renderMemoryForm({
       nav: auth.nav, memory: latest, draft, conflict, sourceUrl: await sourceUrl(auth.db, userId, latest),
-      error: conflict ? "This memory has changed since you opened it." : "Could not save memory. Check your changes and try again.",
+      error: conflict ? "This note has changed since you opened it." : "Could not save note. Check your changes and try again.",
     }), conflict ? 409 : 400);
   }
 });
@@ -156,7 +156,7 @@ memoryRoutes.get("/:memory_id/delete", async c => {
   const auth = await authenticate(c);
   if ("response" in auth) return auth.response;
   const memory = await getMemory(auth.db, auth.session.user_id, c.req.param("memory_id"));
-  if (!memory) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
+  if (!memory) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
   return c.html(renderMemoryDelete({ nav: auth.nav, memory }));
 });
 
@@ -168,13 +168,13 @@ memoryRoutes.post("/:memory_id/delete", async c => {
   const id = c.req.param("memory_id");
   const userId = auth.session.user_id;
   const memory = await getMemory(auth.db, userId, id);
-  if (!memory) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
+  if (!memory) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
   try {
     await deleteMemory(auth.db, userId, id, Number(fields.version), await identity(fields));
     return c.redirect(`${base}?status=deleted`, 303);
   } catch {
     const latest = await getMemory(auth.db, userId, id);
-    if (!latest) return renderErrorHtml(c, 404, "Memory not found.", auth.nav);
-    return c.html(renderMemoryDelete({ nav: auth.nav, memory: latest, error: "This memory may have changed. Review the latest version before deleting." }), 409);
+    if (!latest) return renderErrorHtml(c, 404, "Note not found.", auth.nav);
+    return c.html(renderMemoryDelete({ nav: auth.nav, memory: latest, error: "This note may have changed. Review the latest version before deleting." }), 409);
   }
 });

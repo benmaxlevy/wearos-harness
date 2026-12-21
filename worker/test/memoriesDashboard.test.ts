@@ -36,13 +36,18 @@ describe("Memories dashboard", () => {
     ...(fields ? { body: new URLSearchParams(fields) } : {}),
   }, env);
   it("supports signed-in CRUD, filtering, escaped rendering, conflict and permanent deletion", async () => {
-    const base = "/setup/memories";
+    const base = "/setup/notes";
     expect((await request(base)).status).toBe(302);
     const form = { csrf_token: "csrf-alice", title: "Avery <script>alert(1)</script>", content: "Cashew allergy", tags: "Food, Avery" };
     expect((await request(`${base}/new`, "alice", { ...form, csrf_token: "invalid" })).status).toBe(403);
     expect((await request(`${base}/new`, "alice", form)).status).toBe(303);
     const memory = (await listMemories(db, "alice"))[0]!;
     expect(memory.tags).toEqual(["Food", "Avery"]);
+    // The old detail URL continues to address the same record, and both routes
+    // share the same storage even after an edit through the new route.
+    const legacy = `/setup/memories/${memory.memoryId}`;
+    expect((await request(legacy, "alice")).status).toBe(200);
+    expect(await (await request(legacy, "alice")).text()).toContain("Cashew allergy");
     const list = await request(`${base}?tag=food`, "alice");
     expect(list.status).toBe(200);
     expect(await list.text()).toContain("&lt;script&gt;");
@@ -50,6 +55,7 @@ describe("Memories dashboard", () => {
     expect((await request(`${base}/${memory.memoryId}`, "bob")).status).toBe(404);
     const url = `${base}/${memory.memoryId}`;
     expect((await request(url, "alice", { ...form, version: "1", content: "Cashew and walnut allergy" })).status).toBe(303);
+    expect(await (await request(legacy, "alice")).text()).toContain("Cashew and walnut allergy");
     const conflict = await request(url, "alice", { ...form, version: "1", content: "My preserved draft" });
     expect(conflict.status).toBe(409);
     expect(await conflict.text()).toContain("My preserved draft");

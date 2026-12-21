@@ -158,7 +158,7 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
   ./gradlew testDebugUnitTest assembleDebug
   ```
 
-### Memory search deployment
+### Notes search deployment
 
 Apply all D1 migrations before deploying the Worker. Create a Cloudflare Vectorize index named `wearos-harness-memories` with **768 dimensions** and **cosine** distance, and bind it as `MEMORY_VECTORS` in the target Wrangler environment. The Worker uses `GEMINI_API_KEY` for embeddings. Deploy the configured minute cron trigger as well: it processes the durable indexing queue and retries failures. D1 is the source of truth. Keyword search remains available in degraded mode while embeddings or Vectorize are unavailable. Create the index from the Worker directory with `npx wrangler vectorize create wearos-harness-memories --dimensions=768 --metric=cosine`. Local development can use keyword-only mode by omitting the Vectorize binding from a local Wrangler configuration; a separate test index is needed to exercise the live semantic provider.
 

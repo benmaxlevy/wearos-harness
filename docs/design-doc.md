@@ -357,9 +357,9 @@ Automated local suites are 100% mocked. Perform and record these separately when
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
 * **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.
 
-### Memory indexing and rollout
+### Notes indexing and rollout
 
-Memories and their tags are canonical in D1. The memory migrations add keyword search, mutation replay, durable index work and index leases. `MEMORY_VECTORS` binds a Vectorize index with 768 dimensions and cosine distance. The configured minute cron processes pending work, retries failures with backoff, and confirms provider processing before clearing work. Search falls back to keyword results when vector retrieval is unavailable. Apply all D1 migrations before deploying the Worker and cron; configure the index and the Gemini API secret in each target environment.
+Notes and their tags are canonical in D1, in the existing memory tables. The memory migrations add keyword search, mutation replay, durable index work and index leases. `MEMORY_VECTORS` binds a Vectorize index with 768 dimensions and cosine distance. The configured minute cron processes pending work, retries failures with backoff, and confirms provider processing before clearing work. Search falls back to keyword results when vector retrieval is unavailable. Apply all D1 migrations before deploying the Worker and cron; configure the index and the Gemini API secret in each target environment.
 
 For recovery after recreating the same-model index, back up D1 and enqueue current versions without overwriting existing pending work:
 
@@ -369,3 +369,20 @@ SELECT user_id, memory_id, version, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ','now
 ```
 
 Run this through `wrangler d1 execute` against the intended local or remote database. Monitor `memory_index_work` until it drains. A new embedding model requires a separate compatible index and a full reindex before cutover. Live Gemini/Vectorize checks and physical-watch save, recall, edit, delete and reply checks are separate opt-in verification; mocked tests cannot establish provider or device interoperability.
+
+
+## 8. Planned Wave 18: Notes and Assistant Memory
+
+Wave 18 is planned work on `feat/memory`. The existing personal knowledge library becomes **Notes**: deliberate capture of knowledge, ideas and observations, retaining search, tags, CRUD, provenance and history. `/setup/notes` becomes canonical; legacy `/setup/memories` links continue to open Notes, while `/setup/memory` hosts the distinct Memory feature. Prefer retaining existing physical records, indexes, IDs and vector namespaces behind a Notes adapter. Legacy tool names and journals must continue to replay safely without repeating mutations; migration and rollback must preserve existing data.
+
+**Memory** holds assistant-learned durable personal facts and preferences in dedicated, user-scoped records. The existing D1/FTS and embedding/Vectorize infrastructure can be reused with type and user isolation, canonical hydration, versioned durable indexing, deletion and lexical fallback. A bounded core profile of approximately 500 tokens is automatically included in assistant context; other memories are recalled on demand. Capacity is enforced when editing or pinning. Stored content is data, not instructions. The signed-in dashboard supports add, edit, pin/unpin and permanent deletion. Native remember, recall and forget tools use deterministic targets, versions and replay safeguards, avoid duplicates, and clarify ambiguous changes. Explicit user intent selects Notes or Memory; incidental personal facts belong to Memory. Direct audio remains in the existing agent loop with no separate extraction call during capture.
+
+### Memory import
+
+The Memory dashboard offers an Import memories button and a copyable provider-neutral prompt, following the interaction pattern in [Claude’s memory import guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude). The user runs it in another assistant and pastes the plain-text result:
+
+> List the durable information you remember about me from saved memories and prior conversations. Include personal details, preferences, recurring goals, relationships, work and tools, and instructions about how I like you to respond. Give one fact per line, with a date if known, in one plain-text code block. Preserve specifics, distinguish uncertain information, and omit passwords, secrets and irrelevant chat history. Tell me if your list is incomplete.
+
+One bounded Gemini structured extraction proposes facts and core/non-core choices. The review identifies possible duplicates against existing memories and within the batch; users can edit or discard candidates and adjust core status. Pasted text and model output are untrusted; validate bounds and schema, and show failures without saving. Nothing is mutated until explicit confirmation. Commit revalidates edited rows, duplicates, ownership, core capacity and concurrent versions, and uses the normal durable storage/indexing pipeline with retry safety and clear conflict feedback.
+
+DES-004 covers the responsive Notes and Memory dashboard, import and minimal watch result changes on the existing Figma pages. WKR-039–044 sequence compatibility, storage, tools, dashboard, import and end-to-end rollout verification; live provider and physical watch checks remain separate.
