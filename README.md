@@ -2,6 +2,7 @@
 
 Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS **MCP integrations** (including Google Tasks and Google Calendar via pure dynamic MCP), backed by a Cloudflare Worker (`worker/`) and a standalone Jetpack Compose Wear OS app (`wear-app/`).
 
+- Firebase push setup and live verification: [`docs/fcm-setup.md`](docs/fcm-setup.md)
 - Architecture, API contracts & runbook: [`docs/design-doc.md`](docs/design-doc.md)
 - Wave 11 MCP platform plan & spike findings: [`docs/custom-mcp-plan.md`](docs/custom-mcp-plan.md)
 - Implementation backlog & status: [`docs/tickets.md`](docs/tickets.md)
@@ -43,7 +44,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0013_assistant_memory_import.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0018_notification_targets.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -162,7 +163,7 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
 
 ### Notes and Memory search deployment
 
-Apply D1 migrations `0001`–`0015` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
+Apply D1 migrations `0001`–`0018` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
 
 From `worker/`, provision the required Cloudflare resources for a new environment:
 

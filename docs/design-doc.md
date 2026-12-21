@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–13, 15, 17–20 are implemented locally with migrations `0001`–`0015`. Wave 20 is on `feat/queues` and verified with the mocked Worker suite and isolated local D1 (no deployment performed). Live Queue delivery and cron recovery, Gemini generation/embeddings, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks)).
+**Status:** Waves 1–13, 15, 17–21 are implemented locally with migrations `0001`–`0018`; no deployment has been performed. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery. Live Queue delivery and cron recovery, Gemini generation/embeddings, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0014`, no KV) · Room (`v4`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0018`, no KV) · Room (`v4`) · Gemini API
 
 ---
 
@@ -216,6 +216,9 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0013_assistant_memory_import.sql` | Reviewable Memory import state (`assistant_memory_imports`) |
 | `0014_assistant_memory_source.sql` | Additive nullable `assistant_memories.source` provenance column (`manual`, `import`, `explicit`, `auto`; legacy rows stay `NULL`) |
 | `0015_outbox.sql` | Shared transactional outbox and retained state-only extraction transcript |
+| `0016_push_devices.sql` | Authenticated watch push registrations |
+| `0017_push_outbox.sql` | Grouped memory events and notification outbox intent |
+| `0018_notification_targets.sql` | Per-registration notification outcomes |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -240,7 +243,10 @@ worker/
 │   ├── 0012_assistant_memory_plans.sql
 │   ├── 0013_assistant_memory_import.sql
 │   ├── 0014_assistant_memory_source.sql
-│   └── 0015_outbox.sql
+│   ├── 0015_outbox.sql
+│   ├── 0016_push_devices.sql
+│   ├── 0017_push_outbox.sql
+│   └── 0018_notification_targets.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, time.ts
@@ -427,3 +433,9 @@ Wave 19 introduced asynchronous background extraction and migration `0014`. Wave
 * **UI & isolation:** `/setup/memory` cards and detail metadata render escaped provenance badges (`Auto`, `Explicit`, `Imported`, `Manual`) and omit the badge when `source` is `NULL`. `source` is excluded from Core profile prompt injection and Wear OS payloads.
 
 Live Gemini/Vectorize checks, deployed Cloudflare Queue verification, and deployed dashboard desktop/mobile visual checks (including provenance badges) remain separate manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
+
+### Memory notification deployment and privacy
+
+Memory notifications are opt-in per paired watch. Background extraction groups newly created automatic memories into one durable event per capture, and delivery uses an opaque event identifier and registration generation. Notification data and lock-screen previews contain no memory facts; the authenticated watch retrieves current content for review and uses a versioned forget operation. A provider acceptance is not proof of display, and duplicate delivery is possible across a send/checkpoint crash; the watch deduplicates using the event identity.
+
+Firebase project registration, Wear OS build values, Worker credentials, queue and migration ordering, disabled-mode behavior, rollback, and a physical-watch verification checklist are documented in [FCM setup](fcm-setup.md).
