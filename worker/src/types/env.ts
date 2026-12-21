@@ -1,6 +1,10 @@
+import type { OutboxMessage } from "./outbox";
+
 export type Env = {
   DB: D1Database;
   MEMORY_VECTORS?: Vectorize;
+  MEMORY_INDEX_QUEUE?: Queue<OutboxMessage>;
+  MEMORY_EXTRACT_QUEUE?: Queue<OutboxMessage>;
   GEMINI_MODEL: string;
   GEMINI_SEARCH_ENABLED?: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;

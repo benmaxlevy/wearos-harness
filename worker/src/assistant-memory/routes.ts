@@ -8,7 +8,7 @@ import type { AppVariables, Env } from '../types/env';
 import { escapeHtml as e, formatTimestampHtml, renderPageShell, type PageNavContext } from '../ui/layout';
 import { CORE_PROFILE_TOKEN_LIMIT, createAssistantMemory, deleteAssistantMemory, getAssistantMemory, updateAssistantMemory } from './repository';
 import { form, deletion, renderMemorySourceBadge } from '../ui/assistantMemoryView';
-import { processAssistantMemoryIndexWork } from './indexing';
+import { publishOutbox } from '../outbox';
 import { searchAssistantMemories } from './search';
 import { extractMemoryImport, loadMemoryImport, confirmMemoryImport } from './import';
 import { MemoryImportError } from './importRules';
@@ -26,9 +26,9 @@ const formatSavedSummary = (count: number) => `${count} ${count === 1 ? 'fact' :
 export const assistantMemoryRoutes = new Hono<App>();
 assistantMemoryRoutes.use('*', async (c, next) => {
   await next();
-  if(c.req.method === 'POST' && c.res.status === 303 && c.env.MEMORY_VECTORS) {
+  if(c.req.method === 'POST' && c.res.status === 303) {
     try {
-      c.executionCtx.waitUntil(processAssistantMemoryIndexWork(c.env, 4));
+      c.executionCtx.waitUntil(publishOutbox(c.env, { userId: c.get("userId"), jobTypes: ["memory.index"], limit: 4 }).catch(() => 0));
     }
     catch { }
   }
@@ -43,6 +43,7 @@ async function auth(c: Context<App>) {
       clearCookie(c, SESSION_COOKIE);
     return { response: c.req.method === 'GET' ? c.redirect('/setup', 302) : renderErrorHtml(c, 401, 'Sign in to manage memory.') } as const;
   }
+  c.set("userId", session.user_id);
   return { session, db: c.env.DB, nav: buildSessionNav(session, 'assistant-memory') as Nav } as const;
 }
 async function fields(c: Context<App>, token: string) {
@@ -183,9 +184,9 @@ assistantMemoryRoutes.post('/import/:reviewId', async c => {
 
   try {
     const result = await confirmMemoryImport(c.env, a.session.user_id, review.reviewId, rows);
-    if (result.saved.length > 0 && c.env.MEMORY_VECTORS) {
+    if (result.saved.length > 0) {
       try {
-        c.executionCtx.waitUntil(processAssistantMemoryIndexWork(c.env, 20));
+        c.executionCtx.waitUntil(publishOutbox(c.env, { userId: a.session.user_id, jobTypes: ["memory.index"], limit: 20 }).catch(() => 0));
       } catch { }
     }
     return c.html(importComplete(a.nav, formatSavedSummary(result.saved.length)));

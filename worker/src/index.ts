@@ -1,8 +1,11 @@
 import { assistantMemoryRoutes } from "./assistant-memory/routes";
-import { runBackgroundMemoryExtraction } from "./assistant-memory/background";
-import { processAssistantMemoryIndexWork } from "./assistant-memory/indexing";
+import { processExtractionOutboxJob } from "./assistant-memory/background";
+import { processTargetIndexJob as processAssistantIndexJob } from "./assistant-memory/indexing";
 import { memoryRoutes } from "./memories/routes";
-import { processMemoryIndexWork } from "./memories/indexing";
+import { processTargetIndexJob as processNotesIndexJob } from "./memories/indexing";
+import { publishOutbox, pruneOutbox } from "./outbox";
+import { consumeOutboxBatch } from "./outbox-consumer";
+import { reconcileLegacyIndexWork } from "./outbox-rollout";
 import { historyRoutes } from "./history-routes";
 import { getHistoryContext, getSavedHistoryResponse, isDeletedHistoryCapture, saveHistoryTurn } from "./history";
 import { Hono, type Context } from "hono";
@@ -376,6 +379,8 @@ app.post("/v1/capture", async (c) => {
   const db = c.env.DB;
   const leaseToken = crypto.randomUUID();
   let leaseAcquired = false;
+  let groundedDuringRun = false;
+  let canRetryGroundedCompletion = false;
   try {
     if (!input) {
       const audio = data.audio as File;
@@ -486,12 +491,7 @@ app.post("/v1/capture", async (c) => {
       },
       put: async (stepKey: string, value: unknown) => {
         if (stepKey === "search-nonreplayable") {
-          await markCaptureSearchNonreplayable(db, {
-            userId,
-            clientCaptureId: client_capture_id,
-            blockJson: typeof value === "object" && value !== null ? JSON.stringify(value) : null,
-            expiresAt: nextExpiry(),
-          });
+          groundedDuringRun = true;
           return;
         }
         await putCaptureJournalStep(db, {
@@ -518,19 +518,6 @@ app.post("/v1/capture", async (c) => {
       }
     };
     const result = await run();
-    if (!(result instanceof McpApprovalRequired) && result.actions.length && c.env.MEMORY_VECTORS) {
-      // Durable work is already committed; scheduled processing backs up these immediate attempts.
-      const jobs: Promise<void>[] = [];
-      if (result.actions.some((action) => action.domain === "memory")) {
-        jobs.push(processMemoryIndexWork(c.env, 4));
-      }
-      if (result.actions.some((action) => action.domain === "assistant-memory")) {
-        jobs.push(processAssistantMemoryIndexWork(c.env, 4));
-      }
-      if (jobs.length) {
-        try { c.executionCtx.waitUntil(Promise.all(jobs)); } catch { /* local app.request */ }
-      }
-    }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
       return c.json(
@@ -641,18 +628,15 @@ app.post("/v1/capture", async (c) => {
     if (awaitingAuthorization) {
       return c.json(response, 403);
     }
-    if (result.search_used) {
-      await markCaptureSearchNonreplayable(db, {
-        userId,
-        clientCaptureId: client_capture_id,
-        blockJson: JSON.stringify({
-          capture_id: saved.capture_id,
-          actions: result.actions,
-          ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
-        }),
-        expiresAt: nextExpiry(),
-      });
-    }
+    const searchBlockJson = result.search_used ? JSON.stringify({
+      capture_id: saved.capture_id,
+      actions: result.actions,
+      ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
+    }) : undefined;
+    const extract = result.status === "ok" && result.failure === undefined &&
+      result.transcript.trim().length > 0 &&
+      !result.actions.some((action) => action.domain === "assistant-memory");
+    canRetryGroundedCompletion = extract && Boolean(searchBlockJson);
     let threadDeleted = false;
     if (shouldSave) {
       const storedId = await saveHistoryTurn(db, {
@@ -669,6 +653,8 @@ app.post("/v1/capture", async (c) => {
         searchSourceCount: result.search_source_count,
         fingerprint,
         responseJson: JSON.stringify(persistedResponse),
+        extract,
+        searchBlockJson,
       });
       if (durable && !storedId) {
         if (!result.mcpActions?.length && !result.actions.length) {
@@ -679,36 +665,26 @@ app.post("/v1/capture", async (c) => {
         threadDeleted = true;
       }
     }
-    if (!result.search_used && (!shouldSave || threadDeleted)) {
+    if (!shouldSave || threadDeleted) {
       await saveCaptureResponse(db, {
         userId,
         clientCaptureId: client_capture_id,
-        responseJson: JSON.stringify(persistedResponse),
-        responseStatus: failure ? failureStatus(failure.error) : 200,
+        responseJson: result.search_used ? null : JSON.stringify(persistedResponse),
+        responseStatus: result.search_used ? null : failure ? failureStatus(failure.error) : 200,
         expiresAt: nextExpiry(),
+        searchBlockJson,
+        ...(extract && !threadDeleted ? { extractionTranscript: result.transcript } : {}),
       });
-    }
-    if (
-      !threadDeleted &&
-      result.status === "ok" &&
-      result.failure === undefined &&
-      result.transcript.trim().length > 0 &&
-      !result.actions.some((action) => action.domain === "assistant-memory")
-    ) {
-      try {
-        c.executionCtx.waitUntil(
-          runBackgroundMemoryExtraction(c.env, {
-            userId,
-            clientCaptureId: client_capture_id,
-            transcript: result.transcript,
-            expiresAt: nextExpiry(),
-          }),
-        );
-      } catch { /* local app.request */ }
     }
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
     if (leaseAcquired) {
+      if (groundedDuringRun && !canRetryGroundedCompletion) {
+        await markCaptureSearchNonreplayable(db, { userId, clientCaptureId: client_capture_id, blockJson: null, expiresAt: new Date(Date.now() + CAPTURE_STATE_TTL_MS).toISOString() }).catch(() => {});
+      }
+      if (c.env.MEMORY_INDEX_QUEUE || c.env.MEMORY_EXTRACT_QUEUE) {
+        try { c.executionCtx.waitUntil(publishOutbox(c.env, { userId }).catch(() => {})); } catch { /* Recovery publishes committed jobs. */ }
+      }
       await releaseCaptureLease(db, userId, client_capture_id, leaseToken).catch(() => {});
     }
     inFlight.delete(lockKey);
@@ -718,6 +694,16 @@ export { app };
 export default {
   fetch: app.fetch,
   scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(Promise.all([processMemoryIndexWork(env), processAssistantMemoryIndexWork(env)]));
+    ctx.waitUntil((async () => {
+      await reconcileLegacyIndexWork(env.DB);
+      await publishOutbox(env);
+      await pruneOutbox(env.DB);
+    })());
+  },
+  queue(batch: MessageBatch<unknown>, env: Env) {
+    return consumeOutboxBatch(batch, env, (bindings, job, token) => {
+      if (job.job_type === "memory.extract") return processExtractionOutboxJob(bindings, job, token);
+      return job.job_type === "notes.index" ? processNotesIndexJob(bindings, job, token) : processAssistantIndexJob(bindings, job, token);
+    });
   },
 };

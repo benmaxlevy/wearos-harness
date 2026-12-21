@@ -1,3 +1,4 @@
+import { prepareOutboxInsert } from '../outbox';
 import { primaryD1 } from "../db";
 import type { Memory, MemoryInput, MemoryMutationIdentity, MemoryMutationResult } from "../types/memories";
 
@@ -180,10 +181,10 @@ async function mutate(
           SELECT ?,?,?,? WHERE EXISTS(${claim})`).bind(userId, id, normalizeTag(tag), tag, ...claimArgs));
       }
     }
-    statements.push(db.prepare(`INSERT INTO memory_index_work(user_id,memory_id,version,operation,next_attempt_at)
-      SELECT ?,?,?,?,? WHERE EXISTS(${claim})`).bind(
-      userId, id, version, operation === "delete" ? "delete" : "upsert", now, ...claimArgs,
-    ));
+    statements.push(prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId, jobType: 'notes.index',
+      dedupeKey: JSON.stringify([id, version, operation === "delete" ? "delete" : "upsert"]),
+      payload: { memoryId: id, version, operation: operation === "delete" ? "delete" : "upsert" }, now: Date.parse(now),
+    }, `EXISTS(${claim})`, claimArgs));
   }
   await db.batch(statements);
   const row = await getReplay(db, userId, identity);

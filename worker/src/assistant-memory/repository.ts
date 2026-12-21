@@ -1,3 +1,4 @@
+import { prepareOutboxInsert } from '../outbox';
 import { primaryD1 } from "../db";
 import type { MemoryMutationIdentity, MemoryMutationResult } from "../types/memories";
 
@@ -80,10 +81,11 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   const stmts: D1PreparedStatement[] = [
     db.prepare(`INSERT OR IGNORE INTO assistant_memory_mutation_replay
       (user_id,client_capture_id,step_key,operation,fingerprint,memory_id,version,claim_token)
-      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity}`).bind(
+      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity} ${identity.extractionClaim ? `AND EXISTS(SELECT 1 FROM outbox WHERE job_id=? AND user_id=? AND job_type='memory.extract' AND dedupe_key=? AND status='processing' AND lease_token=? AND lease_expires_at>?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)` : ''}`).bind(
       userId, identity.clientCaptureId, identity.stepKey, op, identity.fingerprint, id,
       version, token, userId, id, ...(op === "create" ? [userId, id] : [expected]),
       ...(data?.core ? [userId, id, data.content, CORE_PROFILE_TOKEN_LIMIT] : []),
+      ...(identity.extractionClaim ? [identity.extractionClaim.jobId, userId, identity.clientCaptureId, identity.extractionClaim.leaseToken, Date.now(), userId, identity.clientCaptureId] : []),
     ),
   ];
   if (!unchanged) {
@@ -108,11 +110,10 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
       stmts.push(db.prepare(`INSERT INTO assistant_memory_fts(user_id,memory_id,content)
         SELECT ?,?,? WHERE EXISTS(${claim})`).bind(userId, id, data.content, ...args));
     }
-    stmts.push(db.prepare(`INSERT INTO assistant_memory_index_work
-      (user_id,memory_id,version,operation,next_attempt_at)
-      SELECT ?,?,?,?,? WHERE EXISTS(${claim})`).bind(
-      userId, id, version, op === "delete" ? "delete" : "upsert", now, ...args,
-    ));
+    stmts.push(prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId, jobType: 'memory.index',
+      dedupeKey: JSON.stringify([id, version, op === "delete" ? "delete" : "upsert"]),
+      payload: { memoryId: id, version, operation: op === "delete" ? "delete" : "upsert" }, now: Date.parse(now),
+    }, `EXISTS(${claim})`, args));
   }
   await db.batch(stmts);
   const row = await replay(db, userId, identity);
