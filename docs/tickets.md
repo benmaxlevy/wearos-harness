@@ -1442,3 +1442,144 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - **Acceptance:** `cd worker && npm run typecheck && npm test` passes with zero live network calls; `0001`–`0014` and `0013`→`0014` migrations apply cleanly to isolated local D1; `docs/design-doc.md` no longer contradicts Wave 19 behavior; no deployment claimed.
 - **Verification:** Added 2 mocked E2E scenarios in `worker/test/e2e/notesAndMemory.e2e.test.ts` (7/7 passed: grounded search answer returns immediately before `waitUntil` extraction completes, extracts `core: false`/`source: "auto"`, indexes via `processAssistantMemoryIndexWork`, follow-up semantic `recall` retrieves it, replay does not re-extract or duplicate; explicit `remember` alongside `parsed.answer` returns `"Memory saved"`, records `source: "explicit"`, skips background extraction). Updated `docs/design-doc.md` and `docs/notes-migration.md` (zero `"no separate extraction"` matches left in either doc; only historical ticket specs remain in `docs/tickets.md`). Isolated local Wrangler D1 (`--local --persist-to` in `/tmp`) verified clean `0001`–`0014` and incremental `0013`→`0014` applies with legacy `source IS NULL` preservation and `CHECK` rejection. Full `cd worker && npm run typecheck && npm test` passed (35 files, 282 tests) with zero live network calls. Wave 19 code-review follow-ups moved `waitUntil` scheduling after persistence and deleted-thread checks with `!threadDeleted`, added `extraTagsToEscape` cross-tag escaping, filtered `thought: true` parts, caught body-read `TimeoutError`/`AbortError`, logged safe `errorCode`/`upstreamStatus`/`upstreamReason` metadata, aligned `BACKGROUND_MEMORY_INDEX_BATCH_LIMIT` with `BACKGROUND_MEMORY_MAX_CANDIDATES` (`5`), and updated tests/docs. Pending separate manual live checks: Gemini/Vectorize, deployed `waitUntil` background extraction, and deployed desktop/mobile dashboard visual checks. No deployment performed.
 
+## Wave 20 — Transactional Outbox and Cloudflare Queues
+
+**Branch:** `feat/queues`. Move Notes and Assistant Memory vector indexing and automatic capture memory extraction onto two Cloudflare Queues, with a common D1 transactional outbox and a five-minute recovery publisher. D1 owns application data, durable job lifecycle, checkpoints, retry budgets, and failed-job redrive. Queues owns routine delivery, batching, concurrency, and delayed redelivery. Use the existing Worker for both producers and consumers. No dead letter queues are required: D1 retains failed jobs and the recovery publisher reconciles abandoned or expired deliveries. Keep synchronous capture and dashboard mutation semantics, keyword search fallback, vector IDs and namespaces, memory provenance, extraction eligibility, and the Wear OS and web UI unchanged. Follow existing KISS/DRY conventions and put new shared types in `worker/src/types/` using `type` declarations. Use mocked providers and isolated local D1 during implementation; live deployment verification is separate.
+
+### `WKR-050` — Transactional Outbox Schema and Repository
+
+- **Status:** `DONE`
+- **Depends on:** —
+- **Files:** `worker/migrations/0015_outbox.sql` (new), `worker/src/types/outbox.ts` (new), `worker/src/outbox.ts` (new), `worker/test/outbox.test.ts` (new), `worker/test/e2e/migrationRollout.e2e.test.ts`
+- Add a shared `outbox` table with job types `notes.index`, `memory.index`, and `memory.extract`. Store stable job ID, `user_id`, `job_type`, `dedupe_key`, bounded typed `payload_json`, `status`, publication and processing attempt counts, next eligible attempt time, publication time, lease token/expiry, `checkpoint_json`, sanitized `last_error`, creation/update/completion timestamps, and a durable count of abandoned delivery/recovery attempts (or equivalent bounded recovery accounting).
+- Support `pending`, `published`, `processing`, `completed`, `failed`, and `cancelled` states; document the allowed transitions. Index eligible publication/recovery queries and enforce uniqueness on logical job identity scoped by user and job type. Preserve identity across retries. Distinguish explicit index rebuilds from completed historical jobs for the same version.
+- Expose helpers to prepare an outbox insert for inclusion in the existing D1 `batch()` transaction, read typed jobs from primary D1, and query bounded eligible jobs. Use conditional statements tied to the originating mutation claim so a conflict, no-op, or replay cannot create unintended work.
+- Store only necessary record references in indexing payloads (`memoryId`, `version`, `operation`) and capture references for extraction. Where a transcript fallback is required, retain it in D1 for the job's lifetime and remove it and extracted candidate data on appropriate completion/cancellation/retention. Queue messages carry only `{ jobId }`.
+- **Acceptance:** Clean `0001`–`0015` and incremental `0014`→`0015` migrations preserve existing data; transaction rollback removes both mutation and job; replay is deduplicated; different users/domains and intentionally requested rebuilds remain distinct; invalid job types/states are rejected; recovery queries use bounded indexed selection.
+- **Verification:** `0015_outbox.sql` adds scoped identity and job lifecycle storage. Isolated clean and incremental Wrangler D1 migrations passed. The outbox tests cover dedupe, fenced claims, rollback, and schema constraints.
+
+
+### `WKR-051` — Queue Bindings and Consumer Configuration
+
+- **Status:** `DONE`
+- **Depends on:** —
+- **Files:** `worker/wrangler.toml`, `worker/src/types/env.ts`, `worker/src/types/outbox.ts`, `worker/src/index.ts`, `worker/test/helpers/` (queue mocks)
+- Define two Cloudflare Queues: `wearos-memory-index` (`MEMORY_INDEX_QUEUE`) and `wearos-memory-extract` (`MEMORY_EXTRACT_QUEUE`). Use the existing Worker as producer and push consumer, with a typed `queue()` entry point routing by queue and job type.
+- Initial index consumer settings: `max_batch_size = 5`, `max_batch_timeout = 1`, `max_concurrency = 2`, `max_retries = 20`. Extraction: batch size `1`, timeout `1`, concurrency `2`, retries `10`. Treat these settings as initial tuning values; D1 owns the processing and recovery budgets across deliveries. No DLQ bindings.
+- Validate message shape, job existence, and routing. Acknowledge malformed or unknown references with sanitized diagnostics; handle D1/transient lookup failure via retry. Handle individual messages independently so an unrelated failure does not cause completed work to be repeated.
+- Support local mocked bindings and keyword-only mode without a Vectorize binding; unavailable indexing infrastructure must preserve pending intent. Keep the existing minute processing trigger until cutover (`WKR-059`).
+- **Acceptance:** Configuration/typecheck passes, both queue routes dispatch correctly, malformed/missing/wrong-queue messages and partial batch failures are covered, and mocked environments do not require remote Cloudflare resources.
+- **Verification:** Both queue producer/consumer bindings and tuning values are in `wrangler.toml`. The mocked batch router covers valid routes, unknown/malformed/misrouted references, independent retries and duplicate acknowledgements.
+
+
+### `WKR-052` — Immediate Outbox Publisher and Recovery Cron
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-050`, `WKR-051`, `WKR-053`
+- **Files:** `worker/src/outbox.ts`, `worker/src/index.ts`, `worker/wrangler.toml`, `worker/test/outbox.test.ts`
+- Share a publisher between post-commit immediate publication and the scheduled recovery path. Publish only committed job IDs, using bounded `sendBatch()` grouped by target queue where appropriate. Return application success independently of publication success. `waitUntil()` may extend publication after the transaction; durable D1 jobs provide the recovery mechanism.
+- Use conditional publication claims/updates and backoff on failed sends. A successful send followed by a failed D1 update may cause duplicate messages and must be safe. Handle a consumer receiving and claiming a job before the publisher records success; updates must never regress an active/terminal state or overwrite retry deadlines established by a consumer.
+- Add a bounded recovery publisher scheduled every five minutes (`*/5 * * * *`), with indexed due queries and fairness across job types. Recover unpublished jobs, expired publication/processing claims and stale published deliveries. Respect active leases, deferred verification and retry deadlines, and allow for queue delivery lag. Bound recovery attempts across republishing, including repeated crashes before the consumer can increment processing attempts; exhausted jobs become inspectable `failed` rows.
+- Keep the old minute processor isolated to legacy rows until cutover. The recovery job publishes references only; routine Gemini/Vectorize processing occurs in queue consumers.
+- **Acceptance:** Tests cover commit-before-send, send failures/backoff, successful send with failed bookkeeping, early delivery, concurrent publishers, bounded progress, recovery of discarded/expired messages, and respecting active/terminal jobs and delayed retries. Pending jobs survive missing execution context.
+- **Verification:** Immediate publication and the five-minute recovery schedule share `publishOutbox`. Mocked tests cover send failures, bounded recovery, early claims, bookkeeping failure and abandoned delivery recovery.
+
+
+### `WKR-053` — Job Claims, Retry State and Idempotency
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-050`
+- **Files:** `worker/src/outbox.ts`, `worker/src/types/outbox.ts`, `worker/test/outbox.test.ts`
+- Implement atomic conditional claims on eligible jobs, processing leases, token-fenced checkpoint/status updates and completion/cancellation. Lease durations must cover bounded consumer execution and external mutations, with safe recovery after expiry. Preserve the existing per-memory version serialization separately from per-job claims.
+- Increment durable processing/recovery attempts and distinguish transient failures, normal progress/verification, contention, and terminal failures. Apply bounded exponential backoff to transient errors; persist next-attempt timing before calling `message.retry({ delaySeconds })`. Keep normal Vectorize pending verification and claim contention outside the provider failure budget, with bounded stale/progress recovery.
+- Acknowledge terminal, completed and cancelled jobs only after durable state is persisted. Duplicates that encounter active work must leave a viable delivery/recovery path. If checkpoint or completion persistence fails, do not acknowledge as success. Ensure stale consumers cannot overwrite state after a new owner claims a job.
+- **Acceptance:** Tests cover competing and expired claims, fencing, duplicate deliveries, crash windows, durable attempt limits across re-publications, delayed eligibility, terminal failure and retry persistence failure.
+- **Verification:** Token-fenced durable claims, checkpoint and retry updates passed mocked tests for competing/expired claims, backoff and bounded progress. Deferred missing-provider work remains resumable.
+
+
+### `WKR-054` — Queue-Based Vector Indexing Consumer
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-051`, `WKR-053`
+- **Files:** `worker/src/index-work.ts`, `worker/src/memories/indexing.ts`, `worker/src/assistant-memory/indexing.ts`, `worker/src/memory-provider.ts`, `worker/test/memory-indexing.test.ts`, `worker/test/assistant-memory-indexing.test.ts`
+- Refactor the existing shared indexing implementation to process a targeted outbox job for either domain. Preserve the existing primary D1 reads, hashed vector IDs and namespaces, per-memory leases, latest-version coalescing, obsolete-vector deletion, and bounded provider operations.
+- For current upserts, submit the embedding/vector mutation and obsolete version deletes; for deletes, remove the applicable versions. Superseded jobs may be cancelled only when newer durable work covers their cleanup. Ensure deletion, rapid edits and out-of-order messages cannot resurrect stale or deleted records or leave untracked obsolete vectors.
+- Persist submission timestamp and mutation ID as a checkpoint, then retry after a delay (initially 15 seconds) for Vectorize watermark and actual expected ID verification. Reuse submitted mutation state on retries; if verified vector state is inconsistent, resubmit safely. Complete only after confirmation. Handle interruption between submission and checkpoint persistence using idempotent version-specific operations and current-state checks.
+- Keep FTS fallback during provider outages or missing Vectorize binding. Preserve a durable recovery path for pending jobs; no silent completion in degraded mode.
+- **Acceptance:** Existing indexing behaviors remain green; new tests cover duplicate/out-of-order versions, concurrent edits and deletes, stale lease recovery, mutation submission interruption, verification delay, missing binding, transient provider errors and superseded cleanup.
+- **Verification:** Both domain consumers target outbox jobs with existing per-record leases, bounded version cleanup, watermarks and expected-ID verification. Scoped Notes and Assistant Memory indexing and E2E tests passed, including provider outage, version changes and permanent deletion.
+
+
+### `WKR-055` — Migrate All Indexing Producers
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-052`, `WKR-054`
+- **Files:** `worker/src/memories/repository.ts`, `worker/src/memories/routes.ts`, `worker/src/memories/dispatch.ts`, `worker/src/assistant-memory/repository.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/assistant-memory/routes.ts`, `worker/src/assistant-memory/import.ts`, `worker/src/index.ts`, related repository/route/import/capture tests
+- Persist indexing jobs within the same D1 transaction as Notes and Assistant Memory create/update/delete (including FTS and mutation replay updates). Cover dashboard CRUD, capture tool mutations, explicit `remember`/`forget`, bulk imports, automatic extraction writes and administrative reindex operations. Use stable logical keys scoped by domain, owner, record, version and operation; no unnecessary jobs for unchanged mutations or replay.
+- Invoke the shared immediate publisher after successful commits, including partial capture successes and each committed batch of imports. Publication failure cannot turn a committed save into a reported failure. Use the same mechanism for all entry points; recovery covers commits interrupted before publication.
+- Remove direct request-path calls to `processMemoryIndexWork` / `processAssistantMemoryIndexWork` when that producer is switched. Preserve legacy compatibility as needed for the migration window; coordinate legacy and new processing to prevent overlapping ownership (`WKR-059`).
+- **Acceptance:** Every committed mutation path produces the corresponding atomic outbox intent; rolled-back/unchanged/replayed mutations do not generate duplicate work; bulk import handles bounded publication; capture and dashboard responses do not wait for embedding or Vectorize; existing CRUD, provenance and keyword search behavior remain unchanged.
+- **Verification:** Dashboard, import and capture mutations create atomic index intent and publish committed work asynchronously. Repository, import, dashboard and mocked capture/E2E tests passed.
+
+
+### `WKR-056` — Transactional Background Extraction Job Creation
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-052`
+- **Files:** `worker/src/index.ts`, `worker/src/history.ts`, `worker/src/db.ts`, `worker/src/types/history.ts`, `worker/src/types/assistant-memory.ts`, `worker/test/capture.test.ts`, `worker/test/history-capture.test.ts`
+- Atomically create `memory.extract` outbox intent with successful capture finalization. Cover both `saveHistoryTurn` (history-backed captures) and capture-state-only completions (`saveCaptureResponse`), including the grounded search nonreplayable path. Refactor completion boundaries as required so a committed replay response or search completion marker cannot bypass an eligible extraction intent on request retry. Do not enqueue from approval/authorization/error paths or resurrect deleted conversations.
+- Preserve eligibility: successful status, no failure, nonempty current transcript, no explicit `assistant-memory` action, no deleted thread/capture. Grounded search and Notes actions remain eligible. Deduplicate by `(user_id, client_capture_id)` and job type; replay responses must not schedule twice.
+- Reference durable history where possible. For non-history captures retain minimum transcript input in D1; preserve extraction/replay dependencies beyond the existing 24-hour capture/journal pruning TTL while jobs remain resumable (or checkpoint independently of those expiring rows). Integrate capture deletion so pending jobs and retained input/checkpoint data are cancelled/cleaned, with concurrent deletion handled by the consumer.
+- Immediately publish after completion commit; remove the direct `waitUntil(runBackgroundMemoryExtraction(...))` path at extraction cutover. Preserve the existing capture response and status codes.
+- **Acceptance:** Trigger/skip matrix, grounded search, no-history captures, retry/replay, failed transactions, failed publication, deletion races and capture-state pruning are covered. No historical extraction backfill.
+- **Verification:** History and state-only capture finalization atomically create eligible extraction intent, including grounded captures. Capture tests cover trigger/skip, replay, persistence failure, deleted threads and expired retained state.
+
+
+### `WKR-057` — Resumable Background Extraction Consumer
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-053`, `WKR-055`, `WKR-056`
+- **Files:** `worker/src/assistant-memory/background.ts`, `worker/src/assistant-memory/extract.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/assistant-memory/repository.ts`, `worker/src/types/assistant-memory.ts`, `worker/src/db.ts`, `worker/test/assistant-memory-background.test.ts`
+- Replace the insert-once `bg-memory-extraction` started marker with recoverable job claims/checkpoints. Load the eligible current transcript and core profile; reuse the existing structured Gemini extraction helper, prompt framing, timeout, five-candidate/500-character bounds, and `core: false` / `source: "auto"` behavior. Queue execution must be independent of watch response delivery.
+- Persist validated candidates and token usage before dispatching candidates. Reuse the checkpoint after retry, retaining deterministic `bg-memory-${index}` identity and durable mutation plans/replay records; resume transient candidate failures while preserving already committed successes. Persist per-candidate results/progress or use the existing durable replay records to derive them. A crash before the checkpoint may repeat the read-only Gemini call; a committed checkpoint avoids re-extraction and reordered candidate identity conflicts. Account for prompt tokens idempotently through durable state.
+- Check user/capture eligibility and deletion before extraction and each candidate write; enforce the deletion and job-ownership guard in the mutation transaction to close the check/write race. Clean up retained extraction input/checkpoints when cancelled and prevent a stale worker from committing after cancellation or losing its claim. Preserve existing duplicate and ambiguity rules and avoid overwriting explicit user corrections on retry.
+- Each committed new memory emits its indexing outbox intent atomically via `WKR-055`; publish through the shared publisher. Mark extraction complete only when all candidates have reached a durable outcome. Retry transient Gemini/candidate errors through durable retry state; terminal failures remain in D1. Avoid returning failed outcomes that the queue would mistakenly acknowledge as successful.
+- **Acceptance:** Mocked tests cover model timeout/429/5xx, invalid payload, duplicate delivery, crash before/after checkpoint, partially saved candidates, deterministic replay and token accounting, capture deletion before/during writes, expiry/pruning, user isolation, provenance and generated indexing work. Existing extraction and import constraints remain intact.
+- **Verification:** The extraction consumer checkpoints candidates and prompt usage, resumes deterministic writes with claim/deletion guards, and publishes candidate indexing work. Nineteen focused extraction tests passed, including provider failures, bounds, retention, partial success, user isolation, ambiguity and explicit correction.
+
+
+### `WKR-058` — Failed Job Recovery, Redrive and Observability
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-052`, `WKR-054`, `WKR-057`
+- **Files:** `worker/src/outbox.ts`, `worker/src/index.ts`, `worker/test/outbox.test.ts`, `docs/notes-migration.md`
+- Use D1 as the durable record of failed jobs instead of a DLQ. Define application retry limits for both job types, abandoned delivery thresholds, terminal reasons, and an operator redrive procedure. Allow controlled redrive of eligible failed jobs with the same stable identity/checkpoints, reset the appropriate retry budget and publish through the normal mechanism. Revalidate current memory/capture state and ownership. Redrive must never re-enable deleted or superseded extraction and indexing jobs incorrectly.
+- Add structured logs with job ID/type, lifecycle transition, attempts, age and sanitized error metadata. Never log transcripts, extracted personal facts, credentials, or raw provider payloads. Document D1 queries for pending/published/stale/failed jobs, oldest age, retry counts and terminal reasons, alongside Cloudflare queue backlog and Worker metrics.
+- Define bounded job retention/pruning for completed and cancelled rows and failed job payloads. Preserve dedupe/replay protection for the required lifetime and recoverability of pending work; document any expiry of extraction data that makes late redrive impossible. Keep operational tooling internal (D1 queries/commands and logs); no dashboard or watch UI changes required.
+- **Acceptance:** Exhausted Cloudflare deliveries, expired messages and repeated pre-claim crashes recover or transition terminally within durable budgets; failures remain inspectable; redrive preserves idempotency; pruning does not lose pending jobs or resurrect completed captures; sanitized logs and operational commands are tested/documented.
+- **Verification:** Durable retry/recovery budgets, guarded redrive, sanitized lifecycle logging and bounded payload compaction are implemented. Outbox tests cover redrive, expired claims, progress exhaustion and retention. Operational SQL was syntax-checked against the full local schema.
+
+
+### `WKR-059` — Existing Index Work Migration and Legacy Queue Cleanup
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-055`, `WKR-057`, `WKR-058`
+- **Files:** `worker/migrations/` (additive backfill/cleanup migrations as needed), `worker/src/index.ts`, `worker/src/index-work.ts`, `worker/wrangler.toml`, `worker/test/e2e/migrationRollout.e2e.test.ts`, `README.md`, `docs/notes-migration.md`
+- Plan an explicit cutover from the minute cron and existing `memory_index_work` / `assistant_memory_index_work` tables. Provision queues and deploy compatible schema first; quiesce or coordinate legacy consumers and in-flight leases before new consumers process the same records. Ensure concurrent old-version mutation producers cannot leave a gap between backfill and cutover. Use a documented bounded, idempotent backfill/reconciliation for both domains.
+- Preserve outstanding upserts, deletes, attempts, next-attempt timing and submitted Vectorize watermark/mutation checkpoints. Keep per-memory serialization across handoff; a pending deletion must never disappear. In-flight legacy `waitUntil` extraction must settle or be accounted for at cutover; do not backfill historical captures.
+- Switch both indexing/extraction producers and consumers, remove direct legacy processing and the minute drain, and leave only the five-minute outbox recovery schedule. Verify outstanding jobs drain and document rollback with a compatible Worker/schema and preservation/reconstruction of outstanding work. Retain legacy tables through the rollback window; remove redundant work tables/columns via a separately applied cleanup migration after rollback compatibility is no longer required. Keep per-memory lease protection unless superseded by an equivalent verified mechanism.
+- Update administrative vector rebuild commands to create version-aware outbox work for current records and verify lost-index rebuilds even when a prior job for that record/version was completed.
+- **Acceptance:** Incremental migration with seeded pending deletes/upserts, submitted mutations and active leases preserves jobs and checkpoints; repeat backfill is safe; cutover/rollback handles concurrent or in-flight writes; no minute polling or request-triggered legacy drain remains after cutover; clean install and vector rebuild work.
+- **Verification:** Bounded idempotent handoff preserves legacy delete/upsert attempts and mutation checkpoints and retains per-record leases. Mocked handoff and lost-index rebuild passed. Cutover, rollback and post-rollback-window cleanup are documented; the live cutover has not been performed.
+
+
+### `WKR-060` — End-to-End Verification and Documentation
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-058`, `WKR-059`
+- **Files:** `worker/test/e2e/notesAndMemory.e2e.test.ts`, `worker/test/e2e/migrationRollout.e2e.test.ts`, `worker/test/capture.test.ts`, `README.md`, `docs/design-doc.md`, `docs/notes-migration.md`, `docs/tickets.md`
+- Exercise the complete flow in mocked E2E tests: capture/dashboard save → atomic outbox → immediate Queue send → targeted consumer → Vectorize confirmation → durable completion. Include failed send recovered by scheduled publication, duplicate delivery and out-of-order edits/deletes, stalled/discarded delivery recovery, and provider outage with keyword fallback.
+- Exercise grounded capture immediate answer → durable extraction job → resumable extraction → auto-provenance memory save → indexing outbox → follow-up recall; verify capture replay, explicit `remember`/`forget`, no-history captures and deletion safety. Test terminal failure, operator redrive and bounded recovery without DLQs.
+- Document queue provisioning/bindings, five-minute recovery schedule, job lifecycle and retry budgets, D1 recovery/redrive and retention, vector rebuild, cutover/rollback, local testing, and opt-in live deployment checks. Update current architecture references to minute polling and synchronous `waitUntil` extraction; preserve historical ticket records.
+- **Acceptance:** `cd worker && npm run typecheck && npm test` passes with zero live network calls; clean and incremental migrations apply in isolated local D1; existing API/watch/dashboard behavior and all Wave 20 durability cases pass. Live queue delivery, cron recovery, Gemini/Vectorize operations, dashboard and physical watch checks are documented separately and only claimed after actual verification.
+- **Verification:** Full local `npm run typecheck && npm test` passed (37 files, 301 tests), followed by passing targeted suites for the final retention/rebuild and extraction review changes (4 files/19 tests and 3 files/29 tests). Clean `0001`–`0015` and seeded incremental `0014`→`0015` Wrangler D1 application passed, preserving a legacy pending deletion and mutation checkpoint. All provider interactions in tests used mocks. Terra implementation and review feedback was applied across outbox, indexing, and extraction. The local implementation is committed on `feat/queues`; production queue provisioning, deployment and opt-in live checks remain pending.

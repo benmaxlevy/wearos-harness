@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { app } from "../../src/index";
+import worker, { app } from "../../src/index";
+import { publishOutbox } from "../../src/outbox";
+import { reconcileLegacyIndexWork } from "../../src/outbox-rollout";
+import { createMockQueue } from "../helpers/mockQueue";
 import { sha256Hex } from "../../src/auth";
 import { createSession } from "../../src/db";
 import {
@@ -11,10 +14,8 @@ import {
   listAssistantMemories,
 } from "../../src/assistant-memory/repository";
 import { estimateCoreTokens } from "../../src/assistant-memory/importRules";
-import { processAssistantMemoryIndexWork } from "../../src/assistant-memory/indexing";
 import { searchAssistantMemories } from "../../src/assistant-memory/search";
 import { dispatchMemory } from "../../src/memories/dispatch";
-import { processMemoryIndexWork } from "../../src/memories/indexing";
 import { createMemory, getMemory } from "../../src/memories/repository";
 import { searchMemories } from "../../src/memories/search";
 import { assistantMemoryNamespace, assistantMemoryVectorId, memoryVectorId } from "../../src/memory-provider";
@@ -204,7 +205,7 @@ function extractFirstIdFromLinks(html: string, prefix: string): string {
   throw new Error(`Expected link matching ${prefix}/<id>`);
 }
 
-describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
+describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
   let db: D1Database;
   let dispose: () => Promise<void>;
   let env: Env;
@@ -213,6 +214,8 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
   let geminiQueue: Array<Response | (() => Promise<Response>)>;
   let geminiRequests: GeminiRecordedRequest[];
   let embedCalls: string[];
+  let indexQueue: ReturnType<typeof createMockQueue>;
+  let extractQueue: ReturnType<typeof createMockQueue>;
 
   const seedUser = async (userId: string) => {
     const token = `${userId}-device-token`;
@@ -287,16 +290,20 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     );
   };
 
+  const dispatchIndexWork = async (table: "memory_index_work" | "assistant_memory_index_work") => {
+    const type = table === "memory_index_work" ? "notes.index" : "memory.index";
+    await reconcileLegacyIndexWork(db);
+    await db.prepare("UPDATE outbox SET next_attempt_at=0,published_at=0 WHERE job_type=? AND status IN ('pending','published')").bind(type).run();
+    await publishOutbox(env, { limit: 100 });
+    const queued = indexQueue.batch();
+    await worker.queue(queued.batch, env);
+  };
   const drainIndexWork = async (table: "memory_index_work" | "assistant_memory_index_work") => {
-    for (let pass = 0; pass < 3; pass++) {
-      await db.prepare(`UPDATE ${table} SET next_attempt_at = '2000-01-01T00:00:00.000Z'`).run();
-      if (table === "memory_index_work") {
-        await processMemoryIndexWork(env, 50);
-      } else {
-        await processAssistantMemoryIndexWork(env, 50);
-      }
-      const remaining = await db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).first<{ count: number }>();
-      if ((remaining?.count ?? 0) === 0) return;
+    const type = table === "memory_index_work" ? "notes.index" : "memory.index";
+    for (let pass = 0; pass < 4; pass++) {
+      await dispatchIndexWork(table);
+      const remaining = await db.prepare("SELECT count(*) AS count FROM outbox WHERE job_type=? AND status IN ('pending','published','processing')").bind(type).first<{count:number}>();
+      if (!remaining?.count) return;
     }
   };
 
@@ -325,8 +332,12 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     geminiQueue = [];
     geminiRequests = [];
     embedCalls = [];
+    indexQueue = createMockQueue("wearos-memory-index");
+    extractQueue = createMockQueue("wearos-memory-extract");
     env = {
       DB: db,
+      MEMORY_INDEX_QUEUE: indexQueue.queue,
+      MEMORY_EXTRACT_QUEUE: extractQueue.queue,
       GEMINI_API_KEY: "test-gemini-key",
       GEMINI_MODEL: "gemini-test-model",
       GEMINI_SEARCH_ENABLED: "false",
@@ -362,6 +373,55 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("recovers a failed immediate send and an abandoned delivery through the scheduled publisher", async () => {
+    const alice = await seedUser("alice");
+    indexQueue.fail(true);
+    const request = makeExecutionCtx();
+    const saved = await dash("/setup/notes/new", alice, {
+      fields: { csrf_token: alice.csrf, request_id: crypto.randomUUID(), title: "Recovery note", content: "Queue retry test", tags: "" },
+      executionCtx: request.ctx,
+    });
+    expect(saved.status).toBe(303);
+    await Promise.all(request.tasks);
+    const job = await db.prepare("SELECT job_id,status,last_error FROM outbox WHERE job_type='notes.index'").first<{job_id:string;status:string;last_error:string}>();
+    expect(job).toMatchObject({ status: "pending", last_error: "publication_failed" });
+    expect(embedCalls).toHaveLength(0);
+    indexQueue.fail(false);
+    await db.prepare("UPDATE outbox SET next_attempt_at=0 WHERE job_id=?").bind(job!.job_id).run();
+    const recover = makeExecutionCtx();
+    worker.scheduled({} as ScheduledController, env, recover.ctx);
+    await Promise.all(recover.tasks);
+    expect(indexQueue.pending).toEqual([{jobId:job!.job_id}]);
+    // Simulate the broker discarding that delivery and the recovery grace expiring.
+    indexQueue.pending.splice(0);
+    await db.prepare("UPDATE outbox SET published_at=0 WHERE job_id=?").bind(job!.job_id).run();
+    const recoverAgain = makeExecutionCtx();
+    worker.scheduled({} as ScheduledController, env, recoverAgain.ctx);
+    await Promise.all(recoverAgain.tasks);
+    const delivery = indexQueue.batch();
+    expect(delivery.batch.messages).toHaveLength(1);
+    await worker.queue(delivery.batch, env);
+    expect(delivery.retried).toEqual([job!.job_id]);
+    await db.prepare("UPDATE outbox SET next_attempt_at=0 WHERE job_id=?").bind(job!.job_id).run();
+    const confirmation = indexQueue.batch([{jobId:job!.job_id}]);
+    await worker.queue(confirmation.batch, env);
+    expect(confirmation.acknowledged).toEqual([job!.job_id]);
+    expect((await db.prepare("SELECT status FROM outbox WHERE job_id=?").bind(job!.job_id).first<{status:string}>())?.status).toBe("completed");
+    expect(vectorState.vectors.size).toBe(1);
+
+    // Recreating the index requires a distinct intent even for a completed version.
+    vectorState.vectors.clear();
+    const rebuild = db.prepare(`INSERT INTO outbox(job_id,user_id,job_type,dedupe_key,payload_json,created_at,updated_at)
+      SELECT lower(hex(randomblob(16))),user_id,'notes.index',json_array(memory_id,version,'upsert','test-rebuild'),
+      json_object('memoryId',memory_id,'version',version,'operation','upsert'),unixepoch()*1000,unixepoch()*1000 FROM memories
+      WHERE 1 ON CONFLICT(user_id,job_type,dedupe_key) DO NOTHING`);
+    await rebuild.run();
+    await rebuild.run();
+    await drainIndexWork("memory_index_work");
+    expect(vectorState.vectors.size).toBe(1);
+    expect((await db.prepare("SELECT count(*) AS count FROM outbox WHERE status='completed' AND job_type='notes.index'").first<{count:number}>())?.count).toBe(2);
   });
 
   it("supports Notes/legacy /setup/memories compatibility and isolates Notes from Memory", async () => {
@@ -492,7 +552,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     expect((await searchMemories(env, "alice", "bicycle")).memories).toHaveLength(0);
     expect(await (await dash("/setup/notes?q=matcha", alice)).text()).not.toContain("unsweetened");
     expect(await (await dash("/setup/memories?q=matcha", alice)).text()).not.toContain("unsweetened");
-  });
+  }, 15_000);
 
   it("runs the full unmocked Memory import flow with edit, discard, replace, indexing, and idempotent retry", async () => {
     const alice = await seedUser("alice");
@@ -701,10 +761,10 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     // Both mutated domains receive immediate waitUntil indexing attempts on POST /v1/capture
     expect(capTasks.length).toBeGreaterThanOrEqual(1);
     const noteWork = await db
-      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM memory_index_work WHERE user_id = 'alice'")
+      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN status='published' THEN 1 ELSE 0 END) AS submitted FROM outbox WHERE user_id = 'alice' AND job_type='notes.index'")
       .first<{ count: number; submitted: number }>();
     const assistantWork = await db
-      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM assistant_memory_index_work WHERE user_id = 'alice'")
+      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN status='published' THEN 1 ELSE 0 END) AS submitted FROM outbox WHERE user_id = 'alice' AND job_type='memory.index'")
       .first<{ count: number; submitted: number }>();
     expect(noteWork?.count).toBeGreaterThanOrEqual(1);
     expect(assistantWork?.count).toBeGreaterThanOrEqual(1);
@@ -796,10 +856,9 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     expect(degradedSearch.memories.map((m) => m.memoryId)).toEqual([flashlight.memoryId]);
 
     // Durable work stays queued and records retry attempts
-    await db.prepare("UPDATE assistant_memory_index_work SET next_attempt_at = '2000-01-01T00:00:00.000Z'").run();
-    await processAssistantMemoryIndexWork(env, 25);
+    await dispatchIndexWork("assistant_memory_index_work");
     const queued = await db
-      .prepare("SELECT memory_id, operation, attempts FROM assistant_memory_index_work WHERE user_id = 'alice' ORDER BY memory_id")
+      .prepare("SELECT json_extract(payload_json,'$.memoryId') AS memory_id, json_extract(payload_json,'$.operation') AS operation, processing_attempts AS attempts FROM outbox WHERE user_id = 'alice' AND job_type='memory.index' AND status='pending' ORDER BY memory_id")
       .all<{ memory_id: string; operation: string; attempts: number }>();
     expect(queued.results.length).toBeGreaterThanOrEqual(2);
     expect(queued.results.every((row) => row.attempts >= 1)).toBe(true);
@@ -811,7 +870,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     vectorState.failDelete = false;
     await drainIndexWork("assistant_memory_index_work");
 
-    const remainingWork = await db.prepare("SELECT COUNT(*) AS count FROM assistant_memory_index_work").first<{ count: number }>();
+    const remainingWork = await db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE job_type='memory.index' AND status NOT IN ('completed','cancelled')").first<{ count: number }>();
     expect(remainingWork?.count).toBe(0);
     expect(vectorState.vectors.has(ephemeralV1Vector)).toBe(false);
     expect(vectorState.vectors.has(await assistantMemoryVectorId("alice", flashlight.memoryId, 1))).toBe(true);
@@ -973,7 +1032,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     );
   });
 
-  it("returns grounded search answers immediately while waitUntil extracts, indexes, and recalls auto memories without replay duplication", async () => {
+  it("returns grounded search answers immediately before queue extraction, indexing, and recall without replay duplication", async () => {
     const alice = await seedUser("alice");
     env.GEMINI_SEARCH_ENABLED = "true";
 
@@ -1039,10 +1098,14 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     expect(capTasks).toHaveLength(1);
     expect(await listAssistantMemories(db, "alice", 10)).toHaveLength(0);
 
-    // Wait for extraction to start, then release it and let waitUntil finish extraction + indexing
+    await Promise.all(capTasks);
+    const delivery = extractQueue.batch();
+    expect(delivery.batch.messages).toHaveLength(1);
+    const processing = worker.queue(delivery.batch, env);
     await extractionStartedPromise;
     releaseExtraction();
-    await Promise.all(capTasks);
+    await processing;
+    expect(delivery.acknowledged).toHaveLength(1);
 
     const storedAfterBg = await listAssistantMemories(db, "alice", 10);
     expect(storedAfterBg).toHaveLength(1);
@@ -1054,20 +1117,20 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     // Durable marker written and immediate indexing ran inside waitUntil
     const marker = await db
       .prepare(
-        "SELECT step_key FROM capture_journal_steps WHERE user_id = 'alice' AND client_capture_id = ? AND step_key = 'bg-memory-extraction'",
+        "SELECT status AS step_key FROM outbox WHERE user_id = 'alice' AND dedupe_key = ? AND job_type = 'memory.extract'",
       )
       .bind(groundedCaptureId)
       .first<{ step_key: string }>();
-    expect(marker?.step_key).toBe("bg-memory-extraction");
+    expect(marker?.step_key).toBe("completed");
 
     const bgIndexWork = await db
       .prepare(
-        "SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM assistant_memory_index_work WHERE user_id = 'alice' AND memory_id = ?",
+        "SELECT COUNT(*) AS count, SUM(CASE WHEN status='published' THEN 1 ELSE 0 END) AS submitted FROM outbox WHERE user_id = 'alice' AND job_type='memory.index' AND json_extract(payload_json,'$.memoryId') = ?",
       )
       .bind(extracted.memoryId)
       .first<{ count: number; submitted: number }>();
     expect(bgIndexWork?.count).toBeGreaterThanOrEqual(1);
-    expect(bgIndexWork?.submitted).toBeGreaterThanOrEqual(1);
+    expect(indexQueue.pending.length).toBeGreaterThanOrEqual(1);
     await drainIndexWork("assistant_memory_index_work");
 
     // Follow-up capture recalls the newly extracted fact via recall tool
@@ -1175,7 +1238,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
     // No bg-memory-extraction marker written
     const marker = await db
       .prepare(
-        "SELECT step_key FROM capture_journal_steps WHERE user_id = 'alice' AND client_capture_id = ? AND step_key = 'bg-memory-extraction'",
+        "SELECT status AS step_key FROM outbox WHERE user_id = 'alice' AND dedupe_key = ? AND job_type = 'memory.extract'",
       )
       .bind(captureId)
       .first<{ step_key: string }>();

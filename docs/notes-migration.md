@@ -8,7 +8,7 @@ Rollback requires a capture drain: stop accepting new captures and let all in-fl
 
 ## Wave 18–19 Memory, Import, and Provenance migrations (`0001`–`0014`)
 
-Apply D1 migrations in order before deploying the Worker and minute cron trigger:
+Apply D1 migrations in order before deploying the Worker and its scheduled trigger:
 
 | Range | Purpose |
 | :--- | :--- |
@@ -29,6 +29,109 @@ Migrations `0011`–`0014` are strictly additive and leave existing Notes rows, 
 ### Operational notes
 
 - **Core profile bound:** Pinned assistant memories are capped at `500` estimated tokens (`ceil(UTF-8 bytes / 3) + 4` per record) enforced atomically during add, edit, pin, and import confirmation. Core content is always injected as untrusted data, never instructions.
-- **Durable indexing & outage recovery:** Notes (`memory_index_work` / `memory_index_leases`) and Assistant Memory (`assistant_memory_index_work` / `assistant_memory_index_leases`) share the same Vectorize index (`MEMORY_VECTORS`, 768 dims, cosine) with distinct hashed namespaces and global vector IDs (`assistant-memory` domain). Saves and keyword (FTS) fallback continue to work during Gemini embedding or Vectorize outages; failed items remain queued with exponential backoff and lease protection until the minute cron drains and confirms the Vectorize watermark. Dashboard POSTs, confirmed imports, `POST /v1/capture`, and Wave 19 background `waitUntil` extraction (when `savedCount > 0`) trigger immediate `waitUntil` processing for each mutated domain (`processMemoryIndexWork` / `processAssistantMemoryIndexWork`), backed by the minute `scheduled()` cron. Deleted/superseded records are checked against canonical D1 state and cannot be resurrected.
+- **Durable indexing & outage recovery:** Notes and Assistant Memory share `MEMORY_VECTORS` with isolated namespaces. The D1 transactional outbox retains mutation intents and Queue consumers process them with per-record leases. Keyword search remains available during provider outages. See [Queue cutover and recovery](#queue-cutover-and-recovery).
 - **Import snapshot concurrency guard:** To stay safely under D1's 100 KB bound-parameter limit during atomic commit validation, import reviews enforce `MAX_IMPORT_SNAPSHOT_RECORDS = 1000`, `MAX_IMPORT_SNAPSHOT_BYTES = 250000`, and `MAX_IMPORT_CONCURRENCY_PARAM_BYTES = 90000` (compact `[memory_id, version]` snapshot tuples).
 - **Abandoned import cleanup:** Pending or completed rows in `assistant_memory_imports` persist until removed. Operators should periodically prune old rows (for example, deleting rows older than a chosen retention window via `wrangler d1 execute`) so review snapshots do not accumulate indefinitely.
+
+## Queue cutover and recovery
+
+Wave 20 introduces additive migration `0015_outbox.sql`. The new Worker uses `wearos-memory-index` (`MEMORY_INDEX_QUEUE`, batch 5, concurrency 2, retry setting 20) and `wearos-memory-extract` (`MEMORY_EXTRACT_QUEUE`, batch 1, concurrency 2, retry setting 10). Both batch timeouts are one second. Messages contain only `{jobId}`. D1 remains authoritative and the five-minute cron recovers abandoned deliveries.
+
+### Cutover
+
+1. Back up D1, provision both queues and apply `0015` before changing Worker code.
+2. Coordinate a maintenance window and pause incoming mutations and captures. Disable the old minute trigger and wait for old Worker requests, `waitUntil` work, and index leases to settle. Do not allow legacy and new consumers to submit concurrent Vectorize mutations.
+3. Deploy the new Worker with both producer/consumer bindings and the five-minute trigger, then resume traffic. The recovery schedule transfers up to 100 old work records per domain per invocation in a D1 transaction. Job identity, operation, version, retry count, due time and submitted mutation checkpoint transfer together. Original per-memory leases remain in place. Verify both legacy work tables drain. Repeating reconciliation is safe after an interruption.
+4. Retain both legacy tables and lease tables for rollback. A later cleanup migration can remove redundant legacy tables after the rollback window ends. Historical captures are excluded from extraction backfill.
+
+### Monitoring and redrive
+
+D1 uses Unix milliseconds for outbox times. Inspect backlog and failures using D1 console or `wrangler d1 execute` in the intended environment:
+
+```sql
+SELECT job_type,status,count(*) AS jobs,min(created_at) AS oldest_ms,
+       max(processing_attempts) AS max_processing_attempts,
+       max(recovery_attempts) AS max_recovery_attempts
+FROM outbox GROUP BY job_type,status;
+SELECT job_id,job_type,publication_attempts,processing_attempts,recovery_attempts,last_error
+FROM outbox WHERE status='failed' ORDER BY updated_at;
+SELECT job_id,job_type,status,next_attempt_at,published_at,lease_expires_at
+FROM outbox WHERE status IN ('pending','published','processing') ORDER BY next_attempt_at LIMIT 100;
+```
+
+Jobs transition from pending to published or processing, then to completed, cancelled, failed, or pending for retry. Active claims are fenced by their lease token. Index provider retries have a 20-attempt budget and extraction retries a 10-attempt budget, with delayed backoff. Recovery of discarded or abandoned deliveries and repeated verification/lease contention shares a separate 20-attempt durable budget. Missing Vectorize infrastructure defers work without consuming that budget. Failed jobs remain inspectable. The internal `redriveOutboxJob` helper checks job ownership and current source eligibility, resets retry budgets and publishes the existing identity and checkpoint. Compare D1 backlog age with Cloudflare queue backlog, failed deliveries, Worker invocation errors and `[outbox]` lifecycle logs. Failed extraction payloads are cleared after 30 days, ending their redrive eligibility. Completed or cancelled extraction payloads and checkpoints are cleared immediately. After 30 days, completed and cancelled index payloads are compacted to identity tombstones. The dedupe key, state and lifecycle metadata remain for replay protection and supersession checks.
+
+For operator-driven redrive from the D1 console, replace the job and user IDs below with the inspected failed job and its owner. This equivalent guarded update preserves its identity and checkpoint. The five-minute publisher sends the eligible job.
+
+```sql
+UPDATE outbox
+SET status='pending', processing_attempts=0, publication_attempts=0,
+    recovery_attempts=0, next_attempt_at=unixepoch()*1000,
+    updated_at=unixepoch()*1000, published_at=NULL,
+    lease_token=NULL, lease_expires_at=NULL, last_error=NULL
+WHERE job_id='JOB_ID' AND user_id='USER_ID' AND status='failed'
+AND (
+  (job_type='memory.extract' AND payload_json<>'{}'
+   AND NOT EXISTS (SELECT 1 FROM deleted_conversation_captures d
+     WHERE d.user_id=outbox.user_id AND d.client_capture_id=outbox.dedupe_key)
+   AND (EXISTS (SELECT 1 FROM capture_state s WHERE s.user_id=outbox.user_id
+        AND s.client_capture_id=outbox.dedupe_key AND length(s.extraction_transcript)>0)
+     OR EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations c
+        ON c.user_id=t.user_id AND c.conversation_id=t.conversation_id
+        WHERE t.user_id=outbox.user_id AND t.client_capture_id=outbox.dedupe_key AND c.deleted_at IS NULL)))
+  OR (job_type='notes.index' AND (
+     (json_extract(payload_json,'$.operation')='upsert' AND EXISTS (SELECT 1 FROM memories m
+       WHERE m.user_id=outbox.user_id AND m.memory_id=json_extract(payload_json,'$.memoryId')
+       AND m.version=json_extract(payload_json,'$.version')))
+     OR (json_extract(payload_json,'$.operation')='delete' AND NOT EXISTS (SELECT 1 FROM memories m
+       WHERE m.user_id=outbox.user_id AND m.memory_id=json_extract(payload_json,'$.memoryId')))))
+  OR (job_type='memory.index' AND (
+     (json_extract(payload_json,'$.operation')='upsert' AND EXISTS (SELECT 1 FROM assistant_memories m
+       WHERE m.user_id=outbox.user_id AND m.memory_id=json_extract(payload_json,'$.memoryId')
+       AND m.version=json_extract(payload_json,'$.version')))
+     OR (json_extract(payload_json,'$.operation')='delete' AND NOT EXISTS (SELECT 1 FROM assistant_memories m
+       WHERE m.user_id=outbox.user_id AND m.memory_id=json_extract(payload_json,'$.memoryId')))))
+);
+```
+
+### Index rebuild
+
+After backing up D1, choose a distinct rebuild identifier for each intentional rebuild. Run the following against the intended D1 database, replacing `rebuild-2026-12-21` with the operation identifier. Re-running with the same identifier deduplicates the rebuild; a later rebuild gets a new identifier.
+
+```sql
+INSERT INTO outbox(job_id,user_id,job_type,dedupe_key,payload_json,created_at,updated_at)
+SELECT lower(hex(randomblob(16))),user_id,'notes.index',json_array(memory_id,version,'upsert','rebuild-2026-12-21'),
+       json_object('memoryId',memory_id,'version',version,'operation','upsert'),unixepoch()*1000,unixepoch()*1000 FROM memories
+WHERE 1 ON CONFLICT(user_id,job_type,dedupe_key) DO NOTHING;
+INSERT INTO outbox(job_id,user_id,job_type,dedupe_key,payload_json,created_at,updated_at)
+SELECT lower(hex(randomblob(16))),user_id,'memory.index',json_array(memory_id,version,'upsert','rebuild-2026-12-21'),
+       json_object('memoryId',memory_id,'version',version,'operation','upsert'),unixepoch()*1000,unixepoch()*1000 FROM assistant_memories
+WHERE 1 ON CONFLICT(user_id,job_type,dedupe_key) DO NOTHING;
+```
+
+### Rollback
+
+Pause traffic and new queue consumers, disable scheduled publishing, and let active queue claims and per-memory leases settle. Keep the additive schema and outstanding outbox rows. Restore a compatible Worker capable of draining the outbox, or reconstruct unfinished index jobs in the legacy tables from their payloads and checkpoints while traffic is paused. Extraction jobs must settle or be preserved for a later queue-enabled deployment. Verify pending deletes and submitted mutations survive the handoff before allowing legacy consumers to resume. Do not remove the outbox or legacy schema while either version requires it.
+
+When rolling back to the minute-drain Worker, the following reconstruction is repeatable while producers and consumers are paused. A partially submitted checkpoint starts again with idempotent version-specific provider operations. Keep the outbox rows for a later forward migration.
+
+```sql
+INSERT OR IGNORE INTO memory_index_work(user_id,memory_id,version,operation,attempts,next_attempt_at,submitted_at,mutation_id)
+SELECT user_id,json_extract(payload_json,'$.memoryId'),json_extract(payload_json,'$.version'),
+       json_extract(payload_json,'$.operation'),processing_attempts,
+       strftime('%Y-%m-%dT%H:%M:%fZ',next_attempt_at/1000.0,'unixepoch'),
+       CASE WHEN coalesce(json_extract(checkpoint_json,'$.phase'),'verify')='verify' THEN json_extract(checkpoint_json,'$.submittedAt') END,
+       CASE WHEN coalesce(json_extract(checkpoint_json,'$.phase'),'verify')='verify' THEN json_extract(checkpoint_json,'$.mutationId') END
+FROM outbox WHERE job_type='notes.index' AND status IN ('pending','published','processing');
+INSERT OR IGNORE INTO assistant_memory_index_work(user_id,memory_id,version,operation,attempts,next_attempt_at,submitted_at,mutation_id)
+SELECT user_id,json_extract(payload_json,'$.memoryId'),json_extract(payload_json,'$.version'),
+       json_extract(payload_json,'$.operation'),processing_attempts,
+       strftime('%Y-%m-%dT%H:%M:%fZ',next_attempt_at/1000.0,'unixepoch'),
+       CASE WHEN coalesce(json_extract(checkpoint_json,'$.phase'),'verify')='verify' THEN json_extract(checkpoint_json,'$.submittedAt') END,
+       CASE WHEN coalesce(json_extract(checkpoint_json,'$.phase'),'verify')='verify' THEN json_extract(checkpoint_json,'$.mutationId') END
+FROM outbox WHERE job_type='memory.index' AND status IN ('pending','published','processing');
+```
+
+### Local and live verification
+
+Run `cd worker && npm run typecheck && npm test` against mocked providers and isolated local D1. Verify clean and incremental D1 migration application. Separately opt in to check real queue delivery, retry and scheduled recovery, live Gemini and Vectorize, dashboard CRUD and physical watch capture/replay on a deployed test environment.
