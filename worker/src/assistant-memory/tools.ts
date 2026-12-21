@@ -4,10 +4,11 @@ import type { Env } from '../types/env';
 import type { CaptureAction } from '../types/capture';
 import { searchAssistantMemories } from './search';
 import { createAssistantMemory, updateAssistantMemory, deleteAssistantMemory, getAssistantMemory } from './repository';
+import { normalizeMemoryText, tokenizeMemoryText } from './importRules';
 
 const text = { type: 'STRING' };
 export const ASSISTANT_MEMORY_TOOLS: GeminiFunctionDeclaration[] = [
-  { name: 'remember', description: 'Save a durable personal fact or correct an identified memory. Call this FIRST (before answering or using web search) whenever the utterance mentions a new durable fact, even in passing—e.g., family/partner/friend/pet names and relationships, locations, job/school, allergies, recurring preferences, habits, or goals. Skip one-off plans, hypotheticals, secrets, and facts already in Core profile. Search first for corrections. Set core only for broadly applicable profile facts/preferences. Set distinct only when the current utterance establishes a separate fact despite similar memories.', parameters: { type: 'OBJECT', properties: { content: text, core: { type: 'BOOLEAN' }, distinct: { type: 'BOOLEAN' }, memory_id: text, version: { type: 'INTEGER' } }, required: ['content'] } },
+  { name: 'remember', description: 'Save a durable personal fact only when the user explicitly asks to remember or save it, or correct an existing memory after calling recall to obtain memory_id and version. Do not call this for passing or incidental facts, and never delay answering or web search to save them. Never save passwords, secrets, or credentials. Set core=true only for explicit, broadly applicable profile facts or preferences. Set distinct only when the current utterance establishes a separate fact despite similar memories.', parameters: { type: 'OBJECT', properties: { content: text, core: { type: 'BOOLEAN' }, distinct: { type: 'BOOLEAN' }, memory_id: text, version: { type: 'INTEGER' } }, required: ['content'] } },
   { name: 'recall', description: 'Search personal memories for relevant context.', parameters: { type: 'OBJECT', properties: { query: text }, required: ['query'] } },
   { name: 'forget', description: 'Permanently delete an identified personal memory.', parameters: { type: 'OBJECT', properties: { memory_id: text, version: { type: 'INTEGER' } }, required: ['memory_id', 'version'] } },
 ];
@@ -46,11 +47,10 @@ export async function dispatchAssistantMemory(env: Env, userId: string, captureI
     }
     else {
       const found = await searchAssistantMemories(env, userId, content!, 20);
-      const normalize = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
-      const exact = found.memories.filter(m => normalize(m.content) === normalize(content!));
-      const tokens = (value: string) => new Set(value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
-      const requested = tokens(content!);
-      const similar = found.memories.filter(m => { const candidate = tokens(m.content); const shared = [...requested].filter(t => candidate.has(t)).length; return shared >= 2 && shared / Math.max(requested.size, candidate.size) >= 0.7; });
+      const normalizedContent = normalizeMemoryText(content!);
+      const exact = found.memories.filter(m => normalizeMemoryText(m.content) === normalizedContent);
+      const requested = new Set(tokenizeMemoryText(content!));
+      const similar = found.memories.filter(m => { const candidate = new Set(tokenizeMemoryText(m.content)); const shared = [...requested].filter(t => candidate.has(t)).length; return shared >= 2 && shared / Math.max(requested.size, candidate.size) >= 0.7; });
       plan = exact.length > 1 ? { op: 'ambiguous', id: '', version: 0 } : exact.length === 1 ? { op: 'duplicate', id: exact[0]!.memoryId, version: exact[0]!.version } : (similar.length || found.semanticCandidateIds.length) && args.distinct !== true ? { op: 'ambiguous', id: '', version: 0 } : { op: 'create', id: await digest(JSON.stringify([userId, captureId, stepKey])), version: 0, detail: content };
     }
     await db.prepare('INSERT OR IGNORE INTO assistant_memory_plans VALUES (?,?,?,?,?)').bind(userId, captureId, stepKey, fingerprint, JSON.stringify(plan)).run();

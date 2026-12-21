@@ -274,6 +274,31 @@ describe("assistant memory agent", () => {
     expect(result.display_summary).toBe("Memory saved");
     expect(result.answer).toBe("Try the bakery downtown.");
   });
+
+  it("uses Note saved as display_summary even when an answer is returned", async () => {
+    createRoutingFetch([
+      reply(call("note_add",{title:"Bakery",content:"Good sourdough",tags:["food"]})),
+      reply({text:JSON.stringify({status:"ok",transcript:"Note the bakery and suggest lunch",display_summary:"Lunch ideas",display_subtitle:"",answer:"Try the bakery downtown."})}),
+    ]);
+    const result = await runCaptureAgent(env,userId,{...input,clientCaptureId:`note-summary-with-answer-${seq}`});
+    expect(result.actions).toMatchObject([{domain:"memory",op:"create"}]);
+    expect(result.display_summary).toBe("Note saved");
+    expect(result.answer).toBe("Try the bakery downtown.");
+  });
+
+  it("keeps model display_summary when MCP actions ran alongside a memory mutation and answer", async () => {
+    const createFn = await toolFnName("create_task");
+    createRoutingFetch([
+      reply(load(createFn)),
+      reply(call("remember",{content:"Prefers oolong tea",core:false}),call(createFn,{title:"Buy oolong"})),
+      reply({text:JSON.stringify({status:"ok",transcript:"Remember I prefer oolong and add a task",display_summary:"Saved and added task",display_subtitle:"",answer:"Done."})}),
+    ]);
+    const result = await runCaptureAgent(env,userId,{...input,clientCaptureId:`mcp-summary-with-answer-${seq}`});
+    expect(result.actions).toMatchObject([{domain:"assistant-memory",op:"create"}]);
+    expect(result.mcpActions).toHaveLength(1);
+    expect(result.display_summary).toBe("Saved and added task");
+    expect(result.answer).toBe("Done.");
+  });
 });
 
 describe("native memory agent", () => {
