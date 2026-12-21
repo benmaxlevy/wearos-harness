@@ -30,10 +30,10 @@ describe("system prompt", () => {
       "list_task_lists",
       "Call load_tools in its own turn",
       "List personal task lists",
-      "relationships",
-      "partner/family names",
-      "call remember in an early turn",
-      "skipping facts already in Core profile",
+      "People & relationships",
+      "Do NOT save:",
+      "call remember FIRST in this turn",
+      "already in Core profile",
       "non-core",
     ]) {
       expect(prompt).toContain(value);
