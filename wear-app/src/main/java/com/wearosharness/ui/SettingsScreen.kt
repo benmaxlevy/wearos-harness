@@ -1,5 +1,17 @@
 package com.wearosharness.ui
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.core.app.NotificationManagerCompat
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,6 +49,20 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUpdate: ((AppSettings) -> AppSettings) -> Unit,
                    onEndpointSave: (String) -> Unit, onEndpointTest: (String, (Boolean, String) -> Unit) -> Unit,
                    onRestoreDefaults: () -> Unit, onRelink: () -> Unit, canRelink: Boolean = true) {
+    val context = LocalContext.current
+    var permissionAvailable by remember { mutableStateOf(NotificationManagerCompat.from(context).areNotificationsEnabled()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) permissionAvailable = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val permissionRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permissionAvailable = granted && NotificationManagerCompat.from(context).areNotificationsEnabled()
+        if (permissionAvailable) onUpdate { it.copy(memoryNotifications = true) }
+    }
     var page by remember { mutableStateOf("main") }
     var endpoint by remember(settings.workerEndpoint) { mutableStateOf(settings.workerEndpoint) }
     var testStatus by remember { mutableStateOf<String?>(null) }
@@ -60,6 +86,20 @@ fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUpdate: ((AppSet
                 item { ChoiceRow("Silence", "${settings.silenceTimeoutMs / 1000.0}s", { onUpdate { s -> s.copy(silenceTimeoutMs = (s.silenceTimeoutMs - 500).coerceAtLeast(500)) } }, { onUpdate { s -> s.copy(silenceTimeoutMs = (s.silenceTimeoutMs + 500).coerceAtMost(5000)) } }) }
                 item { ChoiceRow("No speech", "${settings.noSpeechTimeoutMs / 1000}s", { onUpdate { s -> s.copy(noSpeechTimeoutMs = (s.noSpeechTimeoutMs - 1000).coerceAtLeast(1000)) } }, { onUpdate { s -> s.copy(noSpeechTimeoutMs = (s.noSpeechTimeoutMs + 1000).coerceAtMost(10000)) } }) }
                 item { ChoiceRow("Max duration", "${settings.maxDurationSeconds}s", { onUpdate { s -> s.copy(maxDurationSeconds = (listOf(15,30,45,60).lastOrNull { it < s.maxDurationSeconds } ?: 15)) } }, { onUpdate { s -> s.copy(maxDurationSeconds = (listOf(15,30,45,60).firstOrNull { it > s.maxDurationSeconds } ?: 60)) } }) }
+                item { SettingRow("Memory notifications", settings.memoryNotifications && permissionAvailable && com.wearosharness.push.FirebaseTokenProvider.isConfigured) {
+                    permissionAvailable = NotificationManagerCompat.from(context).areNotificationsEnabled()
+                    when {
+                        !com.wearosharness.push.FirebaseTokenProvider.isConfigured -> onUpdate { it.copy(memoryNotifications = false) }
+                        settings.memoryNotifications -> onUpdate { it.copy(memoryNotifications = false) }
+                        permissionAvailable -> onUpdate { it.copy(memoryNotifications = true) }
+                        Build.VERSION.SDK_INT >= 33 -> permissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        else -> context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                    }
+                } }
+                if (!com.wearosharness.push.FirebaseTokenProvider.isConfigured) item { Text("Notifications unavailable: Firebase is not configured", color = WearPalette.Warning, textAlign = TextAlign.Center, fontSize = 12.sp) }
+                if (!permissionAvailable) item { WearPillButton("Notification settings", {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                }) }
                 item { SettingRow("Haptics", settings.haptics) { onUpdate { s -> s.copy(haptics = !s.haptics) } } }
                 item { SettingRow("Auto-record on gesture", settings.autoRecordOnLaunch) { onUpdate { s -> s.copy(autoRecordOnLaunch = !s.autoRecordOnLaunch) } } }
                 item { ChoiceRow("Sensitivity", settings.sensitivity.name.lowercase().replaceFirstChar { it.uppercase() }, { onUpdate { s -> s.copy(sensitivity = Sensitivity.entries[(s.sensitivity.ordinal + 2) % 3]) } }, { onUpdate { s -> s.copy(sensitivity = Sensitivity.entries[(s.sensitivity.ordinal + 1) % 3]) } }) }

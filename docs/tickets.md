@@ -1631,12 +1631,13 @@ Notify opted-in watches when automatic background extraction creates at least on
 
 ### `WEAR-019` — Push registration, settings and notification permission
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WEAR-017`, `WEAR-018`, `WKR-061`
 - **Files:** `wear-app/build.gradle.kts`, `wear-app/src/main/AndroidManifest.xml`, `wear-app/src/main/java/com/wearosharness/settings/AppSettings.kt`, `wear-app/src/main/java/com/wearosharness/ui/SettingsScreen.kt`, `wear-app/src/main/java/com/wearosharness/auth/`, `wear-app/src/main/java/com/wearosharness/network/WorkerApiClient.kt`, `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`, new push registration components and corresponding `wear-app/src/test/` tests.
 - Integrate Firebase Messaging with optional environment-specific configuration, preserving builds and operation without FCM configured. Add a persistent memory-notification toggle (default off), with a clear permission state and an actionable route to system settings when notification permission is denied. Request runtime notification permission where required when the user enables notifications; do not claim notifications are enabled when permission is unavailable. Keep capture and pairing usable if permission or FCM is unavailable.
 - Register the current FCM token through authenticated `PUT /v1/device/push-token` after pairing and when enabled; reconcile on launch, token refresh and transient failures. Bind registration and persisted state to the active Worker endpoint and device identity. On disable, relink or endpoint/account change, unregister the old registration via `DELETE /v1/device/push-token` where possible, cancel pending registration work, and prevent stale retries from registering a previous identity. Handle offline cleanup with durable retry without sending old credentials to a new endpoint; token invalidation and server-side revocation must remain safe if the device cannot reach the old endpoint. Never log tokens or credentials.
 - **Acceptance:** Tests cover first enable, permission grant/denial, persistence, refresh, retry, disable, relink and endpoint isolation, including stale asynchronous callbacks and unavailable FCM. Registration uses the contract from `WKR-061`; existing settings and capture tests pass. Document build configuration and physical watch permission/token checks separately.
+- **Verification:** Offline Wear unit suite (89 tests) and debug APK build passed. Contract and registration-decision tests exercise identity, permission, token refresh, stale callbacks and cleanup retry. Live FCM, WorkManager process-death behavior on hardware, and physical-watch checks remain separate.
 
 ### `WEAR-020` — Memory notifications, review and forget
 

@@ -16,6 +16,7 @@ data class AppSettings(
     val silenceTimeoutMs: Long = 1_000L,
     val noSpeechTimeoutMs: Long = 2_000L,
     val haptics: Boolean = true,
+    val memoryNotifications: Boolean = false,
     val autoRecordOnLaunch: Boolean = true,
     val sensitivity: Sensitivity = Sensitivity.NORMAL,
     val maxDurationSeconds: Int = 60,
@@ -52,6 +53,7 @@ class SettingsStore(context: Context) {
             legacyWorkerEndpoint = runCatching { normalizeEndpoint(legacy) }.getOrDefault(default),
             autoSend = prefs.getBoolean(KEY_AUTO_SEND, true), autoCancel = prefs.getBoolean(KEY_AUTO_CANCEL, true),
             silenceTimeoutMs = prefs.getLong(KEY_SILENCE, 1_000L), noSpeechTimeoutMs = prefs.getLong(KEY_NO_SPEECH, 2_000L),
+            memoryNotifications = prefs.getBoolean(KEY_MEMORY_NOTIFICATIONS, false),
             haptics = prefs.getBoolean(KEY_HAPTICS, true), autoRecordOnLaunch = prefs.getBoolean(KEY_AUTO_RECORD, true),
             sensitivity = runCatching { Sensitivity.valueOf(prefs.getString(KEY_SENSITIVITY, "NORMAL")!!) }.getOrDefault(Sensitivity.NORMAL),
             maxDurationSeconds = prefs.getInt(KEY_MAX_DURATION, 60),
@@ -74,6 +76,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_AUTO_CANCEL, s.autoCancel)
             .putLong(KEY_SILENCE, s.silenceTimeoutMs)
             .putLong(KEY_NO_SPEECH, s.noSpeechTimeoutMs)
+            .putBoolean(KEY_MEMORY_NOTIFICATIONS, s.memoryNotifications)
             .putBoolean(KEY_HAPTICS, s.haptics)
             .putBoolean(KEY_AUTO_RECORD, s.autoRecordOnLaunch)
             .putString(KEY_SENSITIVITY, s.sensitivity.name)
@@ -91,6 +94,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_CANCEL = "auto_cancel"
         private const val KEY_SILENCE = "silence"
         private const val KEY_NO_SPEECH = "no_speech"
+        private const val KEY_MEMORY_NOTIFICATIONS = "memory_notifications"
         private const val KEY_HAPTICS = "haptics"
         private const val KEY_AUTO_RECORD = "auto_record"
         private const val KEY_SENSITIVITY = "sensitivity"

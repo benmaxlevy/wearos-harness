@@ -173,3 +173,9 @@ npx wrangler queues create wearos-memory-extract
 ```
 
 For index rebuilds, failed-job redrive, retention, and rollback, see [the operational guide](docs/notes-migration.md#queue-cutover-and-recovery). Locally, use isolated D1 and mock queue/provider bindings. Live Queue, cron, Gemini, Vectorize, dashboard, and physical watch verification are separate opt-in checks.
+
+### Optional memory notification registration
+
+Firebase Messaging is optional. For a configured build, add `FIREBASE_APPLICATION_ID`, `FIREBASE_API_KEY`, `FIREBASE_PROJECT_ID`, and `FIREBASE_SENDER_ID` to `wear-app/local.properties` using the values for the intended Firebase project and Android app. Builds without these settings remain usable and show notifications as unavailable. Memory notifications default to off. Do not commit local configuration.
+
+Physical watch verification is separate from unit tests: install a build configured for a test Firebase project, link the watch, enable memory notifications, and grant notification permission. Verify registration and token rotation using a test backend without recording tokens or credentials. Deny and restore permission in system settings, disable notifications, relink, and switch endpoints while offline; confirm the old registration is eventually revoked and that the current account alone receives test messages. No live Firebase traffic is required by the automated test suite.

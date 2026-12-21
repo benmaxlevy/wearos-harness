@@ -143,6 +143,7 @@ class CaptureActivity : ComponentActivity() {
 
         settingsStore = SettingsStore(applicationContext)
         currentSettings = settingsStore.current
+        com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
         val endpoint = RuntimeEndpointFactory(applicationContext).forSettings(currentSettings)
         val credentialStore = endpoint.credentialStore
         val apiClient = endpoint.apiClient
@@ -204,6 +205,12 @@ class CaptureActivity : ComponentActivity() {
                 val state by controller.state.collectAsState()
                 val settings by settingsStore.settings.collectAsState(initial = currentSettings)
 
+                LaunchedEffect(state, settings.memoryNotifications, settings.workerEndpoint) {
+                    if (state is CaptureState.Ready || state is CaptureState.LinkRequired) {
+                        com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
+                    }
+                }
+
                 DisposableEffect(state is CaptureState.Recording) {
                     if (state is CaptureState.Recording) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -250,7 +257,12 @@ class CaptureActivity : ComponentActivity() {
                     settingsOpen = settingsOpen,
                     onSettings = { settingsOpen = true },
                     onSettingsBack = { settingsOpen = false },
-                    onSettingsUpdate = { change -> settingsStore.update(change).also { currentSettings = it } },
+                    onSettingsUpdate = { change ->
+                        val previous = currentSettings
+                        currentSettings = settingsStore.update(change)
+                        if (previous.memoryNotifications != currentSettings.memoryNotifications || previous.workerEndpoint != currentSettings.workerEndpoint)
+                            com.wearosharness.push.PushRegistrationWorker.invalidate(applicationContext)
+                    },
                     onEndpointTest = { value, result -> lifecycleScope.launch(Dispatchers.IO) {
                         val outcome = runCatching { WorkerApiClient(com.wearosharness.settings.normalizeEndpoint(value)).checkHealth() }
                         withContext(Dispatchers.Main) { result(outcome.getOrDefault(false), outcome.exceptionOrNull()?.message ?: if (outcome.getOrDefault(false)) "Connected" else "Could not connect; check the endpoint and network") }
@@ -260,6 +272,7 @@ class CaptureActivity : ComponentActivity() {
                         if (normalized != currentSettings.workerEndpoint) {
                             RuntimeEndpointFactory(applicationContext).forSettings(currentSettings.copy(workerEndpoint = normalized)).credentialStore.clearAll()
                             currentSettings = settingsStore.setWorkerEndpoint(normalized)
+                            com.wearosharness.push.PushRegistrationWorker.invalidate(applicationContext)
                             finish(); startActivity(Intent(this@CaptureActivity, CaptureActivity::class.java).putExtra(EXTRA_SKIP_AUTO_RECORD, true))
                         }
                     },
@@ -268,11 +281,17 @@ class CaptureActivity : ComponentActivity() {
                         val changed = defaults.workerEndpoint != currentSettings.workerEndpoint
                         if (changed) RuntimeEndpointFactory(applicationContext).forSettings(defaults).credentialStore.clearAll()
                         currentSettings = settingsStore.update { defaults }
+                        com.wearosharness.push.PushRegistrationWorker.invalidate(applicationContext)
                         if (changed) { finish(); startActivity(Intent(this@CaptureActivity, CaptureActivity::class.java).putExtra(EXTRA_SKIP_AUTO_RECORD, true)) }
                     },
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -14,6 +14,9 @@ val localProps = Properties().apply {
     }
 }
 
+fun firebaseValue(name: String): String = localProps.getProperty(name)?.trim().orEmpty()
+    .replace("\\", "\\\\").replace("\"", "\\\"")
+
 val rawWorkerBaseUrl = localProps.getProperty("WORKER_BASE_URL")
     ?.trim()
     ?.takeIf { it.isNotEmpty() }
@@ -32,6 +35,9 @@ android {
         versionName = "1.0"
 
         buildConfigField("String", "WORKER_BASE_URL", "\"$workerBaseUrl\"")
+        listOf("FIREBASE_APPLICATION_ID", "FIREBASE_API_KEY", "FIREBASE_PROJECT_ID", "FIREBASE_SENDER_ID").forEach { name ->
+            buildConfigField("String", name, "\"${firebaseValue(name)}\"")
+        }
 
         ndk {
             abiFilters += "armeabi-v7a"
@@ -77,6 +83,7 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
 
+    implementation("com.google.firebase:firebase-messaging:24.1.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

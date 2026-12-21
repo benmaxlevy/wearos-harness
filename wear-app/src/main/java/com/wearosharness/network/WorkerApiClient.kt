@@ -165,6 +165,35 @@ class WorkerApiClient(
 ) {
     val normalizedBaseUrl: String = normalizeEndpoint(baseUrl)
 
+    suspend fun registerPushToken(deviceToken: String, token: String): HistoryResult<String> = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("token", token).toString().toRequestBody("application/json".toMediaType())
+        val request = Request.Builder().url("$normalizedBaseUrl/v1/device/push-token")
+            .header("Authorization", "Bearer $deviceToken").put(body).build()
+        try {
+            httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build().newCall(request).execute().use { response ->
+                when (response.code) {
+                    200 -> runCatching { JSONObject(response.body?.string().orEmpty()).getString("generation").takeIf { it.isNotBlank() }?.let { HistoryResult.Success(it) } ?: HistoryResult.Unavailable }.getOrDefault(HistoryResult.Unavailable)
+                    401 -> HistoryResult.Unauthorized
+                    else -> HistoryResult.Unavailable
+                }
+            }
+        } catch (_: IOException) { HistoryResult.Unavailable }
+    }
+
+    suspend fun unregisterPushToken(deviceToken: String, generation: String): HistoryResult<Unit> = withContext(Dispatchers.IO) {
+        val url = "$normalizedBaseUrl/v1/device/push-token".toHttpUrl().newBuilder().addQueryParameter("generation", generation).build()
+        val request = Request.Builder().url(url).header("Authorization", "Bearer $deviceToken").delete().build()
+        try {
+            httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build().newCall(request).execute().use { response ->
+                when (response.code) {
+                    204 -> HistoryResult.Success(Unit)
+                    401 -> HistoryResult.Unauthorized
+                    else -> HistoryResult.Unavailable
+                }
+            }
+        } catch (_: IOException) { HistoryResult.Unavailable }
+    }
+
     suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url("$normalizedBaseUrl/health").get().build()
