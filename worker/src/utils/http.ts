@@ -20,7 +20,28 @@ export async function checkedFetch(
   } catch {
     throw new UpstreamError(502, service, init?.signal?.reason?.name === "TimeoutError" ? "timeout" : "network_failure");
   }
-  if (!response.ok) throw new UpstreamError(response.status, service, "http_error");
+  if (!response.ok) {
+    if (service === "gemini") {
+      try {
+        const { error } = await response.json() as {
+          error?: { status?: string; details?: { reason?: string }[] };
+        };
+        // Log structured provider codes only, since error messages can contain request data.
+        const isCode = (value: unknown): value is string =>
+          typeof value === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(value);
+        console.warn("[gemini] HTTP error", {
+          status: response.status,
+          providerStatus: isCode(error?.status) ? error.status : undefined,
+          providerReasons: Array.isArray(error?.details)
+            ? error.details.map(detail => detail?.reason).filter(isCode)
+            : [],
+        });
+      } catch {
+        // Preserve the HTTP error even when the provider returns a non-JSON body.
+      }
+    }
+    throw new UpstreamError(response.status, service, "http_error");
+  }
   return response;
 }
 
