@@ -42,3 +42,40 @@ export type StoredImportReview = {
   fingerprint: string | null;
   result: string | null;
 };
+
+export type GeminiExtractionResponse = {
+  candidates?: {
+    finishReason?: string;
+    content?: {
+      parts?: { text?: string }[];
+    };
+  }[];
+  usageMetadata?: {
+    promptTokenCount?: number;
+  };
+};
+
+export type ExtractedMemoryCandidate = {
+  content: string;
+  core: boolean;
+};
+
+export type ExtractionParseOptions = {
+  maxCandidates?: number;
+  maxCandidateLength?: number;
+  maxRawResponseLength?: number;
+};
+
+export type StructuredMemoryExtractionOptions = ExtractionParseOptions & {
+  systemInstruction: string;
+  userText: string;
+  tagName: string;
+  userPromptPrefix?: string;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
+};
+
+export type StructuredMemoryExtractionResult = {
+  candidates: ExtractedMemoryCandidate[];
+  promptTokenCount?: number;
+};
