@@ -346,5 +346,15 @@ describe('memory import dashboard', () => {
     const completedHtml = await (await req('/setup/memory/import/review-1')).text();
     expect(completedHtml).toContain('Import complete');
     expect(completedHtml).toContain('2 facts saved.');
+
+    // Delete-during-submit race returns 404 error page instead of re-rendering editable form
+    vi.mocked(confirmMemoryImport).mockRejectedValueOnce(
+      new MemoryImportError('not_found', 404, 'Import review not found.'),
+    );
+    const deletedRes = await req('/setup/memory/import/review-1', { fields: data });
+    expect(deletedRes.status).toBe(404);
+    const deletedHtml = await deletedRes.text();
+    expect(deletedHtml).toContain('Import review not found.');
+    expect(deletedHtml).not.toContain('id="import-review"');
   });
 });

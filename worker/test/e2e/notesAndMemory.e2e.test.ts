@@ -697,15 +697,18 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0013)", () => {
     expect(geminiRequests).toHaveLength(2);
     expect(embedCalls).toHaveLength(embedsBeforeReplay);
 
-    // Durable indexing work exists for both records (voice captures queue assistant memory work for the minute cron)
-    const noteWorkCount = await db
-      .prepare("SELECT COUNT(*) AS count FROM memory_index_work WHERE user_id = 'alice'")
-      .first<{ count: number }>();
-    const assistantWorkCount = await db
-      .prepare("SELECT COUNT(*) AS count FROM assistant_memory_index_work WHERE user_id = 'alice'")
-      .first<{ count: number }>();
-    expect(noteWorkCount?.count).toBeGreaterThanOrEqual(1);
-    expect(assistantWorkCount?.count).toBeGreaterThanOrEqual(1);
+    // Both mutated domains receive immediate waitUntil indexing attempts on POST /v1/capture
+    expect(capTasks.length).toBeGreaterThanOrEqual(1);
+    const noteWork = await db
+      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM memory_index_work WHERE user_id = 'alice'")
+      .first<{ count: number; submitted: number }>();
+    const assistantWork = await db
+      .prepare("SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM assistant_memory_index_work WHERE user_id = 'alice'")
+      .first<{ count: number; submitted: number }>();
+    expect(noteWork?.count).toBeGreaterThanOrEqual(1);
+    expect(assistantWork?.count).toBeGreaterThanOrEqual(1);
+    expect(noteWork?.submitted).toBeGreaterThanOrEqual(1);
+    expect(assistantWork?.submitted).toBeGreaterThanOrEqual(1);
 
     expect((await searchMemories(env, "alice", "north ridge")).memories).toHaveLength(1);
     expect((await searchAssistantMemories(env, "alice", "decaf")).memories).toHaveLength(1);

@@ -518,8 +518,17 @@ app.post("/v1/capture", async (c) => {
     };
     const result = await run();
     if (!(result instanceof McpApprovalRequired) && result.actions.length && c.env.MEMORY_VECTORS) {
-      // Durable work is already committed; scheduled processing backs up this immediate attempt.
-      try { c.executionCtx.waitUntil(processMemoryIndexWork(c.env, 4)); } catch { /* local app.request */ }
+      // Durable work is already committed; scheduled processing backs up these immediate attempts.
+      const jobs: Promise<void>[] = [];
+      if (result.actions.some((action) => action.domain === "memory")) {
+        jobs.push(processMemoryIndexWork(c.env, 4));
+      }
+      if (result.actions.some((action) => action.domain === "assistant-memory")) {
+        jobs.push(processAssistantMemoryIndexWork(c.env, 4));
+      }
+      if (jobs.length) {
+        try { c.executionCtx.waitUntil(Promise.all(jobs)); } catch { /* local app.request */ }
+      }
     }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")

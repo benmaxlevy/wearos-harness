@@ -195,6 +195,9 @@ assistantMemoryRoutes.post('/import/:reviewId', async c => {
       return renderErrorHtml(c, 503, 'Memory import is temporarily unavailable. Please try again.', a.nav);
     }
     if (err instanceof MemoryImportError) {
+      if (err.code === 'not_found') {
+        return renderErrorHtml(c, 404, err.message, a.nav);
+      }
       return c.html(importReview(a.nav, review.reviewId, rows, review.existing, usage, err.message), err.status);
     }
     return c.html(

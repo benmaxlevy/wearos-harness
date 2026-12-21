@@ -133,6 +133,7 @@ describe('memory import', () => {
     await expect(confirmMemoryImport(env, 'two', review.reviewId, edited)).rejects.toMatchObject({
       name: 'MemoryImportError',
       code: 'not_found',
+      status: 404,
     });
   });
 

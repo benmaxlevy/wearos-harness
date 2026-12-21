@@ -455,7 +455,7 @@ export async function confirmMemoryImport(
   const db = env.DB;
   const review = await getStoredReview(db, userId, reviewId);
   if (!review) {
-    throw new MemoryImportError('not_found', 409, 'Import review not found.');
+    throw new MemoryImportError('not_found', 404, 'Import review not found.');
   }
 
   const originalCandidates = JSON.parse(review.candidates) as ImportCandidate[];
