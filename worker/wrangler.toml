@@ -56,3 +56,5 @@ max_batch_size = 1
 max_batch_timeout = 1
 max_concurrency = 2
 max_retries = 10
+
+# Optional FCM credentials: configure FCM_SERVICE_ACCOUNT_JSON with `wrangler secret put`.

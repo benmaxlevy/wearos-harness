@@ -1604,11 +1604,12 @@ Notify opted-in watches when automatic background extraction creates at least on
 
 ### `WKR-062` — FCM Transport
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-061`.
 - **Files:** `worker/src/push/fcm.ts` (new), `worker/src/types/env.ts`, `worker/wrangler.toml`, `worker/.dev.vars.example`, `worker/test/push-fcm.test.ts` (new), `docs/notes-migration.md`.
 - Add a bounded FCM HTTP v1 transport using securely provisioned server credentials and short-lived access tokens. Keep credentials out of source, logs and responses; document provisioning and rotation without real secrets. Send data-only messages containing an opaque event identifier, generic type and target registration generation, with no memory text, transcript, account information or device token in the message data or logs. Use the token only as the FCM destination. Use priority appropriate for timely user-visible notifications. Set a bounded lifetime; classify success, invalid/unregistered token, retryable throttling/server/network failures, and permanent configuration failures, honoring provider retry guidance. Mock all provider traffic in tests.
 - **Acceptance:** Tests cover credential and request construction, token caching/refresh, timeouts, retry classification, invalid tokens and redaction; missing configuration does not affect capture or memory saving and emits actionable sanitized diagnostics.
+- **Verification:** Typecheck, full mocked suite (38 files / 312 tests), and 11 focused transport tests passed. JWT OAuth, cache/refresh, bounded response reads, TTL, retry classification and redaction were covered. Live FCM was not exercised.
 
 ### `WKR-063` — Durable Grouped Memory Notification Producer
 

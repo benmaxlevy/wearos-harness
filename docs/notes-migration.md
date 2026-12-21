@@ -135,3 +135,5 @@ FROM outbox WHERE job_type='memory.index' AND status IN ('pending','published','
 ### Local and live verification
 
 Run `cd worker && npm run typecheck && npm test` against mocked providers and isolated local D1. Verify clean and incremental D1 migration application. Separately opt in to check real queue delivery, retry and scheduled recovery, live Gemini and Vectorize, dashboard CRUD and physical watch capture/replay on a deployed test environment.
+
+FCM delivery is optional. Provision a Firebase service account with permission to send messages and store its JSON as the Worker secret `FCM_SERVICE_ACCOUNT_JSON` using `wrangler secret put`. Never commit credentials. Rotate by issuing a replacement key, updating the secret, verifying delivery, then revoking the old key. Missing configuration does not affect capture or memory saving.

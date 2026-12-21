@@ -8,3 +8,6 @@ INTEGRATION_ENCRYPTION_KEY=
 # Rotation: 1) set v1:<old>,v2:<new>  2) re-encrypt old rows  3) remove v1
 # Note: when [secrets].required is set in wrangler.toml, wrangler dev ignores unlisted .dev.vars keys; temporarily add INTEGRATION_ENCRYPTION_KEYS to required if testing rotation locally.
 INTEGRATION_ENCRYPTION_KEYS=
+
+# Optional FCM service account JSON (use a secret in deployed environments).
+FCM_SERVICE_ACCOUNT_JSON=
