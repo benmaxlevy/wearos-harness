@@ -1325,10 +1325,11 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-043` — Verification and Rollout
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-041`, `WKR-042`, `WKR-044`
 - Exercise existing Notes and new Memory together through dashboard, direct audio, history and retry, including import review, confirmation, retries, indexing outages and recovery. Update deployment, migration, rollback and operational documentation; identify separate live provider and physical watch checks.
 - **Acceptance:** Worker typecheck and full mocked suite pass; migrations apply to an existing database; relevant Wear tests/build pass; isolation, bounded core context and old capture replay are verified. Outstanding live checks are recorded without claiming deployment.
+- **Verification:** Independent Helium review passed on attempt 2 after strengthening stale-vector hydration, positive semantic controls, queued work assertions, replay embedding count assertions, and doc accuracy (`0001`–`0013` tree, `/setup/memories` compatibility, and voice-capture cron drain note). Worker typecheck and full mocked suite passed (33 files, 248 tests), followed by `notesAndMemory.e2e.test.ts` (5/5 passed) after the review fixes. Fresh `0001`–`0013` and `0010`→`0013` upgrade migrations applied cleanly to isolated local Wrangler D1 databases (preserving existing Notes). Wear OS `testDebugUnitTest assembleDebug` passed (77/77 tests). Pending separate live checks: Gemini/Vectorize, deployed desktop/mobile dashboard visual checks, Google/external MCP, and physical Galaxy Watch Ultra. Deployment was not performed.
 
 
 ### `WKR-044` — Reviewable Memory Import
