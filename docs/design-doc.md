@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–13 are implemented and verified locally via mocked Worker/Wear suites and local Miniflare D1 migrations (`0001`–`0007`). Wave 15 adds lazy MCP tool loading and input-token tracking (migration `0008`), verified by the mocked Worker suite. Live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
+**Status:** Waves 1–13, 15, 17, and 18 (`WKR-039`–`WKR-044`) are implemented locally on `feat/memory` with migrations `0001`–`0013` and verified via mocked Worker/Wear suites (no deployment performed). Live Gemini generation/embeddings, live Vectorize, deployed dashboard desktop/mobile visual checks, live Google Tasks/Calendar MCP, a live non-Google HTTPS MCP server, deployed Worker egress checks, and physical Galaxy Watch Ultra verification remain manual checks (see [Section 7.5](#75-pending-manual-live-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0008`, no KV) · Room (`v4`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0013`, no KV) · Room (`v4`) · Gemini API
 
 ---
 
@@ -196,7 +196,7 @@ Google adapter server-side elicitation returns the same structure with `source: 
 #### Conversational Undo
 One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0010`)
+### 3.5 D1 Schema (`migrations/0001`–`0013`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -209,8 +209,11 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
 | `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, `search_nonreplayable`, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
 | `0008_gemini_token_usage.sql` | Nullable `prompt_tokens` columns on `capture_state` and `conversation_turns` for input token counts |
-| `0009_memories.sql` | `memories`, `memory_tags`, `memory_fts`, `memory_mutation_replay`, `memory_index_work` |
-| `0010_memory_index_leases.sql` | Per-memory index processing leases and submitted mutation tracking |
+| `0009_memories.sql` | Notes storage: `memories`, `memory_tags`, `memory_fts`, `memory_mutation_replay`, `memory_index_work` |
+| `0010_memory_index_leases.sql` | Per-note index processing leases (`memory_index_leases`) and submitted mutation tracking |
+| `0011_assistant_memories.sql` | Assistant Memory storage: `assistant_memories`, `assistant_memory_fts`, `assistant_memory_index_work`, `assistant_memory_index_leases`, `assistant_memory_mutation_replay` |
+| `0012_assistant_memory_plans.sql` | Deterministic mutation plans (`assistant_memory_plans`) and recall target evidence (`assistant_memory_target_evidence`) |
+| `0013_assistant_memory_import.sql` | Reviewable Memory import state (`assistant_memory_imports`) |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -228,14 +231,23 @@ worker/
 │   ├── 0005_mcp_execution_journal.sql
 │   ├── 0006_grant_rotation_lineage.sql
 │   ├── 0007_capture_workflow.sql
-│   └── 0008_gemini_token_usage.sql
+│   ├── 0008_gemini_token_usage.sql
+│   ├── 0009_memories.sql
+│   ├── 0010_memory_index_leases.sql
+│   ├── 0011_assistant_memories.sql
+│   ├── 0012_assistant_memory_plans.sql
+│   └── 0013_assistant_memory_import.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, time.ts
+    ├── memories/              # Notes declarations, repository, search, indexing, routes, dispatch
+    ├── assistant-memory/      # Assistant Memory repository, search, indexing, tools, import, routes
     ├── integrations/          # crypto.ts, helpers.ts, registry.ts, oauth.ts, authLifecycle.ts, schema.ts, journal.ts, dispatcher.ts, routes.ts
-    ├── ui/                    # layout.ts, styles.ts, setupView.ts, historyView.ts, integrationsView.ts
+    ├── ui/                    # layout.ts, styles.ts, setupView.ts, historyView.ts, memoriesView.ts, assistantMemoryView.ts, memoryImportView.ts, integrationsView.ts, pairingInput.ts
     ├── auth.ts                # timingSafeEqual, sha256Hex, requireWatchAuth, minimal /health
     ├── db.ts                  # primaryD1(), users/sessions/oauth_tx/devices/pairing/rate_limits/capture_state/capture_journal_steps
+    ├── index-work.ts          # Shared durable Vectorize index queue processor with leases
+    ├── memory-provider.ts     # Gemini embedding + namespaced Vectorize helpers for Notes & Memory
     ├── oidc.ts                # Google OIDC token exchange & verification (in-memory JWKS cache)
     ├── pairing.ts             # /pairing/start & /pairing/poll + encrypted delivery
     ├── setup.ts               # /setup, /setup/signin, /setup/callback, /setup/history, device management
@@ -285,9 +297,9 @@ The endpoint editor accepts input through the system keyboard, validates a base 
 ## 5. Verification Strategy
 
 * **Automated local suite (zero live external calls):**
-  * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked `fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
+  * `worker/`: `npm run typecheck && npm test` (Vitest + Miniflare D1 + mocked `fetch`), including `test/e2e/pipeline.e2e.test.ts`, `test/e2e/migrationRollout.e2e.test.ts`, `test/e2e/notesAndMemory.e2e.test.ts`, `test/integrationsRegistry.test.ts`, `test/integrationsAuth.test.ts`, `test/integrationsDashboard.test.ts`, and `test/mcpCatalogDispatcher.test.ts`.
   * `wear-app/`: `./gradlew testDebugUnitTest assembleDebug` (JUnit + MockWebServer).
-* **Separate manual live checks:** live Google Tasks/Calendar MCP, live non-Google HTTPS MCP server, deployed Worker egress check, and physical Galaxy Watch Ultra verification. See [Section 7.5](#75-pending-manual-live-checks).
+* **Separate manual live checks:** live Gemini generation/embeddings, live Vectorize index operations, deployed dashboard desktop/mobile visual check (`/setup/notes`, `/setup/memory`, `/setup/memory/import`), live Google Tasks/Calendar MCP, live non-Google HTTPS MCP server, deployed Worker egress check, and physical Galaxy Watch Ultra verification. See [Section 7.5](#75-pending-manual-live-checks).
 
 ---
 
@@ -318,7 +330,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 
 ### 7.1 Local D1, Key Configuration & Worker Startup
 1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
-2. Apply migrations `0001`–`0010` locally (or add `--remote` for deployed D1):
+2. Apply migrations `0001`–`0013` locally (or add `--remote` for deployed D1):
    ```bash
    cd worker
    npx wrangler d1 migrations apply wearos-harness --local
@@ -344,8 +356,8 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 > **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
 1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
-2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0010` schema.
-3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0010` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0013` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0013` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
 4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
 ### 7.5 Pending Manual Live Checks
@@ -355,34 +367,39 @@ Automated local suites are 100% mocked. Perform and record these separately when
 * **Live non-Google HTTPS MCP server:** Test static token and/or OAuth (CIMD/DCR), permission changes (`Deny`/`Ask`/`Allow`), and conversational undo against a public HTTPS Streamable HTTP server.
 * **Deployed Worker egress protection:** Confirm private/internal destination blocking and DNS-rebinding behavior on the live Cloudflare Workers runtime.
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
+* **Live Gemini & Vectorize (Notes + Memory + Import):** Opt in separately to verify real `gemini-embedding-2` (768-dim) embeddings, Vectorize upsert/query/delete across both hashed namespaces, cron queue drain, direct-audio Note/Memory tool behavior, and single-call Memory import extraction.
+* **Deployed dashboard visual check (desktop & mobile):** Visually inspect `/setup/notes` (and legacy `/setup/memories` compatibility), `/setup/memory`, and `/setup/memory/import` (paste, review, conflict/capacity states, completion) in real desktop and mobile viewports.
 * **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.
 
-### Notes indexing and rollout
+### Notes and Memory indexing and rollout
 
-Notes and their tags are canonical in D1, in the existing memory tables. The memory migrations add keyword search, mutation replay, durable index work and index leases. `MEMORY_VECTORS` binds a Vectorize index with 768 dimensions and cosine distance. The configured minute cron processes pending work, retries failures with backoff, and confirms provider processing before clearing work. Search falls back to keyword results when vector retrieval is unavailable. Apply all D1 migrations before deploying the Worker and cron; configure the index and the Gemini API secret in each target environment.
+Notes and their tags are canonical in D1, in the existing memory tables (`0009`–`0010`); Assistant Memory uses dedicated tables (`0011`–`0012`) and reviewable imports use `assistant_memory_imports` (`0013`). Both Notes and Memory share the `MEMORY_VECTORS` Vectorize binding (768 dimensions, cosine distance) with distinct hashed namespaces and global vector IDs. The configured minute cron processes both pending queues (`memory_index_work`, `assistant_memory_index_work`), retries failures with backoff and lease protection (`memory_index_leases`, `assistant_memory_index_leases`), and confirms provider processing before clearing work. Dashboard POSTs and confirmed imports trigger `processAssistantMemoryIndexWork` immediately via `waitUntil`, whereas `POST /v1/capture` currently triggers only `processMemoryIndexWork` in `waitUntil`—so `assistant_memory_index_work` rows created by voice captures are drained by the minute `scheduled()` cron (typically ~1–2 cron ticks after the watermark wait window). Search falls back to keyword (FTS) results when vector retrieval is unavailable. Apply all D1 migrations (`0001`–`0013`) before deploying the Worker and cron; configure the index and the Gemini API secret in each target environment.
 
 For recovery after recreating the same-model index, back up D1 and enqueue current versions without overwriting existing pending work:
 
 ```sql
 INSERT OR IGNORE INTO memory_index_work(user_id, memory_id, version, operation, next_attempt_at)
 SELECT user_id, memory_id, version, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories;
+
+INSERT OR IGNORE INTO assistant_memory_index_work(user_id, memory_id, version, operation, next_attempt_at)
+SELECT user_id, memory_id, version, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM assistant_memories;
 ```
 
-Run this through `wrangler d1 execute` against the intended local or remote database. Monitor `memory_index_work` until it drains. A new embedding model requires a separate compatible index and a full reindex before cutover. Live Gemini/Vectorize checks and physical-watch save, recall, edit, delete and reply checks are separate opt-in verification; mocked tests cannot establish provider or device interoperability.
+Run this through `wrangler d1 execute` against the intended local or remote database. Monitor both `memory_index_work` and `assistant_memory_index_work` until they drain. Periodically prune old or abandoned `assistant_memory_imports` rows according to retention policy. See [`docs/notes-migration.md`](notes-migration.md) for capture-drain rollback requirements and import snapshot bounds. A new embedding model requires a separate compatible index and a full reindex before cutover. Live Gemini/Vectorize checks, deployed dashboard visual checks, and physical-watch save, recall, edit, delete and reply checks are separate opt-in verification; mocked tests cannot establish provider or device interoperability.
 
 
-## 8. Planned Wave 18: Notes and Assistant Memory
+## 8. Wave 18: Notes and Assistant Memory
 
-Wave 18 is planned work on `feat/memory`. The existing personal knowledge library becomes **Notes**: deliberate capture of knowledge, ideas and observations, retaining search, tags, CRUD, provenance and history. `/setup/notes` becomes canonical; legacy `/setup/memories` links continue to open Notes, while `/setup/memory` hosts the distinct Memory feature. Prefer retaining existing physical records, indexes, IDs and vector namespaces behind a Notes adapter. Legacy tool names and journals must continue to replay safely without repeating mutations; migration and rollback must preserve existing data.
+Wave 18 is implemented locally on `feat/memory` (`WKR-039`–`WKR-044`; not deployed). The existing personal knowledge library is **Notes**: deliberate capture of knowledge, ideas and observations, retaining search, tags, CRUD, provenance and history. `/setup/notes` is canonical; legacy `/setup/memories` links continue to open Notes, while `/setup/memory` hosts the distinct Memory feature. Existing physical records, indexes, IDs and vector namespaces are retained behind the Notes adapter; legacy `memory_*` tool names and journals continue to replay safely without repeating mutations (see [`docs/notes-migration.md`](notes-migration.md)).
 
-**Memory** holds assistant-learned durable personal facts and preferences in dedicated, user-scoped records. The existing D1/FTS and embedding/Vectorize infrastructure can be reused with type and user isolation, canonical hydration, versioned durable indexing, deletion and lexical fallback. A bounded core profile of approximately 500 tokens is automatically included in assistant context; other memories are recalled on demand. Capacity is enforced when editing or pinning. Stored content is data, not instructions. The signed-in dashboard supports add, edit, pin/unpin and permanent deletion. Native remember, recall and forget tools use deterministic targets, versions and replay safeguards, avoid duplicates, and clarify ambiguous changes. Explicit user intent selects Notes or Memory; incidental personal facts belong to Memory. Direct audio remains in the existing agent loop with no separate extraction call during capture.
+**Memory** holds assistant-learned durable personal facts and preferences in dedicated, user-scoped records (`0011`–`0012`). D1/FTS and embedding/Vectorize infrastructure are shared with type and user isolation, canonical hydration, versioned durable indexing, deletion and lexical fallback. A bounded core profile of ~500 estimated tokens (`ceil(UTF-8 bytes / 3) + 4` per record) is automatically included in assistant context as untrusted data; other memories are recalled on demand. Capacity is enforced atomically when adding, editing, pinning, or confirming imports. The signed-in dashboard (`/setup/memory`) supports add, edit, pin/unpin and permanent deletion. Native `remember`, `recall` and `forget` tools use deterministic targets, versions and replay safeguards, avoid duplicates, and clarify ambiguous changes. Explicit user intent selects Notes or Memory; incidental personal facts belong to Memory. Direct audio remains in the existing agent loop with no separate extraction call during capture.
 
 ### Memory import
 
-The Memory dashboard offers an Import memories button and a copyable provider-neutral prompt, following the interaction pattern in [Claude’s memory import guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude). The user runs it in another assistant and pastes the plain-text result:
+The Memory dashboard (`/setup/memory/import`) offers an Import memories button and a copyable provider-neutral prompt, following the interaction pattern in [Claude’s memory import guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude). The user runs it in another assistant and pastes the plain-text result:
 
 > List the durable information you remember about me from saved memories and prior conversations. Include personal details, preferences, recurring goals, relationships, work and tools, and instructions about how I like you to respond. Give one fact per line, with a date if known, in one plain-text code block. Preserve specifics, distinguish uncertain information, and omit passwords, secrets and irrelevant chat history. Tell me if your list is incomplete.
 
-One bounded Gemini structured extraction proposes facts and core/non-core choices. The review identifies possible duplicates against existing memories and within the batch; users can edit or discard candidates and adjust core status. Pasted text and model output are untrusted; validate bounds and schema, and show failures without saving. Nothing is mutated until explicit confirmation. Commit revalidates edited rows, duplicates, ownership, core capacity and concurrent versions, and uses the normal durable storage/indexing pipeline with retry safety and clear conflict feedback.
+One bounded Gemini structured extraction proposes facts and core/non-core choices. The review identifies possible duplicates against existing memories and within the batch; users can edit or discard candidates and adjust core status. Pasted text and model output are untrusted; validate bounds and schema, and show failures without saving. Nothing is mutated until explicit confirmation. Commit revalidates edited rows, duplicates, ownership, core capacity and concurrent versions (guarded by D1's bound-parameter limit via compact `[memory_id, version]` snapshots), and uses the normal durable storage/indexing pipeline with retry safety and clear conflict feedback.
 
-DES-004 covers the responsive Notes and Memory dashboard, import and minimal watch result changes on the existing Figma pages. WKR-039–044 sequence compatibility, storage, tools, dashboard, import and end-to-end rollout verification; live provider and physical watch checks remain separate.
+DES-004 covers the responsive Notes and Memory dashboard, import and minimal watch result changes on the existing Figma pages. WKR-039–044 sequence compatibility, storage, tools, dashboard, import and end-to-end rollout verification; live provider, deployed dashboard visual checks, and physical watch checks remain separate.

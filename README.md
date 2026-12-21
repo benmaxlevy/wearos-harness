@@ -7,7 +7,7 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
 - Implementation backlog & status: [`docs/tickets.md`](docs/tickets.md)
 - Agent workflow & engineering standards: [`docs/agent-workflow.md`](docs/agent-workflow.md)
 
-> **Wave 13 simplification:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0007`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Historical rows remain readable (display-only).
+> **Wave 13–18 summary:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0013`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Wave 18 renames the personal knowledge library to **Notes** (`/setup/notes`, keeping legacy `/setup/memories` compatible), adds a distinct **Memory** store (`/setup/memory`) with a ~500 estimated-token pinned core profile and native `remember` / `recall` / `forget` tools, and adds reviewable **Memory import** (`/setup/memory/import`). Historical rows remain readable (display-only).
 
 > **Watch settings (WEAR-017/018):** Settings are available below History and from Link watch, with Relink inside Settings. Preferences use SharedPreferences. The Worker endpoint can be overridden at runtime; HTTPS is required except for local development addresses and the existing build default. Endpoint credentials and queued captures remain isolated by normalized endpoint, including the legacy build-default endpoint.
 
@@ -41,7 +41,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0010_memory_index_leases.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0013_assistant_memory_import.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -158,14 +158,14 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
   ./gradlew testDebugUnitTest assembleDebug
   ```
 
-### Notes search deployment
+### Notes and Memory search deployment
 
-Apply all D1 migrations before deploying the Worker. Create a Cloudflare Vectorize index named `wearos-harness-memories` with **768 dimensions** and **cosine** distance, and bind it as `MEMORY_VECTORS` in the target Wrangler environment. The Worker uses `GEMINI_API_KEY` for embeddings. Deploy the configured minute cron trigger as well: it processes the durable indexing queue and retries failures. D1 is the source of truth. Keyword search remains available in degraded mode while embeddings or Vectorize are unavailable. Create the index from the Worker directory with `npx wrangler vectorize create wearos-harness-memories --dimensions=768 --metric=cosine`. Local development can use keyword-only mode by omitting the Vectorize binding from a local Wrangler configuration; a separate test index is needed to exercise the live semantic provider.
+Apply all D1 migrations (`0001`–`0013`) before deploying the Worker. Create a Cloudflare Vectorize index named `wearos-harness-memories` with **768 dimensions** and **cosine** distance, and bind it as `MEMORY_VECTORS` in the target Wrangler environment. Both **Notes** (`/setup/notes`, legacy `/setup/memories`) and **Memory** (`/setup/memory`, `/setup/memory/import`) share this binding with distinct hashed namespaces and vector IDs. The Worker uses `GEMINI_API_KEY` for embeddings (and for the single bounded extraction request on Memory import). Deploy the configured minute cron trigger as well: it processes both durable indexing queues (`memory_index_work` and `assistant_memory_index_work`) and retries failures with lease protection (`memory_index_leases`, `assistant_memory_index_leases`). D1 is the source of truth. Keyword (FTS) search remains available in degraded mode while embeddings or Vectorize are unavailable. Create the index from the Worker directory with `npx wrangler vectorize create wearos-harness-memories --dimensions=768 --metric=cosine`. Local development can use keyword-only mode by omitting the Vectorize binding from a local Wrangler configuration; a separate test index is needed to exercise the live semantic provider.
 
 After an index is lost or recreated with the same embedding model, enqueue the current D1 records for rebuilding (first back up D1; choose `--local` or `--remote` deliberately):
 
 ```sh
-npx wrangler d1 execute wearos-harness --remote --command "INSERT OR IGNORE INTO memory_index_work(user_id,memory_id,version,operation,next_attempt_at) SELECT user_id,memory_id,version,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories"
+npx wrangler d1 execute wearos-harness --remote --command "INSERT OR IGNORE INTO memory_index_work(user_id,memory_id,version,operation,next_attempt_at) SELECT user_id,memory_id,version,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories; INSERT OR IGNORE INTO assistant_memory_index_work(user_id,memory_id,version,operation,next_attempt_at) SELECT user_id,memory_id,version,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM assistant_memories"
 ```
 
-The cron drains this work in batches; inspect `memory_index_work` for pending attempts and check Worker logs and provider configuration if it does not drain. Replacing an embedding model requires a separate compatible index and a planned full reindex before cutover; do not mix vectors from different models. Local/mock tests do not prove live provider access: separately opt in to test a real Gemini embedding and Vectorize write/query/delete, and verify save, recall, edit, delete and reply on a physical watch.
+The cron drains this work in batches; inspect `memory_index_work` and `assistant_memory_index_work` for pending attempts and check Worker logs and provider configuration if either does not drain. Periodically prune abandoned or old `assistant_memory_imports` rows once no longer needed. Replacing an embedding model requires a separate compatible index and a planned full reindex before cutover; do not mix vectors from different models. See [`docs/notes-migration.md`](docs/notes-migration.md) for compatibility, rollback capture-drain rules, and operational limits. Local/mock tests do not prove live provider access: separately opt in to test live Gemini generation/embeddings and Vectorize write/query/delete, inspect the deployed dashboard on desktop and mobile, and verify save, recall, edit, delete and reply on a physical Galaxy Watch.
