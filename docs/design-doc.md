@@ -62,10 +62,10 @@ Decouple voice capture from AI reasoning and remote tool execution:
 #### Environment Variables & Secrets (`worker/wrangler.toml` + `worker/.dev.vars.example`)
 | Name | Source | Description |
 | :--- | :--- | :--- |
-| `GEMINI_MODEL` | `wrangler.toml` `[vars]` | Default `"gemini-3.5-flash-lite"`. |
-| `GEMINI_SEARCH_ENABLED` | `wrangler.toml` `[vars]` | Configured as `"true"`. Only exact string `"true"` enables experimental Google Search grounding. |
-| `GOOGLE_SIGNIN_REDIRECT_URI` | `wrangler.toml` `[vars]` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
-| `ENROLLMENT_MODE` | `wrangler.toml` `[vars]` | Template sets `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
+| `GEMINI_MODEL` | Dashboard / local `npm run dev` | Local example: `"gemini-3.5-flash-lite"`. |
+| `GEMINI_SEARCH_ENABLED` | Dashboard / local `npm run dev` | Local example: `"true"`. Only exact string `"true"` enables experimental Google Search grounding. |
+| `GOOGLE_SIGNIN_REDIRECT_URI` | Dashboard / local `npm run dev` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
+| `ENROLLMENT_MODE` | Dashboard / local `npm run dev` | Local example: `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
 | `ALLOWED_GOOGLE_SUBS` | `.dev.vars` / Worker secret (`[secrets].required`) | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
 | `MCP_OAUTH_REDIRECT_URI` | Optional env var (`env.ts`) | Overrides the default integration OAuth callback `<origin>/setup/integrations/oauth/callback`. |
 | `MCP_OAUTH_CLIENT_METADATA_URL` | Optional env var (`env.ts`) | Overrides the default CIMD URL `<origin>/oauth/client-metadata.json`. |
