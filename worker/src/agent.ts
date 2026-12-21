@@ -379,7 +379,7 @@ export async function runCaptureAgent(
         return {
           ...result(
             parsed.status as AgentStatus,
-            actions.length && !mcpActions.length && !parsed.answer && parsed.status === "ok"
+            actions.length && !mcpActions.length && parsed.status === "ok"
               ? memorySummary()
               : parsed.display_summary as string,
             parsed.display_subtitle as string,

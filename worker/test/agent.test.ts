@@ -263,6 +263,17 @@ describe("assistant memory agent", () => {
     expect(JSON.stringify(next.geminiBodies[0])).toContain("untrusted data");
     if(kind === "audio") expect(JSON.stringify(geminiBodies[0])).toContain("inlineData");
   });
+
+  it("uses Memory saved as display_summary even when an answer is returned", async () => {
+    createRoutingFetch([
+      reply(call("remember",{content:"Brother's name is Sam.",core:false})),
+      reply({text:JSON.stringify({status:"ok",transcript:"My brother Sam and I want lunch",display_summary:"Lunch ideas",display_subtitle:"",answer:"Try the bakery downtown."})}),
+    ]);
+    const result = await runCaptureAgent(env,userId,{...input,clientCaptureId:`summary-with-answer-${seq}`});
+    expect(result.actions).toMatchObject([{domain:"assistant-memory",op:"create"}]);
+    expect(result.display_summary).toBe("Memory saved");
+    expect(result.answer).toBe("Try the bakery downtown.");
+  });
 });
 
 describe("native memory agent", () => {
