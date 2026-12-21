@@ -26,7 +26,7 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
      - Optional rotation keyring: `INTEGRATION_ENCRYPTION_KEYS="v1:<old>,v2:<new>"` (the last entry is active for new encryptions while older versions remain readable until re-encrypted). When `[secrets].required` is configured in `worker/wrangler.toml`, `wrangler dev` ignores unlisted `.dev.vars` keys, so temporarily add `INTEGRATION_ENCRYPTION_KEYS` there if testing rotation locally.
 2. Review [`worker/wrangler.toml`](worker/wrangler.toml) (`[vars]` and `[secrets]`):
    - `GEMINI_MODEL = "gemini-3.5-flash-lite"`
-   - `GEMINI_SEARCH_ENABLED = "false"` (leave disabled until isolated grounded search-suggestion rendering is addressed)
+   - `GEMINI_SEARCH_ENABLED = "true"` enables experimental Search grounding; isolated grounded search-suggestion rendering still needs verification.
    - `GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"`
    - `ENROLLMENT_MODE = "open"` in the template; set `ENROLLMENT_MODE = "restricted"` (along with `ALLOWED_GOOGLE_SUBS` as a secret) for a private owner-only deployment.
    - Optional overrides (supported in `worker/src/types/env.ts`, unset by default): `MCP_OAUTH_REDIRECT_URI` (defaults to `<origin>/setup/integrations/oauth/callback`) and `MCP_OAUTH_CLIENT_METADATA_URL` (defaults to `<origin>/oauth/client-metadata.json`).

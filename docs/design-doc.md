@@ -63,7 +63,7 @@ Decouple voice capture from AI reasoning and remote tool execution:
 | Name | Source | Description |
 | :--- | :--- | :--- |
 | `GEMINI_MODEL` | `wrangler.toml` `[vars]` | Default `"gemini-3.5-flash-lite"`. |
-| `GEMINI_SEARCH_ENABLED` | `wrangler.toml` `[vars]` | Defaults to `"false"`. Only exact string `"true"` enables experimental Google Search grounding. |
+| `GEMINI_SEARCH_ENABLED` | `wrangler.toml` `[vars]` | Configured as `"true"`. Only exact string `"true"` enables experimental Google Search grounding. |
 | `GOOGLE_SIGNIN_REDIRECT_URI` | `wrangler.toml` `[vars]` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
 | `ENROLLMENT_MODE` | `wrangler.toml` `[vars]` | Template sets `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
 | `ALLOWED_GOOGLE_SUBS` | `.dev.vars` / Worker secret (`[secrets].required`) | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
@@ -371,7 +371,7 @@ Automated local suites are 100% mocked. Perform and record these separately when
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
 * **Live Gemini & Vectorize (Notes + Memory + Import + Background Extraction):** Opt in separately to verify real `gemini-embedding-2` (768-dim) embeddings, Vectorize upsert/query/delete across both hashed namespaces, cron queue drain, direct-audio Note/Memory tool behavior, single-call Memory import extraction, and deployed Cloudflare Workers `waitUntil` background extraction (timing, prompt fidelity, secret exclusion, and same-promise Vectorize indexing).
 * **Deployed dashboard visual check (desktop & mobile):** Visually inspect `/setup/notes` (and legacy `/setup/memories` compatibility), `/setup/memory` (including `Auto` / `Explicit` / `Imported` / `Manual` provenance badges and omitted badges on legacy `NULL` rows), and `/setup/memory/import` (paste, review, conflict/capacity states, completion) in real desktop and mobile viewports.
-* **Experimental Search grounding:** Leave `GEMINI_SEARCH_ENABLED = "false"` until isolated rendering for `search_suggestions_html` is implemented and verified on a paid Gemini project.
+* **Experimental Search grounding:** `GEMINI_SEARCH_ENABLED = "true"` enables grounding. Isolated rendering for `search_suggestions_html` still needs implementation and verification on a paid Gemini project.
 
 ### Notes and Memory indexing and rollout
 
