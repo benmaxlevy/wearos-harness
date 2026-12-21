@@ -58,3 +58,12 @@ max_concurrency = 2
 max_retries = 10
 
 # Optional FCM credentials: configure FCM_SERVICE_ACCOUNT_JSON with `wrangler secret put`.
+
+# Enable these bindings only after creating the queue and configuring FCM credentials.
+# [[queues.producers]]
+# binding = "FCM_QUEUE"
+# queue = "wearos-memory-notify"
+# [[queues.consumers]]
+# queue = "wearos-memory-notify"
+# max_batch_size = 1
+# max_retries = 10

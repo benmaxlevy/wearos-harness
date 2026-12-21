@@ -1623,11 +1623,12 @@ Notify opted-in watches when automatic background extraction creates at least on
 
 ### `WKR-064` — Push Consumer and Recovery
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-052`, `WKR-053`, `WKR-058`, `WKR-061`, `WKR-062`, `WKR-063`; coordinate watch deduplication with `WEAR-020` and cross-stack tests with `WKR-065`.
 - **Files:** `worker/src/outbox-consumer.ts`, `worker/src/outbox.ts`, `worker/src/index.ts`, `worker/src/push/consumer.ts` (new), `worker/src/types/outbox.ts`, `worker/wrangler.toml`, `worker/test/push-consumer.test.ts` (new), `docs/notes-migration.md`.
 - Add a dedicated notification queue. Extend the publisher routing, due-job filtering, recovery and redrive for the new type independently of the Vectorize binding. Route push jobs through the shared D1 lease, checkpoint, retry and five-minute recovery mechanisms. Select registrations active at event creation and still eligible at delivery. Suppress stale events after opt-out/re-enable or account changes. Set a bounded delivery lifetime and cancel expired work, including during redrive; persist per-registration outcomes and stable event identity so retries do not resend confirmed successes. Revalidate ownership, registration and current event content before send; disable only the matching registration version on an invalid-token response. Bound retry budgets and handle provider throttling, abandoned leases, terminal failures and operator redrive with sanitized diagnostics and retention. Document that a crash after FCM accepts a send but before its checkpoint can cause repeated delivery: include the stable event ID for watch-side deduplication, since FCM cannot provide exactly-once delivery.
 - **Acceptance:** Mocked tests cover multiple devices and partial success, duplicate queue delivery, crash after provider acceptance, lease expiry, publication failure and cron recovery, token rotation/revocation, deleted content, retries and redrive. Confirmed successes are not resent on normal retry; watch-visible duplicate suppression uses stable event identity. Live FCM and physical-watch verification remain separate.
+- **Verification:** Typecheck, migration rollout and full Worker suite (41 files / 326 tests) passed. Six dedicated consumer tests cover generation fences, partial delivery, retry/redrive, invalid tokens and bounded batching beyond twenty devices. Notification queue configuration remains optional until provisioned.
 
 ### `WEAR-019` — Push registration, settings and notification permission
 

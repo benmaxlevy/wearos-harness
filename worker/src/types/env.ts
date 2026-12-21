@@ -3,6 +3,7 @@ import type { OutboxMessage } from "./outbox";
 export type Env = {
   DB: D1Database;
   FCM_SERVICE_ACCOUNT_JSON?: string;
+  FCM_QUEUE?: Queue<OutboxMessage>;
   MEMORY_VECTORS?: Vectorize;
   MEMORY_INDEX_QUEUE?: Queue<OutboxMessage>;
   MEMORY_EXTRACT_QUEUE?: Queue<OutboxMessage>;

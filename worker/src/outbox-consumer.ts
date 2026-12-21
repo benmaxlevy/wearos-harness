@@ -1,5 +1,5 @@
 import { primaryD1 } from "./db";
-import { claimOutboxJob, finishOutboxJob, getOutboxJob, retryOutboxJob } from "./outbox";
+import { claimOutboxJob, finishOutboxJob, getOutboxJob, retryOutboxJob, publishOutbox } from "./outbox";
 import type { Env } from "./types/env";
 import type { OutboxJob, OutboxOutcome } from "./types/outbox";
 
@@ -8,6 +8,7 @@ const LEASE_MS = 16 * 60_000;
 const queueTypes = {
   "wearos-memory-index": ["notes.index", "memory.index"],
   "wearos-memory-extract": ["memory.extract"],
+  "wearos-memory-notify": ["memory.notify"],
 };
 
 export async function consumeOutboxBatch(batch: MessageBatch<unknown>, env: Env, processJob: ProcessJob): Promise<void> {
@@ -52,13 +53,14 @@ export async function consumeOutboxBatch(batch: MessageBatch<unknown>, env: Env,
       }
       const finishedAt = Date.now();
       if (outcome.status === "retry") {
-        const delay = Math.min(3600, Math.max(outcome.delaySeconds,
+        const delay = Math.min(job.job_type === "memory.notify" ? 86400 : 3600, Math.max(outcome.delaySeconds,
           outcome.deferred ? 300 : outcome.progress ? 0 : 15 * 2 ** Math.min(claimed.processing_attempts - 1, 8)));
         const terminal = !!outcome.terminal || (!outcome.progress && !outcome.deferred && claimed.processing_attempts >= (job.job_type === "memory.extract" ? 10 : 20));
         if (!await retryOutboxJob(db, job.job_id, token, finishedAt, finishedAt + delay * 1000, outcome.reason, terminal, outcome.progress, outcome.deferred)) {
           message.retry({ delaySeconds: 15 });
           return;
         }
+        if (job.job_type === "memory.extract") await publishOutbox(env, {userId: job.user_id, jobTypes: ["memory.notify"]}).catch(() => {});
         const persisted = await getOutboxJob(db, job.job_id);
         console.info("[outbox] lifecycle", { jobId: job.job_id, jobType: job.job_type, status: persisted?.status, attempts: claimed.processing_attempts, ageMs: finishedAt - claimed.created_at });
         if (persisted && (outcome.deferred || ["failed", "completed", "cancelled"].includes(persisted.status))) message.ack();
@@ -69,6 +71,7 @@ export async function consumeOutboxBatch(batch: MessageBatch<unknown>, env: Env,
         message.retry({ delaySeconds: 15 });
         return;
       }
+      if (job.job_type === "memory.extract") await publishOutbox(env, {userId: job.user_id, jobTypes: ["memory.notify"]}).catch(() => {});
       console.info("[outbox] lifecycle", { jobId: job.job_id, jobType: job.job_type, status: outcome.status, attempts: claimed.processing_attempts, ageMs: finishedAt - claimed.created_at });
       message.ack();
     } catch {

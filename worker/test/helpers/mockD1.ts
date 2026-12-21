@@ -18,6 +18,7 @@ const RESET_TABLES = [
   "memory_notification_items",
   "memory_notification_candidates",
   "memory_notification_events",
+  "memory_notification_targets",
   "push_devices",
   "outbox",
   "assistant_memory_imports",
