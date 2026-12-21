@@ -1,4 +1,5 @@
 import { assistantMemoryRoutes } from "./assistant-memory/routes";
+import { runBackgroundMemoryExtraction } from "./assistant-memory/background";
 import { processAssistantMemoryIndexWork } from "./assistant-memory/indexing";
 import { memoryRoutes } from "./memories/routes";
 import { processMemoryIndexWork } from "./memories/indexing";
@@ -529,6 +530,24 @@ app.post("/v1/capture", async (c) => {
       if (jobs.length) {
         try { c.executionCtx.waitUntil(Promise.all(jobs)); } catch { /* local app.request */ }
       }
+    }
+    if (
+      !(result instanceof McpApprovalRequired) &&
+      result.status === "ok" &&
+      result.failure === undefined &&
+      result.transcript.trim().length > 0 &&
+      !result.actions.some((action) => action.domain === "assistant-memory")
+    ) {
+      try {
+        c.executionCtx.waitUntil(
+          runBackgroundMemoryExtraction(c.env, {
+            userId,
+            clientCaptureId: client_capture_id,
+            transcript: result.transcript,
+            expiresAt: nextExpiry(),
+          }),
+        );
+      } catch { /* local app.request */ }
     }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")

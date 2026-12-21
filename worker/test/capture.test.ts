@@ -10,11 +10,22 @@ import {
 } from "../src/integrations/journal";
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
-import { McpExecutionError } from "../src/integrations/dispatcher";
+import { runBackgroundMemoryExtraction } from "../src/assistant-memory/background";
+import { McpApprovalRequired, McpExecutionError } from "../src/integrations/dispatcher";
 import { UpstreamError } from "../src/utils/http";
 import { createMockD1 } from "./helpers/mockD1";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
+vi.mock("../src/assistant-memory/background", () => ({
+  runBackgroundMemoryExtraction: vi.fn().mockResolvedValue({
+    outcome: "completed",
+    savedCount: 0,
+    skippedCount: 0,
+    ambiguousCount: 0,
+    errorCount: 0,
+    indexed: false,
+  }),
+}));
 const id = "550e8400-e29b-41d4-a716-446655440000";
 const body = {
   transcript: "hello",
@@ -80,6 +91,14 @@ beforeEach(async () => {
       display_summary: "s".repeat(90),
       display_subtitle: "t".repeat(60),
     });
+  vi.mocked(runBackgroundMemoryExtraction).mockReset().mockResolvedValue({
+    outcome: "completed",
+    savedCount: 0,
+    skippedCount: 0,
+    ambiguousCount: 0,
+    errorCount: 0,
+    indexed: false,
+  });
   Object.defineProperty(crypto.subtle, "timingSafeEqual", {
     configurable: true,
     value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]),
@@ -572,4 +591,350 @@ it("keeps denied approval IDs recognizable in D1 after capture_state is deleted"
   expect(await hasApprovalForCapture(db, "alice", approvalCap, invId)).toBe(true);
   expect(await hasApprovalForCapture(db, "bob", approvalCap, invId)).toBe(false);
   expect(await hasApprovalForCapture(db, "alice", "550e8400-e29b-41d4-a716-446655440099", invId)).toBe(false);
+});
+
+it("triggers background memory extraction only for eligible ok captures and never on replays or failures", async () => {
+  const createCtx = () => {
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        pending.push(promise);
+      },
+      passThroughOnException: () => {},
+      props: {},
+    } as ExecutionContext;
+    return { ctx, flush: () => Promise.all(pending) };
+  };
+  const sendWithCtx = async (
+    payload: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ) => {
+    const { ctx, flush } = createCtx();
+    const res = await app.request(
+      "/v1/capture",
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer token",
+          "Content-Type": "application/json",
+          "Idempotency-Key": String(payload.client_capture_id),
+          ...headers,
+        },
+        body: JSON.stringify(payload),
+      },
+      env,
+      ctx,
+    );
+    await flush();
+    return res;
+  };
+
+  // Eligible ok capture triggers extraction.
+  const okId = "550e8400-e29b-41d4-a716-446655440500";
+  expect((await sendWithCtx({ ...body, client_capture_id: okId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(1);
+  expect(runBackgroundMemoryExtraction).toHaveBeenLastCalledWith(
+    env,
+    expect.objectContaining({ userId: "alice", clientCaptureId: okId, transcript: "hello" }),
+  );
+
+  // Replay from capture_state.response_json skips extraction.
+  expect((await sendWithCtx({ ...body, client_capture_id: okId })).status).toBe(200);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(1);
+
+  // Search-grounded ok capture triggers extraction, but its history replay skips extraction.
+  const searchId = "550e8400-e29b-41d4-a716-446655440501";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok",
+    transcript: "what is the weather in Tokyo?",
+    actions: [],
+    display_summary: "Weather",
+    display_subtitle: "",
+    answer: "Sunny",
+    search_used: true,
+    search_source_count: 1,
+    search_suggestions_html: "<div>suggest</div>",
+  });
+  expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(2);
+  expect(runBackgroundMemoryExtraction).toHaveBeenLastCalledWith(
+    env,
+    expect.objectContaining({
+      userId: "alice",
+      clientCaptureId: searchId,
+      transcript: "what is the weather in Tokyo?",
+    }),
+  );
+  // Replay via priorResponse skips extraction.
+  expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(200);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(2);
+
+  // Non-assistant-memory actions still trigger extraction.
+  const taskId = "550e8400-e29b-41d4-a716-446655440502";
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: "ok",
+    transcript: "add milk to tasks",
+    actions: [{ domain: "tasks", op: "create", title: "Milk", external_id: "t1", detail: "" }],
+    display_summary: "Added",
+    display_subtitle: "",
+  });
+  expect((await sendWithCtx({ ...body, client_capture_id: taskId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(3);
+
+  // Non-ok statuses, McpApprovalRequired, failures, whitespace transcript, and assistant-memory actions all skip.
+  const skipCases: {
+    name: string;
+    id: string;
+    setup: () => void;
+    expectedStatus: number;
+  }[] = [
+    {
+      name: "empty_transcript",
+      id: "550e8400-e29b-41d4-a716-446655440510",
+      expectedStatus: 400,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "empty_transcript",
+          transcript: "   ",
+          actions: [],
+          display_summary: "",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "no_integrations",
+      id: "550e8400-e29b-41d4-a716-446655440511",
+      expectedStatus: 409,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "no_integrations",
+          transcript: "hello",
+          actions: [],
+          display_summary: "",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "target_not_found",
+      id: "550e8400-e29b-41d4-a716-446655440512",
+      expectedStatus: 404,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "target_not_found",
+          transcript: "hello",
+          actions: [],
+          display_summary: "",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "ambiguous_target",
+      id: "550e8400-e29b-41d4-a716-446655440513",
+      expectedStatus: 409,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "ambiguous_target",
+          transcript: "hello",
+          actions: [],
+          display_summary: "",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "McpApprovalRequired thrown",
+      id: "550e8400-e29b-41d4-a716-446655440514",
+      expectedStatus: 409,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockRejectedValueOnce(
+          new McpApprovalRequired({
+            id: "550e8400-e29b-41d4-a716-446655440599",
+            kind: "mcp_tool",
+            source: "local_permission",
+            service: "remote",
+            connection_id: "conn-1",
+            connection_name: "Remote",
+            tool: "write",
+            action_label: "Write",
+            message: "Approval required",
+            question: "Allow?",
+            arguments_preview: "{}",
+            redacted_arguments: {},
+            allow_once: true,
+          }),
+        ),
+    },
+    {
+      name: "result.failure defined",
+      id: "550e8400-e29b-41d4-a716-446655440515",
+      expectedStatus: 429,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "ok",
+          transcript: "hello",
+          actions: [],
+          display_summary: "",
+          display_subtitle: "",
+          failure: new UpstreamError(429, "gemini"),
+        }),
+    },
+    {
+      name: "whitespace transcript",
+      id: "550e8400-e29b-41d4-a716-446655440516",
+      expectedStatus: 201,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "ok",
+          transcript: "   \t\n  ",
+          actions: [],
+          display_summary: "ok",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "assistant-memory remember",
+      id: "550e8400-e29b-41d4-a716-446655440517",
+      expectedStatus: 201,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "ok",
+          transcript: "remember I like jasmine tea",
+          actions: [
+            {
+              domain: "assistant-memory",
+              op: "create",
+              title: "Memory",
+              external_id: "m1",
+              detail: "User likes jasmine tea",
+            },
+          ],
+          display_summary: "Saved",
+          display_subtitle: "",
+        }),
+    },
+    {
+      name: "assistant-memory forget",
+      id: "550e8400-e29b-41d4-a716-446655440518",
+      expectedStatus: 201,
+      setup: () =>
+        vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+          status: "ok",
+          transcript: "forget my tea preference",
+          actions: [
+            {
+              domain: "assistant-memory",
+              op: "delete",
+              title: "Memory",
+              external_id: "m1",
+              detail: "User likes jasmine tea",
+            },
+          ],
+          display_summary: "Forgotten",
+          display_subtitle: "",
+        }),
+    },
+  ];
+
+  for (const tc of skipCases) {
+    tc.setup();
+    const res = await sendWithCtx({ ...body, client_capture_id: tc.id });
+    expect(res.status, tc.name).toBe(tc.expectedStatus);
+    expect(runBackgroundMemoryExtraction, tc.name).toHaveBeenCalledTimes(3);
+  }
+
+  // Background extraction failure never fails the capture response.
+  const failBgId = "550e8400-e29b-41d4-a716-446655440520";
+  vi.mocked(runBackgroundMemoryExtraction).mockResolvedValueOnce({
+    outcome: "failed",
+    savedCount: 0,
+    skippedCount: 0,
+    ambiguousCount: 0,
+    errorCount: 1,
+    indexed: false,
+  });
+  expect((await sendWithCtx({ ...body, client_capture_id: failBgId })).status).toBe(201);
+  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(4);
+
+  // Replay short-circuit via saved.response_json returned from claimCaptureState skips extraction.
+  const savedReplayId = "550e8400-e29b-41d4-a716-446655440521";
+  const savedFp = await sha256Hex(
+    JSON.stringify([body.recorded_at, body.timezone, "text", body.transcript, ""]),
+  );
+  const savedPayload = {
+    capture_id: "cap_saved_replay",
+    client_capture_id: savedReplayId,
+    transcript: "hello",
+    actions: [],
+    undo_available: "unavailable",
+    confirmed_action_count: 0,
+    outcome: "no_changes",
+    display_summary: "Saved replay",
+    display_subtitle: "",
+  };
+  const originalDb = env.DB;
+  let injected = false;
+  const wrapTarget = <T extends object>(source: T): T =>
+    new Proxy(source, {
+      get(target, prop) {
+        if (prop === "withSession") {
+          return (...args: unknown[]) =>
+            wrapTarget(
+              (Reflect.get(target, prop, target) as (...a: unknown[]) => object).apply(target, args),
+            );
+        }
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = (Reflect.get(target, prop, target) as (q: string) => D1PreparedStatement).call(
+              target,
+              query,
+            );
+            if (query.includes("SELECT * FROM capture_state")) {
+              return {
+                bind: (...args: unknown[]) => {
+                  const bound = stmt.bind(...args);
+                  return {
+                    ...bound,
+                    first: async () => {
+                      if (!injected && args[1] === savedReplayId) {
+                        injected = true;
+                        return null;
+                      }
+                      if (args[1] === savedReplayId) {
+                        return {
+                          user_id: "alice",
+                          client_capture_id: savedReplayId,
+                          capture_id: "cap_saved_replay",
+                          fingerprint: savedFp,
+                          search_nonreplayable: 0,
+                          search_block_json: null,
+                          response_json: JSON.stringify(savedPayload),
+                          response_status: 200,
+                          prompt_tokens: null,
+                          in_flight_until: null,
+                          lease_token: null,
+                          created_at: new Date().toISOString(),
+                          expires_at: new Date(Date.now() + 60_000).toISOString(),
+                        };
+                      }
+                      return bound.first();
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  env.DB = wrapTarget(originalDb);
+  try {
+    const savedReplay = await sendWithCtx({ ...body, client_capture_id: savedReplayId });
+    expect(savedReplay.status).toBe(200);
+    expect(await savedReplay.json()).toEqual(savedPayload);
+    expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(4);
+  } finally {
+    env.DB = originalDb;
+  }
 });
