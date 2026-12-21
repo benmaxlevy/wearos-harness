@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0012 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0013 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -345,6 +345,7 @@ it("applies migrations 0001 through 0012 in order with expected tables, indexes,
     "0010_memory_index_leases.sql",
     "0011_assistant_memories.sql",
     "0012_assistant_memory_plans.sql",
+    "0013_assistant_memory_import.sql",
   ]);
 
   const tableRows = await db
@@ -373,7 +374,7 @@ it("applies migrations 0001 through 0012 in order with expected tables, indexes,
     "mcp_invocation_approvals",
     "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
     "assistant_memories", "assistant_memory_fts", "assistant_memory_index_work",
-    "assistant_memory_index_leases", "assistant_memory_mutation_replay", "assistant_memory_plans", "assistant_memory_target_evidence",
+    "assistant_memory_index_leases", "assistant_memory_mutation_replay", "assistant_memory_imports", "assistant_memory_plans", "assistant_memory_target_evidence",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }

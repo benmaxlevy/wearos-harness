@@ -13,6 +13,7 @@ const MIGRATION_STATEMENTS = readdirSync(MIGRATIONS_DIR)
   );
 
 const RESET_TABLES = [
+  "assistant_memory_imports",
   "assistant_memory_target_evidence",
   "assistant_memory_plans",
   "assistant_memory_fts",

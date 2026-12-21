@@ -327,6 +327,7 @@ export const SHARED_STYLES = `
     transition: background-color 0.15s ease, border-color 0.15s ease;
   }
   .btn:hover { text-decoration: none; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
   .btn-sm { padding: 6px 11px; font-size: 0.83rem; }
   .btn-primary { background: var(--accent); color: #181818; }
