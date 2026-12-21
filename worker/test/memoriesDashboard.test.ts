@@ -38,11 +38,11 @@ describe("Memories dashboard", () => {
   it("supports signed-in CRUD, filtering, escaped rendering, conflict and permanent deletion", async () => {
     const base = "/setup/notes";
     expect((await request(base)).status).toBe(302);
-    const form = { csrf_token: "csrf-alice", title: "Avery <script>alert(1)</script>", content: "Cashew allergy", tags: "Food, Avery" };
+    const form = { csrf_token: "csrf-alice", title: "Bob <script>alert(1)</script>", content: "Cashew allergy", tags: "Food, Bob" };
     expect((await request(`${base}/new`, "alice", { ...form, csrf_token: "invalid" })).status).toBe(403);
     expect((await request(`${base}/new`, "alice", form)).status).toBe(303);
     const memory = (await listMemories(db, "alice"))[0]!;
-    expect(memory.tags).toEqual(["Food", "Avery"]);
+    expect(memory.tags).toEqual(["Food", "Bob"]);
     // The old detail URL continues to address the same record, and both routes
     // share the same storage even after an edit through the new route.
     const legacy = `/setup/memories/${memory.memoryId}`;

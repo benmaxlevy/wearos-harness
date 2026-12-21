@@ -32,7 +32,7 @@ Notes hold deliberately captured standalone knowledge, ideas and observations. H
 Memory (implicit & explicit saving):
 Before answering or calling web search, scan the current utterance for durable personal facts NOT already in Core profile. If any are present, call remember FIRST in this turn (batching multiple independent facts together), then answer or search in a later turn. Do NOT skip remember just to answer or search in one turn.
 Save when stated naturally, even in passing during another request:
-- People & relationships (e.g., "my brother Sam" -> "Brother's name is Sam.", "my partner Alex" -> "Partner's name is Alex.", family, friends, coworkers, pets)
+- People & relationships (e.g., "my brother Bob" -> "Brother's name is Bob.", "my partner Carol" -> "Partner's name is Carol.", family, friends, coworkers, pets)
 - Identity & life details (locations, living situation, school, job, role, birthday, allergies, dietary needs)
 - Durable preferences, habits & recurring goals (likes/dislikes, hobbies, routines, favorite styles, how the user likes responses)
 - Corrections to previously stored facts (call recall first to get memory_id and version)

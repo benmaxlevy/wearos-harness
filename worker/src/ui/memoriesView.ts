@@ -99,7 +99,7 @@ export function renderMemoryForm(input: {
         ${memory ? `<input type="hidden" name="version" value="${e(version)}">` : ""}
         <label class="field">Title<input name="title" value="${e(title)}" required maxlength="200"></label>
         <label class="field">Content<textarea name="content" rows="8" required maxlength="20000">${e(content)}</textarea></label>
-        <label class="field">Tags<input name="tags" value="${e(tags)}" placeholder="Avery, food, preferences"><span class="field-hint">Separate tags with commas.</span></label>
+        <label class="field">Tags<input name="tags" value="${e(tags)}" placeholder="Bob, food, preferences"><span class="field-hint">Separate tags with commas.</span></label>
         ${provenance}
         <div class="button-row">
           ${conflict && memory ? `<a href="${url}" target="_blank" rel="noopener" class="btn btn-secondary">Reload latest version</a><button type="submit" class="btn btn-primary">Save draft to latest version</button>` : `<button type="submit" class="btn btn-primary">Save note</button>`}

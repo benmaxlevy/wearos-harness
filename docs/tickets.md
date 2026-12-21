@@ -1235,7 +1235,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Integrate memory mutations into durable capture replay and truthful result/outcome reporting, including successful/partial operations and history. Use existing watch response fields for short summaries such as “Memory saved”, “2 memories updated” and “Memory deleted”.
 - **Acceptance Criteria:**
   - [x] All four tools available without integrations, with strict schemas and no per-invocation approval.
-  - [x] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Avery's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
+  - [x] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Bob's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
   - [x] Mixed native/MCP requests, replay after failure, offline delayed upload, untrusted memory content and normal informational questions preserve their expected behavior.
   - [x] No success is reported before a durable mutation; memory-only requests do not return no_integrations.
 
