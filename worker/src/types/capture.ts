@@ -4,7 +4,7 @@ import type { ApprovalDecision } from "./mcp";
 
 export type GoogleBackend = "mcp" | "rest";
 export type CaptureJsonRequest = { transcript: string; recorded_at: string; timezone: string; client_capture_id: string; previous_client_capture_id?: string };
-export type SinkDomain = "tasks" | "calendar" | "keep" | "memory";
+export type SinkDomain = "tasks" | "calendar" | "keep" | "memory" | "assistant-memory";
 export type CaptureOp = "create" | "update" | "delete";
 export type UndoAvailability = "available" | "partial" | "unavailable";
 export type CaptureOutcome = "answer" | "completed" | "partial" | "failed" | "unknown" | "no_changes";

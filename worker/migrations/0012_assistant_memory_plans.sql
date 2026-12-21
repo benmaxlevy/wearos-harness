@@ -1,0 +1,2 @@
+CREATE TABLE assistant_memory_plans (user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, client_capture_id TEXT NOT NULL, step_key TEXT NOT NULL, fingerprint TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(user_id,client_capture_id,step_key));
+CREATE TABLE assistant_memory_target_evidence (user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, client_capture_id TEXT NOT NULL, memory_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(user_id,client_capture_id,memory_id,version));

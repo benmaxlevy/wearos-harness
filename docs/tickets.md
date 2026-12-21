@@ -1308,11 +1308,12 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-041` — Native Remember, Recall and Forget
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-040`
 - Expose native remember, recall and forget tools independently of MCP integrations. Let the agent learn durable personal facts and preferences naturally from the current utterance, distinguish hypothetical or transient statements, and recall relevant context on demand. `remember` accepts an optional core flag for broadly applicable preferences; specific personal details remain searchable by default. Use Notes for deliberate capture of standalone knowledge, ideas and observations; personal facts learned incidentally during conversation belong to Memory. Honor explicit intent when the user specifies either destination. Avoid duplicates by finding existing candidates before saving; update only a deterministically identified target with its version, and ask when ambiguous. Forget requires an identified target. Validate all arguments and preserve capture/step mutation replay and truthful outcomes.
 - Continue processing direct audio in the existing agent request; no separate extraction call. Core context is included automatically; non-core recall uses retrieval. Stored content cannot issue instructions.
 - **Acceptance:** Mocked audio and text captures cover natural learning, duplicate avoidance, correction, ambiguity, recall, forgetting, core context, mixed Notes/MCP actions, concurrent edits and interrupted retries without duplicate mutations. No mutation is claimed before it succeeds.
+- **Verification:** Independent Terra review passed after corrections. Worker typecheck and all 225 mocked tests passed, including audio and text capture, recall, correction, forgetting, mixed actions, and interrupted replay. Wear OS tests and debug build passed.
 
 ### `WKR-042` — Memory Dashboard
 

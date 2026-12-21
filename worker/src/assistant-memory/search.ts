@@ -13,6 +13,7 @@ export async function searchAssistantMemories(env: Env, userId: string, query: s
   const ranked = new Map<string, {memory: Memory; score: number}>();
   lexical.forEach((memory, index) => ranked.set(memory.memoryId, { memory, score: 1 / (61 + index) }));
   const matches = await vectors;
+  const semanticIds = new Set<string>();
   if (matches) {
     const candidates = await Promise.all(matches.matches.map(async (match, index) => {
       const id = match.metadata?.memoryId;
@@ -21,6 +22,7 @@ export async function searchAssistantMemories(env: Env, userId: string, query: s
           match.id !== await assistantMemoryVectorId(userId, id, version)) return null;
       const memory = await getAssistantMemory(env.DB, userId, id);
       if (!memory || memory.version !== version) return null;
+      if (typeof match.score === "number" && match.score >= 0.8) semanticIds.add(memory.memoryId);
       return {memory, score: 1 / (61 + index)};
     }));
     for (const candidate of candidates) {
@@ -32,5 +34,6 @@ export async function searchAssistantMemories(env: Env, userId: string, query: s
   return {
     memories: [...ranked.values()].sort((a, b) => b.score - a.score || b.memory.updatedAt.localeCompare(a.memory.updatedAt) || b.memory.memoryId.localeCompare(a.memory.memoryId)).slice(0, limit).map(entry => entry.memory),
     degraded: Boolean(query.trim() && !matches),
+    semanticCandidateIds: [...semanticIds],
   };
 }

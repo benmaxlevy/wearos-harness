@@ -288,7 +288,7 @@ it("answers general questions for a fresh user with zero integrations and minima
   const res = await capture();
   expect(res.status).toBe(201);
   expect(await res.json()).toMatchObject({ answer: "Four.", actions: [] });
-  expect(requests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete"]);
+  expect(requests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete", "remember", "recall", "forget"]);
 });
 
 it("shares delayed watch memories with the dashboard, recalls edits, and deletes durably", async () => {
@@ -418,7 +418,7 @@ it("enforces Deny, local Ask, and Google server elicitation independently on dyn
   const declaredRes = await capture(key, "550e8400-e29b-41d4-a716-446655440011");
   expect(declaredRes.status).toBe(201);
   const declaredNames = requests[0]?.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
-  expect(declaredNames.filter(name => !name.startsWith("note_"))).toEqual(["load_tools"]);
+  expect(declaredNames.filter(name => !name.startsWith("note_") && !["remember", "recall", "forget"].includes(name))).toEqual(["load_tools"]);
   expect(JSON.stringify(requests[0])).toContain(createEventFn);
   expect(JSON.stringify(requests[0])).not.toContain("delete_event");
 

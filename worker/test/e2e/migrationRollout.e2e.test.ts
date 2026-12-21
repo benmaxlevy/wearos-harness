@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0011 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0012 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -344,6 +344,7 @@ it("applies migrations 0001 through 0011 in order with expected tables, indexes,
     "0009_memories.sql",
     "0010_memory_index_leases.sql",
     "0011_assistant_memories.sql",
+    "0012_assistant_memory_plans.sql",
   ]);
 
   const tableRows = await db
@@ -372,7 +373,7 @@ it("applies migrations 0001 through 0011 in order with expected tables, indexes,
     "mcp_invocation_approvals",
     "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
     "assistant_memories", "assistant_memory_fts", "assistant_memory_index_work",
-    "assistant_memory_index_leases", "assistant_memory_mutation_replay",
+    "assistant_memory_index_leases", "assistant_memory_mutation_replay", "assistant_memory_plans", "assistant_memory_target_evidence",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }
@@ -560,7 +561,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     actions: [],
     answer: "Water boils at 100°C (212°F) at standard atmospheric pressure.",
   });
-  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete"]);
+  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete", "remember", "recall", "forget"]);
 
   geminiQueue.push([
     finalJson({
@@ -695,7 +696,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     ]);
     const res = await postCapture(captureId, "List available tools");
     expect(res.status).toBe(201);
-    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("note_")) ?? [];
+    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("note_") && !["remember", "recall", "forget"].includes(name)) ?? [];
   };
   const initialDeclared = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440103");
   const readFnName = initialDeclared.find((n) => n.includes("read_note"));
