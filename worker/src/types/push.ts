@@ -9,3 +9,9 @@ export type PushRegistration = {
 };
 export type PutPushTokenRequest = { token: string };
 export type PutPushTokenResponse = { generation: string };
+
+export type MemoryNotificationReview = {
+  eventId: string; createdAt: number; expiresAt: number;
+  memories: Array<{ memory_id: string; content: string; version: number }>;
+};
+export type MemoryNotificationForgetRequest = { version: number; mutation_id: string };

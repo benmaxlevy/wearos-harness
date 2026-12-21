@@ -1,3 +1,4 @@
+import { prepareFinalizeMemoryNotification } from './push/events';
 import { primaryD1 } from './db';
 import type { Env } from './types/env';
 import type { OutboxJob, OutboxJobType, OutboxPayload } from './types/outbox';
@@ -13,17 +14,21 @@ export function getOutboxJob(db: D1Database | D1DatabaseSession, jobId: string):
   return ('withSession' in db ? primaryD1(db) : db).prepare('SELECT * FROM outbox WHERE job_id = ?').bind(jobId).first<OutboxJob>();
 }
 export async function claimOutboxJob(db: D1Database | D1DatabaseSession, jobId: string, token: string, now: number, leaseUntil: number): Promise<boolean> {
-  const result = await db.prepare("UPDATE outbox SET status=CASE WHEN status='processing' AND recovery_attempts>=20 THEN 'failed' ELSE 'processing' END, last_error=CASE WHEN status='processing' AND recovery_attempts>=20 THEN 'delivery_exhausted' ELSE last_error END, recovery_attempts=recovery_attempts+CASE WHEN status='processing' THEN 1 ELSE 0 END, lease_token=CASE WHEN status='processing' AND recovery_attempts>=20 THEN NULL ELSE ? END, lease_expires_at=CASE WHEN status='processing' AND recovery_attempts>=20 THEN NULL ELSE ? END, processing_attempts=processing_attempts+1, updated_at=? WHERE job_id=? AND next_attempt_at<=? AND (status IN ('pending','published') OR (status='processing' AND lease_expires_at<=?))").bind(token, leaseUntil, now, jobId, now, now).run();
-  if ((result.meta.changes ?? 0) !== 1) return false;
+  const notification = prepareFinalizeMemoryNotification(db, jobId, now, "status='processing' AND recovery_attempts>=20 AND lease_expires_at<=? AND next_attempt_at<=?", [now,now]);
+  const results = await db.batch([...notification, db.prepare("UPDATE outbox SET status=CASE WHEN status='processing' AND recovery_attempts>=20 THEN 'failed' ELSE 'processing' END, last_error=CASE WHEN status='processing' AND recovery_attempts>=20 THEN 'delivery_exhausted' ELSE last_error END, recovery_attempts=recovery_attempts+CASE WHEN status='processing' THEN 1 ELSE 0 END, lease_token=CASE WHEN status='processing' AND recovery_attempts>=20 THEN NULL ELSE ? END, lease_expires_at=CASE WHEN status='processing' AND recovery_attempts>=20 THEN NULL ELSE ? END, processing_attempts=processing_attempts+1, updated_at=? WHERE job_id=? AND next_attempt_at<=? AND (status IN ('pending','published') OR (status='processing' AND lease_expires_at<=?))").bind(token, leaseUntil, now, jobId, now, now)]);
+  if ((results[notification.length]?.meta.changes ?? 0) !== 1) return false;
   return (await getOutboxJob(db, jobId))?.status === 'processing';
 }
 export async function finishOutboxJob(db: D1Database | D1DatabaseSession, jobId: string, token: string, now: number, status: 'completed' | 'cancelled'): Promise<boolean> {
+  const notification = prepareFinalizeMemoryNotification(db, jobId, now, "status='processing' AND lease_token=? AND lease_expires_at>?", [token,now]);
   const results = await db.batch([
+    ...notification,
+    db.prepare("DELETE FROM memory_notification_candidates WHERE EXISTS (SELECT 1 FROM outbox WHERE job_id=? AND job_type='memory.extract' AND status='processing' AND lease_token=? AND lease_expires_at>? AND outbox.user_id=memory_notification_candidates.user_id AND outbox.dedupe_key=memory_notification_candidates.capture_id)").bind(jobId,token,now),
     db.prepare("DELETE FROM assistant_memory_plans WHERE step_key GLOB 'bg-memory-[0-9]*' AND EXISTS (SELECT 1 FROM outbox WHERE job_id=? AND status='processing' AND lease_token=? AND lease_expires_at>? AND job_type='memory.extract' AND outbox.user_id=assistant_memory_plans.user_id AND outbox.dedupe_key=assistant_memory_plans.client_capture_id)").bind(jobId,token,now),
     db.prepare("UPDATE capture_state SET extraction_transcript=NULL WHERE EXISTS (SELECT 1 FROM outbox WHERE job_id=? AND status='processing' AND lease_token=? AND lease_expires_at>? AND job_type='memory.extract' AND outbox.user_id=capture_state.user_id AND json_extract(outbox.payload_json,'$.captureId')=capture_state.client_capture_id)").bind(jobId,token,now),
     db.prepare("UPDATE outbox SET status=?, completed_at=?, updated_at=?, lease_token=NULL, lease_expires_at=NULL, checkpoint_json=NULL, payload_json=CASE WHEN job_type='memory.extract' THEN '{}' ELSE payload_json END WHERE job_id=? AND status='processing' AND lease_token=? AND lease_expires_at>?").bind(status,now,now,jobId,token,now)
   ]);
-  const result = results[2];
+  const result = results[notification.length + 3];
   return (result?.meta.changes ?? 0) === 1;
 }
 export async function checkpointOutboxJob(db: D1Database | D1DatabaseSession, jobId: string, token: string, now: number, checkpoint: unknown): Promise<boolean> {
@@ -34,8 +39,9 @@ export async function checkpointOutboxJob(db: D1Database | D1DatabaseSession, jo
 }
 export async function retryOutboxJob(db: D1Database | D1DatabaseSession, jobId: string, token: string, now: number, nextAttemptAt: number, reason: string, terminal = false, progress = false, deferred = false): Promise<boolean> {
   const sanitized = ['provider_unavailable', 'provider_error', 'verification_pending', 'contention', 'invalid_payload', 'processing_error'].includes(reason) ? reason : 'processing_error';
-  const result = await db.prepare("UPDATE outbox SET status=CASE WHEN ? OR (? AND recovery_attempts>=19) THEN 'failed' ELSE 'pending' END, recovery_attempts=recovery_attempts+?, processing_attempts=MAX(0, processing_attempts-?), next_attempt_at=?, last_error=CASE WHEN ? AND recovery_attempts>=19 THEN 'progress_exhausted' ELSE ? END, updated_at=?, lease_token=NULL, lease_expires_at=NULL WHERE job_id=? AND status='processing' AND lease_token=? AND lease_expires_at>?").bind(terminal ? 1 : 0, progress && !deferred ? 1 : 0, progress && !deferred ? 1 : 0, progress || deferred ? 1 : 0, nextAttemptAt, progress && !deferred ? 1 : 0, sanitized, now, jobId, token, now).run();
-  return (result.meta.changes ?? 0) === 1;
+  const notification = prepareFinalizeMemoryNotification(db, jobId, now, "status='processing' AND lease_token=? AND lease_expires_at>? AND (? OR (? AND recovery_attempts>=19))", [token,now,terminal ? 1 : 0,progress && !deferred ? 1 : 0]);
+  const results = await db.batch([...notification, db.prepare("UPDATE outbox SET status=CASE WHEN ? OR (? AND recovery_attempts>=19) THEN 'failed' ELSE 'pending' END, recovery_attempts=recovery_attempts+?, processing_attempts=MAX(0, processing_attempts-?), next_attempt_at=?, last_error=CASE WHEN ? AND recovery_attempts>=19 THEN 'progress_exhausted' ELSE ? END, updated_at=?, lease_token=NULL, lease_expires_at=NULL WHERE job_id=? AND status='processing' AND lease_token=? AND lease_expires_at>?").bind(terminal ? 1 : 0, progress && !deferred ? 1 : 0, progress && !deferred ? 1 : 0, progress || deferred ? 1 : 0, nextAttemptAt, progress && !deferred ? 1 : 0, sanitized, now, jobId, token, now)]);
+  return (results[notification.length]?.meta.changes ?? 0) === 1;
 }
 
 const DELIVERY_GRACE_MS = 5 * 60_000;
@@ -61,7 +67,10 @@ export async function publishOutbox(env: Env, options: { userId?: string; limit?
       const claim = await env.DB.prepare(`UPDATE outbox SET status='pending',lease_token=?,lease_expires_at=?,publication_attempts=publication_attempts+1,recovery_attempts=recovery_attempts+CASE WHEN publication_attempts>0 THEN 1 ELSE 0 END,updated_at=? WHERE job_id=? AND next_attempt_at<=? AND ((status='pending' AND (lease_expires_at IS NULL OR lease_expires_at<=?)) OR (status='published' AND published_at<=?) OR (status='processing' AND lease_expires_at<=?))`).bind(token,now+PUBLISH_LEASE_MS,now,row.job_id,now,now,now-DELIVERY_GRACE_MS,now).run();
       if (claim.meta.changes !== 1) continue;
       if (row.recovery_attempts >= MAX_RECOVERIES) {
-        await env.DB.prepare("UPDATE outbox SET status='failed',last_error='delivery_exhausted',lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE job_id=? AND status='pending' AND lease_token=?").bind(now,row.job_id,token).run();
+        await env.DB.batch([
+          ...prepareFinalizeMemoryNotification(env.DB, row.job_id, now, "status='pending' AND lease_token=?", [token]),
+          env.DB.prepare("UPDATE outbox SET status='failed',last_error='delivery_exhausted',lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE job_id=? AND status='pending' AND lease_token=?").bind(now,row.job_id,token),
+        ]);
       } else claimed.push({row,token});
     }
     if (!claimed.length) continue;

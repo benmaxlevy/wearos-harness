@@ -81,11 +81,12 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   const stmts: D1PreparedStatement[] = [
     db.prepare(`INSERT OR IGNORE INTO assistant_memory_mutation_replay
       (user_id,client_capture_id,step_key,operation,fingerprint,memory_id,version,claim_token)
-      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity} ${identity.extractionClaim ? `AND EXISTS(SELECT 1 FROM outbox WHERE job_id=? AND user_id=? AND job_type='memory.extract' AND dedupe_key=? AND status='processing' AND lease_token=? AND lease_expires_at>?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)` : ''}`).bind(
+      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity} ${identity.extractionClaim ? `AND EXISTS(SELECT 1 FROM outbox WHERE job_id=? AND user_id=? AND job_type='memory.extract' AND dedupe_key=? AND status='processing' AND lease_token=? AND lease_expires_at>?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)` : ''} ${identity.notificationEventId ? `AND EXISTS(SELECT 1 FROM memory_notification_events e JOIN memory_notification_items i ON i.event_id=e.event_id WHERE e.event_id=? AND e.user_id=? AND i.memory_id=? AND e.expires_at>? AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures d WHERE d.user_id=e.user_id AND d.client_capture_id=e.capture_id))` : ''}`).bind(
       userId, identity.clientCaptureId, identity.stepKey, op, identity.fingerprint, id,
       version, token, userId, id, ...(op === "create" ? [userId, id] : [expected]),
       ...(data?.core ? [userId, id, data.content, CORE_PROFILE_TOKEN_LIMIT] : []),
       ...(identity.extractionClaim ? [identity.extractionClaim.jobId, userId, identity.clientCaptureId, identity.extractionClaim.leaseToken, Date.now(), userId, identity.clientCaptureId] : []),
+      ...(identity.notificationEventId ? [identity.notificationEventId, userId, id, Date.now()] : []),
     ),
   ];
   if (!unchanged) {
@@ -103,6 +104,10 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
     } else if (op === "delete") {
       stmts.push(db.prepare(`DELETE FROM assistant_memories WHERE user_id=? AND memory_id=?
         AND version=? AND EXISTS(${claim})`).bind(userId, id, expected, ...args));
+    }
+    if (op === "create" && data?.source === "auto" && identity.extractionClaim) {
+      stmts.push(db.prepare(`INSERT OR IGNORE INTO memory_notification_candidates (user_id,capture_id,step_key,memory_id)
+        SELECT ?,?,?,? WHERE EXISTS(${claim})`).bind(userId, identity.clientCaptureId, identity.stepKey, id, ...args));
     }
     stmts.push(db.prepare(`DELETE FROM assistant_memory_fts WHERE user_id=? AND memory_id=?
       AND EXISTS(${claim})`).bind(userId, id, ...args));

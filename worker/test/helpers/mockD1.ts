@@ -15,6 +15,9 @@ const MIGRATION_STATEMENTS = readdirSync(MIGRATIONS_DIR)
   );
 
 const RESET_TABLES = [
+  "memory_notification_items",
+  "memory_notification_candidates",
+  "memory_notification_events",
   "push_devices",
   "outbox",
   "assistant_memory_imports",

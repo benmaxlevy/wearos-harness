@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0016 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0017 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -349,6 +349,7 @@ it("applies migrations 0001 through 0016 in order with expected tables, indexes,
     "0014_assistant_memory_source.sql",
     "0015_outbox.sql",
     "0016_push_devices.sql",
+    "0017_push_outbox.sql",
   ]);
 
   const tableRows = await db

@@ -1,3 +1,5 @@
+import { pruneMemoryNotificationItems } from './push/events';
+import { memoryNotificationRoutes } from './push/routes';
 import { prunePushDevices, pushDeviceRoutes } from "./push/devices";
 import { assistantMemoryRoutes } from "./assistant-memory/routes";
 import { processExtractionOutboxJob } from "./assistant-memory/background";
@@ -293,6 +295,7 @@ app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);
 app.use("/v1/*", requireWatchAuth);
 app.route("/v1", pushDeviceRoutes);
+app.route("/v1", memoryNotificationRoutes);
 app.route("/v1", historyRoutes);
 app.post("/v1/capture", async (c) => {
   const invalid = () =>
@@ -700,6 +703,7 @@ export default {
       await reconcileLegacyIndexWork(env.DB);
       await publishOutbox(env);
       await pruneOutbox(env.DB);
+      await pruneMemoryNotificationItems(env.DB).catch(() => console.error("[push] Notification cleanup failed"));
       await prunePushDevices(env.DB).catch(() => console.error("[push] Registration cleanup failed"));
     })());
   },

@@ -1,8 +1,8 @@
-export type OutboxJobType = 'notes.index' | 'memory.index' | 'memory.extract';
+export type OutboxJobType = 'notes.index' | 'memory.index' | 'memory.extract' | 'memory.notify';
 export type OutboxStatus = 'pending' | 'published' | 'processing' | 'completed' | 'failed' | 'cancelled';
 export type IndexOutboxPayload = { memoryId: string; version: number; operation: 'upsert' | 'delete' };
 export type IndexOutboxCheckpoint = { submittedAt: string; mutationId: string | null; phase?: 'submit' | 'verify'; nextVersion?: number };
-export type OutboxPayload = IndexOutboxPayload | { captureId: string; threadId?: string; transcript?: string };
+export type OutboxPayload = { eventId: string } | IndexOutboxPayload | { captureId: string; threadId?: string; transcript?: string };
 export type OutboxMessage = { jobId: string };
 export type OutboxJob = {
   job_id: string; user_id: string; job_type: OutboxJobType; dedupe_key: string;
