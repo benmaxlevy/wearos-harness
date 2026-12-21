@@ -1317,10 +1317,11 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-042` — Memory Dashboard
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `DES-004`, `WKR-040`
 - Add a separate signed-in Memory view using the shared service, with add, edit, pin/unpin and permanent delete. Show core capacity and actionable validation, conflict and empty states; preserve drafts on conflict. Follow existing session, CSRF and responsive design conventions.
 - **Acceptance:** Desktop and mobile flows match reviewed designs; voice and dashboard changes converge. Tests cover unauthorized access, CSRF, escaping, cross-user IDs, stale versions, capacity and deletion.
+- **Verification:** Independent Terra review passed, Worker typecheck and all 219 mocked tests passed. Rendered fixture review at 900px desktop and 390px mobile checked browse, edit, conflict and delete against DES-004; adapted to the existing dashboard navigation and interactive form controls.
 
 ### `WKR-043` — Verification and Rollout
 

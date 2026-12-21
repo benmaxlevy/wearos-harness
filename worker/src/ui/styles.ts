@@ -144,6 +144,21 @@ export const SHARED_STYLES = `
     white-space: nowrap;
   }
 
+  /* Memory dashboard form and confirmation */
+  .assistant-memory-page { max-width: 740px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .assistant-memory-search { display: flex; flex-direction: column; gap: 10px; padding: 16px; }
+  .assistant-memory-search-row { display: flex; gap: 10px; align-items: end; }
+  .assistant-memory-search-row .field { flex: 1; min-width: 0; }
+  .assistant-memory-search p { margin: 0; color: #abc6e4; font-size: 0.85rem; }
+  .assistant-memory-page .memory-card > .memory-content { font-weight: 600; }
+  .assistant-memory-page .subtitle { margin: 0; }
+  .assistant-memory-form, .assistant-memory-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+  .assistant-memory-form > .card { width: 100%; }
+  .assistant-memory-actions .btn { width: 220px; max-width: 100%; }
+  .assistant-memory-warning { color: #efb4b4; }
+  .assistant-memory-delete { color: var(--danger, #efb4b4); }
+  @media (max-width: 680px) { .assistant-memory-page { margin-inline: 8px; } }
+
   /* Main layout */
   .container {
     width: 100%;

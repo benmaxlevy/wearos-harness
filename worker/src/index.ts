@@ -1,3 +1,4 @@
+import { assistantMemoryRoutes } from "./assistant-memory/routes";
 import { processAssistantMemoryIndexWork } from "./assistant-memory/indexing";
 import { memoryRoutes } from "./memories/routes";
 import { processMemoryIndexWork } from "./memories/indexing";
@@ -243,6 +244,7 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
+app.route("/setup/memory", assistantMemoryRoutes);
 app.route("/setup/notes", memoryRoutes);
 app.route("/setup/memories", memoryRoutes);
 app.get("/setup/history", handleHistoryList);

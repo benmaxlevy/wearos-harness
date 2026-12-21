@@ -1,6 +1,6 @@
 import { SHARED_STYLES } from "./styles";
 
-export type ActiveNavTab = "setup" | "history" | "memories" | "integrations" | "none";
+export type ActiveNavTab = "setup" | "history" | "memories" | "assistant-memory" | "integrations" | "none";
 
 export type PageNavContext =
   | { signedIn: false }
@@ -54,6 +54,7 @@ function renderTopBar(nav: PageNavContext): string {
   const setupActive = nav.activeTab === "setup";
   const historyActive = nav.activeTab === "history";
   const memoriesActive = nav.activeTab === "memories";
+  const assistantMemoryActive = nav.activeTab === "assistant-memory";
   const integrationsActive = nav.activeTab === "integrations";
   const titleAttr = nav.userTitle ? ` title="${escapeHtml(nav.userTitle)}"` : "";
 
@@ -65,6 +66,7 @@ function renderTopBar(nav: PageNavContext): string {
           <a href="/setup" class="nav-link${setupActive ? " is-active" : ""}"${setupActive ? ' aria-current="page"' : ""}>Setup</a>
           <a href="/setup/history" class="nav-link${historyActive ? " is-active" : ""}"${historyActive ? ' aria-current="page"' : ""}>History</a>
           <a href="/setup/notes" class="nav-link${memoriesActive ? " is-active" : ""}"${memoriesActive ? ' aria-current="page"' : ""}>Notes</a>
+          <a href="/setup/memory" class="nav-link${assistantMemoryActive ? " is-active" : ""}"${assistantMemoryActive ? ' aria-current="page"' : ""}>Memory</a>
           <a href="/setup/integrations" class="nav-link${integrationsActive ? " is-active" : ""}"${integrationsActive ? ' aria-current="page"' : ""}>Integrations</a>
         </nav>
       </div>
