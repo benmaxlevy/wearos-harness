@@ -7,7 +7,7 @@ import { createAssistantMemory, updateAssistantMemory, deleteAssistantMemory, ge
 
 const text = { type: 'STRING' };
 export const ASSISTANT_MEMORY_TOOLS: GeminiFunctionDeclaration[] = [
-  { name: 'remember', description: 'Save a durable personal fact or correct an identified memory. Search first for corrections. Set distinct only when the current utterance establishes a separate fact despite similar memories.', parameters: { type: 'OBJECT', properties: { content: text, core: { type: 'BOOLEAN' }, distinct: { type: 'BOOLEAN' }, memory_id: text, version: { type: 'INTEGER' } }, required: ['content'] } },
+  { name: 'remember', description: 'Save a durable personal fact or correct an identified memory. Call this proactively for newly mentioned facts even when incidental to another request (e.g., relationships, partner/family names, location, work/school, recurring preferences). Search first for corrections. Set core only for broadly applicable profile facts or preferences. Set distinct only when the current utterance establishes a separate fact despite similar memories.', parameters: { type: 'OBJECT', properties: { content: text, core: { type: 'BOOLEAN' }, distinct: { type: 'BOOLEAN' }, memory_id: text, version: { type: 'INTEGER' } }, required: ['content'] } },
   { name: 'recall', description: 'Search personal memories for relevant context.', parameters: { type: 'OBJECT', properties: { query: text }, required: ['query'] } },
   { name: 'forget', description: 'Permanently delete an identified personal memory.', parameters: { type: 'OBJECT', properties: { memory_id: text, version: { type: 'INTEGER' } }, required: ['memory_id', 'version'] } },
 ];

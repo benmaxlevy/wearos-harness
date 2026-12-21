@@ -30,6 +30,11 @@ describe("system prompt", () => {
       "list_task_lists",
       "Call load_tools in its own turn",
       "List personal task lists",
+      "relationships",
+      "partner/family names",
+      "call remember in an early turn",
+      "skipping facts already in Core profile",
+      "non-core",
     ]) {
       expect(prompt).toContain(value);
     }
@@ -47,7 +52,13 @@ describe("system prompt", () => {
 
     const barePrompt = buildSystemPrompt("2026-01-01T10:00:00Z", "America/New_York");
     expect(barePrompt).not.toContain("Connected user integrations");
+    expect(barePrompt).not.toContain("When in doubt, search rather than guessing");
     expect(barePrompt).toContain("no_integrations");
+
+    const searchPrompt = buildSystemPrompt("2026-01-01T10:00:00Z", "America/New_York", undefined, true);
+    expect(searchPrompt).toContain("specifics that can change");
+    expect(searchPrompt).toContain("When in doubt, search rather than guessing");
+    expect(searchPrompt).toContain("after any needed custom tools");
   });
 
   it("groups arbitrary connection names safely and bounds untrusted descriptions", () => {
