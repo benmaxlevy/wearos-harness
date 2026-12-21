@@ -63,8 +63,10 @@ fun formatActionLine(action: CaptureActionDto): String {
     val provider = action.connectionName?.takeIf { it.isNotBlank() }
         ?: action.provider?.takeIf { it.isNotBlank() }
         ?: action.backend?.takeIf { it.isNotBlank() && it != "mcp" }
-        ?: action.domain.replaceFirstChar(Char::uppercase)
+        ?: when (action.domain) { "memory" -> "Notes"; "assistant-memory" -> "Memory"; else -> action.domain.replaceFirstChar(Char::uppercase) }
     val noun = when (action.domain) {
+        "memory" -> "Note"
+        "assistant-memory" -> "Memory"
         "tasks" -> "Task"
         "calendar" -> "Event"
         else -> action.domain.replaceFirstChar(Char::uppercase)

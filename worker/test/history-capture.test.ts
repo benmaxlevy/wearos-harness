@@ -194,3 +194,74 @@ it('persists permissible grounded answer metadata in durable history and omits e
     { role: 'model', parts: [{ text: JSON.stringify({ answer: 'Sunny and mild.', actions: [] }) }] },
   ]);
 });
+
+it('persists and replays memory_recall_count in capture responses and durable history', async () => {
+  const recallId = '550e8400-e29b-41d4-a716-446655440030';
+  const bothId = '550e8400-e29b-41d4-a716-446655440031';
+  const noneId = '550e8400-e29b-41d4-a716-446655440032';
+  const stateOnlyId = '550e8400-e29b-41d4-a716-446655440033';
+
+  vi.mocked(runCaptureAgent).mockReset().mockResolvedValueOnce({
+    status: 'ok', transcript: 'What tea do they like?', answer: 'Green tea.', actions: [],
+    memory_recall_count: 2,
+    display_summary: 'Green tea', display_subtitle: '',
+  });
+  const live = await capture(recallId);
+  expect(live.status).toBe(201);
+  expect(await live.json()).toMatchObject({ conversation_id: recallId, memory_recall_count: 2 });
+  const replay = await capture(recallId);
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toMatchObject({ conversation_id: recallId, memory_recall_count: 2 });
+  const detail = await app.request(`/v1/conversations/${recallId}`, { headers: { Authorization: 'Bearer token' } }, env);
+  expect(detail.status).toBe(200);
+  expect((await detail.json() as { turns: Record<string, unknown>[] }).turns[0]).toMatchObject({ memory_recall_count: 2 });
+
+  // Recall + search together
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: 'ok', transcript: 'Tea news?', answer: 'Fresh info.', actions: [],
+    memory_recall_count: 2, search_used: true, search_source_count: 3,
+    search_suggestions_html: '<div>suggestions</div>',
+    display_summary: 'Fresh info', display_subtitle: '',
+  });
+  const bothLive = await capture(bothId);
+  expect(bothLive.status).toBe(201);
+  expect(await bothLive.json()).toMatchObject({
+    memory_recall_count: 2,
+    search_used: true,
+    search_source_count: 3,
+  });
+  const bothReplay = await capture(bothId);
+  expect(bothReplay.status).toBe(200);
+  expect(await bothReplay.json()).toMatchObject({
+    memory_recall_count: 2,
+    search_used: true,
+    search_source_count: 3,
+  });
+  const bothDetail = await app.request(`/v1/conversations/${bothId}`, { headers: { Authorization: 'Bearer token' } }, env);
+  expect((await bothDetail.json() as { turns: Record<string, unknown>[] }).turns[0]).toMatchObject({
+    memory_recall_count: 2,
+    search_used: true,
+    search_source_count: 3,
+  });
+
+  // Omitted when absent
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: 'ok', transcript: 'Hello', answer: 'Hi.', actions: [],
+    display_summary: 'Hi', display_subtitle: '',
+  });
+  const noneLive = await (await capture(noneId)).json() as Record<string, unknown>;
+  expect(noneLive.memory_recall_count).toBeUndefined();
+  const noneDetail = await (await app.request(`/v1/conversations/${noneId}`, { headers: { Authorization: 'Bearer token' } }, env)).json() as { turns: Record<string, unknown>[] };
+  expect(noneDetail.turns[0]?.memory_recall_count).toBeUndefined();
+
+  // Capture-state-only replay (no answer/actions) also preserves memory_recall_count
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: 'ok', transcript: 'Check memory', actions: [],
+    memory_recall_count: 1,
+    display_summary: 'Checked', display_subtitle: '',
+  });
+  const stateLive = await (await capture(stateOnlyId)).json() as Record<string, unknown>;
+  expect(stateLive.memory_recall_count).toBe(1);
+  const stateReplay = await (await capture(stateOnlyId)).json() as Record<string, unknown>;
+  expect(stateReplay.memory_recall_count).toBe(1);
+});

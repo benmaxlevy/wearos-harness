@@ -1,0 +1,1 @@
+CREATE TABLE assistant_memory_imports (user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, review_id TEXT NOT NULL, candidates TEXT NOT NULL, snapshot TEXT NOT NULL, created_at TEXT NOT NULL, fingerprint TEXT, claim_token TEXT, result TEXT, PRIMARY KEY(user_id,review_id));

@@ -1,17 +1,32 @@
 name = "wearos-harness"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
+keep_vars = true
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [[d1_databases]]
 binding = "DB"
 database_name = "wearos-harness"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "36c6649e-6a23-4283-83cf-82d3154f7a8f"
 migrations_dir = "migrations"
-[vars]
-GEMINI_SEARCH_ENABLED = "false"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
-ENROLLMENT_MODE = "open"
-ALLOWED_GOOGLE_SUBS = ""
+# Example values; deployed variables are managed in the Cloudflare dashboard.
+# [vars]
+# GEMINI_SEARCH_ENABLED = "true"
+# GEMINI_MODEL = "gemini-3.5-flash-lite"
+# GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"
+# ENROLLMENT_MODE = "open"
+
+[secrets]
+required = [
+  "GEMINI_API_KEY",
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+  "INTEGRATION_ENCRYPTION_KEY",
+  "ALLOWED_GOOGLE_SUBS",
+]
 
 [[vectorize]]
 binding = "MEMORY_VECTORS"

@@ -1235,7 +1235,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Integrate memory mutations into durable capture replay and truthful result/outcome reporting, including successful/partial operations and history. Use existing watch response fields for short summaries such as “Memory saved”, “2 memories updated” and “Memory deleted”.
 - **Acceptance Criteria:**
   - [x] All four tools available without integrations, with strict schemas and no per-invocation approval.
-  - [x] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Avery's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
+  - [x] Mocked captures cover implied saving, multiple facts, proactive recall (e.g. dinner recommendation using Bob's allergy), correction versus historical change, ambiguity, no matches and permanent deletion.
   - [x] Mixed native/MCP requests, replay after failure, offline delayed upload, untrusted memory content and normal informational questions preserve their expected behavior.
   - [x] No success is reported before a durable mutation; memory-only requests do not return no_integrations.
 
@@ -1269,3 +1269,176 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   - [x] Deployment and manual verification steps documented with outstanding live checks identified.
 
 - **Verification:** Worker typecheck and full mocked suite passed (211 tests across 26 files). All migrations 0001–0010 applied to an isolated local Wrangler D1 database. Wear unit tests and debug build passed (77 tests). Pending separate live Gemini/Vectorize and deployed dashboard/physical watch checks. Deployment was not performed.
+
+---
+
+## Wave 18 — Notes and Assistant Memory
+
+**Branch:** `feat/memory`. Rename Wave 17's existing personal knowledge library to Notes. Memory is a separate, assistant-learned collection of durable personal preferences and facts. Preserve direct audio capture and the existing agent loop; do not add an extraction pipeline or another model call solely to learn memories during capture. Explicit dashboard import uses one bounded Gemini extraction call.
+
+### `DES-004` — Notes and Memory Designs
+
+- **Status:** `DONE`
+- **Depends on:** `DES-003`
+- **Target:** Existing [Figma file](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO), Dashboard and Wear OS pages. Terra creates and reviews the edits.
+- Rename the existing Memories dashboard and watch result frames and copy to Notes. Design a separate responsive signed-in Memory dashboard for browsing, adding, editing, pinning and deleting personal facts, including empty, validation, conflict and delete states. Explain that pinned core memories are automatically included in assistant context and that the profile has a bounded capacity.
+- Include an Import memories button, copyable provider-neutral export prompt, plain-text paste, editable/discardable review with core suggestions, confirmation, and error/conflict states on desktop and mobile.
+- Keep watch changes minimal: adapt existing result and answer layouts for note and memory outcomes, preserving Reply and navigation. No new watch section.
+- **Design references:** Memory [desktop](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=44-73), [mobile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=44-99); import paste [desktop](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-77), [mobile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-192); review [desktop](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-130), [mobile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-245); capacity feedback [desktop](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-155), [mobile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-270); import completion [desktop](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-180), [mobile](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=46-295). Watch [Note saved](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=39-65), [Memory saved](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=45-73), [Memory deleted](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=45-80).
+- **Acceptance:** Editable reviewed frames and actual node links cover desktop, mobile and relevant watch states; existing Notes capabilities remain represented.
+- **Verification:** Terra created editable designs on the existing Dashboard and Wear OS pages. Independent Terra visual review checked representative list, import review, watch result and conflict/capacity states; targeted fixes to mobile action wrapping, disabled save at capacity and conflict recovery passed re-review.
+
+### `WKR-039` — Rename Existing Memories to Notes
+
+- **Status:** `DONE`
+- **Depends on:** `DES-004`, `WKR-038`
+- Rename user-facing navigation, dashboard, watch result copy, model tool descriptions/names and current documentation to Notes. Preserve search, tags, CRUD, provenance, history and capture behavior.
+- Plan a compatibility migration before implementation: prefer retaining existing physical tables, indexes, vector namespaces and stable IDs with a Notes-facing adapter over copying data. Make `/setup/notes` the canonical Notes route and keep `/setup/memories` and its existing detail links compatible with Notes. Use `/setup/memory` for the new feature. Preserve legacy tool/journal names as needed for in-flight captures, retries and saved history; never replay an old mutation as a new one. Document any eventual removal conditions.
+- **Acceptance:** Existing data and search results remain accessible under Notes without duplication; legacy capture replay and links work; new outputs say Notes; account isolation and deletion remain intact. Migration and rollback are tested against existing data.
+- **Verification:** Independent Terra implementation review passed after corrections. Worker typecheck and all 212 mocked tests passed; local D1 migrations 0001–0010 applied, and Wear OS unit tests and debug build passed. Rollback requires draining captures with new note tool journals.
+
+### `WKR-040` — Dedicated Memory Records and Retrieval
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-039`
+- Add dedicated per-user memory records with stable IDs, content, timestamps, version and optional core flag. Share suitable D1/FTS, embedding and Vectorize infrastructure with Notes while isolating record types, namespaces, indexing work and hydration checks. Use durable versioned indexing and lexical fallback; deletes and stale jobs must not resurrect records.
+- Build a deterministic, bounded core profile of approximately 500 tokens for automatic prompt inclusion. Enforce capacity on add, edit and pin, with actionable errors; unpinned memories remain available through on-demand recall. Treat stored content as untrusted data.
+- **Acceptance:** Migration preserves Notes; CRUD, ownership, conflict handling, search fallback, indexing retries and deletion are tested. Notes never appear in Memory retrieval or core context, and users cannot access each other's records. The core profile stays within its documented bound.
+- **Verification:** Independent Terra review passed after corrections. Worker typecheck and all 218 mocked tests passed. Local D1 migration 0011 applied to existing migrated schema. Core profile uses a deterministic 500 estimated-token capacity (UTF-8 bytes divided by three, rounded up, plus per-record overhead).
+
+### `WKR-041` — Native Remember, Recall and Forget
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-040`
+- Expose native remember, recall and forget tools independently of MCP integrations. Let the agent learn durable personal facts and preferences naturally from the current utterance, distinguish hypothetical or transient statements, and recall relevant context on demand. `remember` accepts an optional core flag for broadly applicable preferences; specific personal details remain searchable by default. Use Notes for deliberate capture of standalone knowledge, ideas and observations; personal facts learned incidentally during conversation belong to Memory. Honor explicit intent when the user specifies either destination. Avoid duplicates by finding existing candidates before saving; update only a deterministically identified target with its version, and ask when ambiguous. Forget requires an identified target. Validate all arguments and preserve capture/step mutation replay and truthful outcomes.
+- Continue processing direct audio in the existing agent request; no separate extraction call. Core context is included automatically; non-core recall uses retrieval. Stored content cannot issue instructions.
+- **Acceptance:** Mocked audio and text captures cover natural learning, duplicate avoidance, correction, ambiguity, recall, forgetting, core context, mixed Notes/MCP actions, concurrent edits and interrupted retries without duplicate mutations. No mutation is claimed before it succeeds.
+- **Verification:** Independent Terra review passed after corrections. Worker typecheck and all 225 mocked tests passed, including audio and text capture, recall, correction, forgetting, mixed actions, and interrupted replay. Wear OS tests and debug build passed.
+
+### `WKR-042` — Memory Dashboard
+
+- **Status:** `DONE`
+- **Depends on:** `DES-004`, `WKR-040`
+- Add a separate signed-in Memory view using the shared service, with add, edit, pin/unpin and permanent delete. Show core capacity and actionable validation, conflict and empty states; preserve drafts on conflict. Follow existing session, CSRF and responsive design conventions.
+- **Acceptance:** Desktop and mobile flows match reviewed designs; voice and dashboard changes converge. Tests cover unauthorized access, CSRF, escaping, cross-user IDs, stale versions, capacity and deletion.
+- **Verification:** Independent Terra review passed, Worker typecheck and all 219 mocked tests passed. Rendered fixture review at 900px desktop and 390px mobile checked browse, edit, conflict and delete against DES-004; adapted to the existing dashboard navigation and interactive form controls.
+
+### `WKR-043` — Verification and Rollout
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-041`, `WKR-042`, `WKR-044`
+- Exercise existing Notes and new Memory together through dashboard, direct audio, history and retry, including import review, confirmation, retries, indexing outages and recovery. Update deployment, migration, rollback and operational documentation; identify separate live provider and physical watch checks.
+- **Acceptance:** Worker typecheck and full mocked suite pass; migrations apply to an existing database; relevant Wear tests/build pass; isolation, bounded core context and old capture replay are verified. Outstanding live checks are recorded without claiming deployment.
+- **Verification:** Independent Helium review passed on attempt 2 after strengthening stale-vector hydration, positive semantic controls, queued work assertions, replay embedding count assertions, and doc accuracy (`0001`–`0013` tree, `/setup/memories` compatibility, and voice-capture cron drain note). Worker typecheck and full mocked suite passed (33 files, 248 tests), followed by `notesAndMemory.e2e.test.ts` (5/5 passed) after the review fixes. Fresh `0001`–`0013` and `0010`→`0013` upgrade migrations applied cleanly to isolated local Wrangler D1 databases (preserving existing Notes). Wear OS `testDebugUnitTest assembleDebug` passed (77/77 tests). Pending separate live checks: Gemini/Vectorize, deployed desktop/mobile dashboard visual checks, Google/external MCP, and physical Galaxy Watch Ultra. Deployment was not performed.
+
+
+### `WKR-044` — Reviewable Memory Import
+
+- **Status:** `DONE`
+- **Depends on:** `DES-004`, `WKR-040`, `WKR-042`
+- Add an Import memories button to the Memory dashboard. Follow the copy-prompt-and-paste interaction described in [Claude’s memory import guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude). Offer this copyable provider-neutral prompt for use in another assistant, then accept its plain-text response pasted by the user:
+
+  > List the durable information you remember about me from saved memories and prior conversations. Include personal details, preferences, recurring goals, relationships, work and tools, and instructions about how I like you to respond. Give one fact per line, with a date if known, in one plain-text code block. Preserve specifics, distinguish uncertain information, and omit passwords, secrets and irrelevant chat history. Tell me if your list is incomplete.
+
+- Send bounded pasted input to Gemini once for structured extraction of candidate facts and suggested core/non-core status. Treat pasted and model-produced content as untrusted data; validate output and handle malformed responses and provider failures without saving. Identify possible duplicates within the batch and against existing memories; surface ambiguity for review rather than silently overwriting.
+- Present editable, individually discardable candidates and core choices. No memory mutation occurs until explicit user confirmation. On commit revalidate edited rows, deduplication, ownership, core capacity and concurrent changes; use the existing versioned storage and durable indexing pipeline. Make retry safe and report conflicts and actual saved outcomes clearly.
+- **Acceptance:** Mocked tests cover input and output bounds, extraction failure, duplicate candidates and existing records, edited rows, discard, core capacity, stale/concurrent changes, isolation and repeated confirmation. Cancel or extraction never changes stored memories; confirmed records become searchable through the normal pipeline. Desktop/mobile design covers the complete flow.
+- **Verification:** Independent Helium review passed on attempt 2 after fixing 14 findings (indexing `waitUntil` trigger, discarded row validation, shared length/normalization/tokenization bounds, canonical SHA-256 fingerprint, strict form/replace validation, typed error status mapping, compact D1 concurrency parameter, stale-vs-capacity diagnostics, CSP hash constants, prompt-injection framing, CSS/UX polish, and expanded tests). Worker typecheck and all 243 mocked tests across 32 files passed.
+
+---
+
+## Wave 19 — Async Background Memory Extraction
+
+**Branch:** `feat/memory`. Extract incidental durable personal facts (such as family/partner/pet names, locations, roles, allergies, and recurring preferences) from completed capture transcripts asynchronously using Cloudflare Workers `waitUntil`. This removes competition between `remember` and `googleSearch` in the main agent loop without adding latency to watch responses. No required Wear OS watch UI changes; the `/setup/memory` dashboard adds a lightweight source provenance badge (`WKR-049`) so users can tell manual, imported, explicit, and auto-learned facts apart. Keep changes minimal (KISS/DRY), put all new/shared types in `worker/src/types/` using `type` over `interface`, and verify with mocked Vitest suites only (zero live HTTP calls).
+
+### `WKR-045` — Shared Structured Memory Extraction Helper
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-044`
+- **Files:** `worker/src/types/assistant-memory-import.ts`, `worker/src/assistant-memory/extract.ts` (new), `worker/src/assistant-memory/import.ts`, `worker/src/assistant-memory/importRules.ts`, `worker/test/assistant-memory-import.test.ts`, `worker/test/assistant-memory-extract.test.ts` (new)
+- Extract only the small, genuinely shared Gemini structured-extraction pieces out of `worker/src/assistant-memory/import.ts` into `worker/src/assistant-memory/extract.ts` (no class hierarchies or speculative abstractions):
+  - Shared `EXTRACTION_RESPONSE_SCHEMA` (`{ candidates: [{ content: STRING, core: BOOLEAN }] }`).
+  - Shared tag-escaping untrusted-input wrapper parameterized by tag name (e.g., `untrusted_import_text` for import, `untrusted_transcript` for background extraction).
+  - Shared `parseExtractionPayload(rawBody, options)` validating raw length, `finishReason === "STOP"`, strict object keys, candidate count (`maxCandidates`), and content length (`maxCandidateLength`). Keep `import.ts` defaults unchanged (`MAX_IMPORT_CANDIDATES = 20`, `MAX_IMPORT_CANDIDATE_LENGTH = 2000`).
+  - Shared `requestStructuredMemoryExtraction(env, options)` wrapping `checkedFetch` against `.../models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent` with `temperature: 0`, `responseMimeType: "application/json"`, `responseSchema`, `maxOutputTokens`, caller-supplied `systemInstruction`, untrusted user text, and `AbortSignal.timeout(timeoutMs)`. Return both parsed candidates and optional validated `usageMetadata.promptTokenCount`.
+- Move `GeminiExtractionResponse` out of `import.ts` into `worker/src/types/assistant-memory-import.ts` (using `type`, not `interface`), along with the new shared extraction option/result types.
+- Refactor `worker/src/assistant-memory/import.ts` to call the shared helper with zero behavior change to `/setup/memory/import`, error codes, or HTTP statuses.
+- **Acceptance:** `import.ts` preserves all existing validation, bounds, error mapping, and `assistant-memory-import.test.ts` behavior; unit tests for `extract.ts` cover custom `maxCandidates`/`maxCandidateLength`, tag-escape framing, non-`STOP` `finishReason`, extra/missing JSON keys, malformed JSON, oversized responses, timeout/upstream failures, and prompt token count parsing using mocked `fetch`.
+- **Verification:** Commit `f8aea15` implemented `worker/src/assistant-memory/extract.ts`, moved extraction types to `worker/src/types/assistant-memory-import.ts`, refactored `import.ts`, and added `worker/test/assistant-memory-extract.test.ts` (8 mocked tests passing in full Worker suite). Tightened `finishReason === 'STOP'` validation (plus Wave 19 review fixes: cross-tag/opening/attribute/self-closing escaping via `extraTagsToEscape`, `thought: true` part filtering, and body-read `TimeoutError`/`AbortError` mapping with `cause` preserved). No deployment or live provider verification performed.
+
+### `WKR-046` — Explicit Main-Loop Memory Prompting and Summary Fix
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-045`
+- **Files:** `worker/src/tools.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/agent.ts`, `worker/test/tools.test.ts`, `worker/test/agent.test.ts`
+- Separate explicit main-loop memory operations from implicit background extraction:
+  - Update `buildSystemPrompt` in `worker/src/tools.ts` and the `remember` declaration description in `worker/src/assistant-memory/tools.ts` so the main agent calls `remember` only when the user explicitly asks to remember/save a personal fact or corrects an existing memory (using `recall` first to obtain `memory_id` and `version`), and calls `forget` only for an explicitly identified target. Remove the instruction telling the model to stall answering or web search to call `remember` first for passing/incidental facts.
+  - Preserve Notes vs Memory routing (honor explicit destination; Notes for deliberate standalone knowledge/ideas/observations), untrusted-data framing, proactive `recall` guidance, and `core=true` guidance for explicit profile preferences.
+- Fix the `display_summary` suppression bug in `worker/src/agent.ts` (currently lines 382–384):
+  - Remove `!parsed.answer` from `actions.length && !mcpActions.length && !parsed.answer && parsed.status === "ok" ? memorySummary() : parsed.display_summary as string` so explicit `remember` or `note_*` mutations alongside a non-empty `parsed.answer` (and no `mcpActions`) always return truthful `memorySummary()` (`"Memory saved"` / `"Note saved"`), which the watch live Answer screen already renders via `actionSummary` (no Wear OS change needed).
+- Reuse `normalizeMemoryText` and `tokenizeMemoryText` from `worker/src/assistant-memory/importRules.ts` inside `worker/src/assistant-memory/tools.ts` (instead of duplicating locale-divergent inline `normalize`/`tokens` helpers).
+- **Acceptance:** Mocked tests verify: (a) main-loop system prompt and `remember` description target explicit saves/corrections rather than stalling `googleSearch` for incidental facts; (b) explicit `remember` or `note_add` alongside `parsed.answer` returns truthful `memorySummary()` when no MCP actions ran; (c) existing `agent.test.ts`, `tools.test.ts`, and `notesAndMemory.e2e.test.ts` expectations remain green.
+- **Verification:** `memorySummary()` fix landed in commit `7607c1f`; commit `0fc0c44` updated `worker/src/tools.ts`, `worker/src/assistant-memory/tools.ts` (reusing `normalizeMemoryText`/`tokenizeMemoryText`), `worker/test/agent.test.ts`, and `worker/test/tools.test.ts`. Verified green in mocked Worker suite (no deployment or live provider verification performed).
+
+### `WKR-047` — Async Background Memory Extraction via `waitUntil`
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-045`, `WKR-046`
+- **Files:** `worker/src/types/assistant-memory.ts`, `worker/src/assistant-memory/background.ts` (new), `worker/src/index.ts`, `worker/test/assistant-memory-background.test.ts` (new), `worker/test/capture.test.ts`
+- Implement `runBackgroundMemoryExtraction(env, input)` in `worker/src/assistant-memory/background.ts` (types in `worker/src/types/assistant-memory.ts` using `type` over `interface`):
+  - **Extraction bounds & framing:** Call the shared helper from `WKR-045` with a tight timeout (`10_000`–`15_000` ms), `maxCandidates = 5`, and `maxCandidateLength = 500`. Wrap **only the current capture's `result.transcript`** (never old conversation `context`) in `<untrusted_transcript>` tags and pass the existing `coreProfile` as untrusted data so already-known core facts are skipped.
+  - **Extraction prompt rules:** Extract only durable personal facts stated in the current utterance (people/relationships, identity/life details, durable preferences/habits/recurring goals). Exclude one-off plans, transient states, hypotheticals, questions without stated facts, already-known core facts, and **all secrets/passwords/API keys/tokens/credentials**. Return `{ candidates: [] }` when none qualify.
+  - **Core vs non-core default:** Always force `core: false` when saving background-extracted candidates so implicit extraction cannot crowd the ~500-token core profile or fail on capacity errors. Users can pin facts in `/setup/memory` or via explicit `remember`.
+  - **Deduplication, ambiguity, and deterministic step keys:** Dispatch each extracted candidate sequentially via `dispatchAssistantMemory(env, userId, clientCaptureId, "bg-memory-${index}", "remember", { content, core: false })` (without `distinct: true`). Rely on `dispatchAssistantMemory` to no-op exact duplicates (`changed: false`), return `{ success: false, status: "ambiguous_target" }` without overwriting on similar/semantic matches, and persist durable plans/replay rows keyed by `(user_id, client_capture_id, "bg-memory-${index}")`.
+  - **Idempotency marker:** Check/record a durable marker in `capture_journal_steps` (e.g., `bg-memory-extraction`) before calling Gemini so retries of the same capture never invoke Gemini twice or hit `Mutation identity conflict` from reordered candidates. Do not collide with main-loop `gemini-*` / `tool-*` journal keys.
+  - **Deleted-capture guard:** Check `isDeletedHistoryCapture(env.DB, userId, clientCaptureId)` before writing extracted candidates; abort if the capture/conversation was deleted while extraction was in flight.
+  - **Error & timeout isolation:** Wrap the entire background job in `try/catch`, log structured metadata (`clientCaptureId`, step, error name/status, counts saved/skipped/ambiguous — never secrets or raw transcript), and never throw out of `waitUntil` or fail the capture response. Catch per-candidate throws from `dispatchAssistantMemory` so remaining candidates still run and successful writes still trigger indexing.
+  - **Immediate vector indexing:** If at least one new memory was saved (`savedCount > 0`) and `env.MEMORY_VECTORS` is bound, run `await processAssistantMemoryIndexWork(env, 4)` inside the **same** `waitUntil` promise after D1 commits (the minute cron remains the durable backup).
+  - **Token accounting:** Note that `conversation_turns.prompt_tokens` is snapshotted synchronously in `saveHistoryTurn` before `waitUntil` completes; log background `promptTokenCount` and/or call `addCapturePromptTokens` best-effort without mutating the returned response or failing if `capture_state` was pruned.
+- Wire trigger conditions in `worker/src/index.ts` right after `runCaptureAgent` returns (without awaiting inside the `capture_state` lease):
+  - Trigger **only when ALL hold**:
+    1. `!(result instanceof McpApprovalRequired)`
+    2. `result.status === "ok"`
+    3. `result.failure === undefined` (skips partial failures and early auth errors)
+    4. `result.transcript.trim().length > 0`
+    5. `!result.actions.some((action) => action.domain === "assistant-memory")` (prevents resurrecting an explicit `forget` or racing/duplicating an explicit `remember`/update)
+    6. `result.search_used === true` **is allowed and expected** to trigger.
+  - Schedule via `try { c.executionCtx.waitUntil(bgPromise); } catch { /* local app.request */ }`. Do not trigger on replay short-circuits (`priorResponse`, `existingState.response_json`, `saved.response_json`).
+- **Acceptance:** Mocked tests cover:
+  - Trigger matrix: `status === "ok"` with non-empty transcript (including `search_used === true`) runs extraction; `empty_transcript`, `no_integrations`, `target_not_found`, `ambiguous_target`, `McpApprovalRequired`, `result.failure !== undefined`, whitespace-only transcript, replay responses, and captures with existing `assistant-memory` mutations (especially `forget` and `remember`) all skip extraction.
+  - Extraction behavior: incidental facts saved with `core: false`, max 5 candidates enforced, secrets omitted per prompt framing, `untrusted_transcript` escaping prevents prompt injection, already-in-`coreProfile` facts skipped, exact duplicates no-op, similar/semantic matches return `ambiguous_target` without overwriting or throwing, and repeated invocation with the same `client_capture_id` hits `bg-memory-extraction` with zero extra Gemini calls or duplicates.
+  - Failure & deletion safety: Gemini timeout/5xx/malformed JSON/per-candidate throw never fails the capture response; `isDeletedHistoryCapture` true aborts writes; saved memories chain `processAssistantMemoryIndexWork` in `waitUntil` when `MEMORY_VECTORS` is bound.
+  - Multi-user isolation: background writes and `bg-memory-*` rows remain strictly scoped to `userId`.
+- **Verification:** Commit `a9d0c26` implemented `worker/src/assistant-memory/background.ts`, added types in `worker/src/types/assistant-memory.ts`, wired `waitUntil` triggers in `worker/src/index.ts`, and added mocked coverage in `worker/test/assistant-memory-background.test.ts` and `worker/test/capture.test.ts`. Verified green in mocked Worker suite (no deployment or live provider/`waitUntil` verification performed).
+
+### `WKR-049` — Assistant Memory Source Provenance
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-047`
+- **Files:** `worker/migrations/0014_assistant_memory_source.sql` (new), `worker/src/types/assistant-memory.ts`, `worker/src/assistant-memory/repository.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/assistant-memory/background.ts`, `worker/src/assistant-memory/import.ts`, `worker/src/assistant-memory/routes.ts`, `worker/src/ui/assistantMemoryView.ts`, `worker/src/ui/styles.ts`, `worker/test/assistant-memory-repository.test.ts`, `worker/test/assistant-memory-tools.test.ts`, `worker/test/assistant-memory-background.test.ts`, `worker/test/assistant-memory-import.test.ts`, `worker/test/assistantMemoryDashboard.test.ts`
+- Add additive nullable `source` provenance column on `assistant_memories` (`worker/migrations/0014_assistant_memory_source.sql`):
+  - `ALTER TABLE assistant_memories ADD COLUMN source TEXT CHECK (source IN ('manual', 'import', 'explicit', 'auto'));`
+  - Keep existing pre-migration rows `NULL` rather than mislabeling historical imported/explicit rows as `'manual'`.
+- Define `export type AssistantMemorySource = "manual" | "import" | "explicit" | "auto";` in `worker/src/types/assistant-memory.ts` and add optional `source?: AssistantMemorySource` on `AssistantMemory` / `AssistantMemoryInput` (or `createAssistantMemory` options).
+- Preserve provenance across all write paths:
+  - Dashboard `POST /setup/memory/new` (`routes.ts`): sets `source: "manual"`.
+  - Import confirm (`import.ts`): sets `source: "import"` on newly inserted rows; preserves existing `source` on replaced rows unless desired otherwise.
+  - Main-loop `remember` (`tools.ts` via `dispatchAssistantMemory`): sets `source: "explicit"` by default (internal caller parameter, **not** exposed to the Gemini tool schema).
+  - Background extractor (`background.ts` via `dispatchAssistantMemory`): passes internal `source: "auto"`.
+  - Edits and pin/unpin updates preserve the existing row's `source` unchanged.
+- Map `source` in `repository.ts` and `import.ts` (`mapMemoryRow`) and select it in `GET /setup/memory` (`routes.ts`, line 72) and detail/edit views (`assistantMemoryView.ts`, line 23).
+- Render a compact, escaped provenance badge on each `/setup/memory` card and detail metadata bar (e.g., `Auto`, `Explicit`, `Imported`, `Manual`; omit badge when `source` is null for legacy rows) using existing badge/tag conventions in `worker/src/ui/styles.ts`. Optionally update `/setup/memory` empty-state copy to note that facts shared in conversations are saved automatically in the background.
+- Keep `source` out of the `assistant_memories` Core profile prompt text and out of Wear OS payloads (no watch change required).
+- **Acceptance:** Migration `0014` applies cleanly onto `0001`–`0013` preserving existing rows with `source IS NULL`; mocked tests cover `manual`, `import`, `explicit`, and `auto` inserts, preservation across edit/pin/unpin, `CHECK` constraint rejection of invalid values, `source` not exposed in Gemini `remember` schema, and dashboard badge rendering/omission for null legacy rows (desktop & mobile CSS check).
+- **Verification:** Commit `e0ea106` added `worker/migrations/0014_assistant_memory_source.sql`, propagated `source` across repository, tools, background, import, routes, and `/setup/memory` badges, and added mocked coverage across repository, tools, background, import, indexing, dashboard, and migration rollout suites. Verified locally via Wrangler D1 clean `0001`–`0014` and incremental `0013`→`0014` applies (legacy `source IS NULL` preserved; invalid `'bogus'` rejected by `CHECK`). No deployment or live visual check performed.
+
+### `WKR-048` — Wave 19 Verification and Documentation Update
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-047`, `WKR-049`
+- **Files:** `worker/test/e2e/notesAndMemory.e2e.test.ts`, `docs/design-doc.md`, `docs/notes-migration.md`, `docs/tickets.md`
+- Add end-to-end mocked coverage in `worker/test/e2e/notesAndMemory.e2e.test.ts` exercising a grounded web search capture (`googleSearch` + incidental personal fact in transcript) returning the search answer immediately while `waitUntil` extracts the fact with `core: false` and `source: "auto"`, queues `assistant_memory_index_work`, and runs `processAssistantMemoryIndexWork`; verify a follow-up capture recalls the newly extracted fact and replay of the original capture does not re-extract or duplicate it. Also verify an explicit `remember` alongside `parsed.answer` returns `"Memory saved"`, records `source: "explicit"`, and skips background extraction.
+- Update `docs/design-doc.md` (currently lines 3, 376, and 395 claim *"no separate extraction call during capture"*) and `docs/notes-migration.md` (migration tree / `0014` rollback note) to document async `waitUntil` extraction, trigger/skip rules, explicit main-loop `remember` scope, `memorySummary()` behavior with `parsed.answer`, `source` provenance (`0014`), and separate live provider/deployed `waitUntil` checks.
+- **Acceptance:** `cd worker && npm run typecheck && npm test` passes with zero live network calls; `0001`–`0014` and `0013`→`0014` migrations apply cleanly to isolated local D1; `docs/design-doc.md` no longer contradicts Wave 19 behavior; no deployment claimed.
+- **Verification:** Added 2 mocked E2E scenarios in `worker/test/e2e/notesAndMemory.e2e.test.ts` (7/7 passed: grounded search answer returns immediately before `waitUntil` extraction completes, extracts `core: false`/`source: "auto"`, indexes via `processAssistantMemoryIndexWork`, follow-up semantic `recall` retrieves it, replay does not re-extract or duplicate; explicit `remember` alongside `parsed.answer` returns `"Memory saved"`, records `source: "explicit"`, skips background extraction). Updated `docs/design-doc.md` and `docs/notes-migration.md` (zero `"no separate extraction"` matches left in either doc; only historical ticket specs remain in `docs/tickets.md`). Isolated local Wrangler D1 (`--local --persist-to` in `/tmp`) verified clean `0001`–`0014` and incremental `0013`→`0014` applies with legacy `source IS NULL` preservation and `CHECK` rejection. Full `cd worker && npm run typecheck && npm test` passed (35 files, 282 tests) with zero live network calls. Wave 19 code-review follow-ups moved `waitUntil` scheduling after persistence and deleted-thread checks with `!threadDeleted`, added `extraTagsToEscape` cross-tag escaping, filtered `thought: true` parts, caught body-read `TimeoutError`/`AbortError`, logged safe `errorCode`/`upstreamStatus`/`upstreamReason` metadata, aligned `BACKGROUND_MEMORY_INDEX_BATCH_LIMIT` with `BACKGROUND_MEMORY_MAX_CANDIDATES` (`5`), and updated tests/docs. Pending separate manual live checks: Gemini/Vectorize, deployed `waitUntil` background extraction, and deployed desktop/mobile dashboard visual checks. No deployment performed.
+

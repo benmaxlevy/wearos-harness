@@ -1,3 +1,6 @@
+import { assistantMemoryRoutes } from "./assistant-memory/routes";
+import { runBackgroundMemoryExtraction } from "./assistant-memory/background";
+import { processAssistantMemoryIndexWork } from "./assistant-memory/indexing";
 import { memoryRoutes } from "./memories/routes";
 import { processMemoryIndexWork } from "./memories/indexing";
 import { historyRoutes } from "./history-routes";
@@ -242,6 +245,8 @@ app.get("/health", async (c) => c.json(await getHealthStatus(c.env)));
 app.post("/pairing/start", handlePairingStart);
 app.post("/pairing/poll", handlePairingPoll);
 app.get("/setup", handleSetupPage);
+app.route("/setup/memory", assistantMemoryRoutes);
+app.route("/setup/notes", memoryRoutes);
 app.route("/setup/memories", memoryRoutes);
 app.get("/setup/history", handleHistoryList);
 app.get("/setup/history/:conversation_id", handleHistoryDetail);
@@ -514,8 +519,17 @@ app.post("/v1/capture", async (c) => {
     };
     const result = await run();
     if (!(result instanceof McpApprovalRequired) && result.actions.length && c.env.MEMORY_VECTORS) {
-      // Durable work is already committed; scheduled processing backs up this immediate attempt.
-      try { c.executionCtx.waitUntil(processMemoryIndexWork(c.env, 4)); } catch { /* local app.request */ }
+      // Durable work is already committed; scheduled processing backs up these immediate attempts.
+      const jobs: Promise<void>[] = [];
+      if (result.actions.some((action) => action.domain === "memory")) {
+        jobs.push(processMemoryIndexWork(c.env, 4));
+      }
+      if (result.actions.some((action) => action.domain === "assistant-memory")) {
+        jobs.push(processAssistantMemoryIndexWork(c.env, 4));
+      }
+      if (jobs.length) {
+        try { c.executionCtx.waitUntil(Promise.all(jobs)); } catch { /* local app.request */ }
+      }
     }
     if (result instanceof McpApprovalRequired) return c.json(approvalResponse(result), 409);
     if (result.status === "empty_transcript")
@@ -605,6 +619,7 @@ app.post("/v1/capture", async (c) => {
             ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}),
           }
         : {}),
+      ...(result.memory_recall_count ? { memory_recall_count: result.memory_recall_count } : {}),
       ...(failure && {
         error: failure.error,
         ...(failure.message ? { message: failure.message } : {}),
@@ -673,6 +688,24 @@ app.post("/v1/capture", async (c) => {
         expiresAt: nextExpiry(),
       });
     }
+    if (
+      !threadDeleted &&
+      result.status === "ok" &&
+      result.failure === undefined &&
+      result.transcript.trim().length > 0 &&
+      !result.actions.some((action) => action.domain === "assistant-memory")
+    ) {
+      try {
+        c.executionCtx.waitUntil(
+          runBackgroundMemoryExtraction(c.env, {
+            userId,
+            clientCaptureId: client_capture_id,
+            transcript: result.transcript,
+            expiresAt: nextExpiry(),
+          }),
+        );
+      } catch { /* local app.request */ }
+    }
     return c.json(response, failure ? failureStatus(failure.error) : 201);
   } finally {
     if (leaseAcquired) {
@@ -685,6 +718,6 @@ export { app };
 export default {
   fetch: app.fetch,
   scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(processMemoryIndexWork(env));
+    ctx.waitUntil(Promise.all([processMemoryIndexWork(env), processAssistantMemoryIndexWork(env)]));
   },
 };

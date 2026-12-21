@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { dispatchMemory as legacyDispatchMemory } from './fixtures/legacyMemoryDispatch';
+import { dispatchMemory } from '../src/memories/dispatch';
+import type { Env } from '../src/types/env';
 import { createMockD1 } from './helpers/mockD1';
 import { createMemory, deleteMemory, getMemory, listMemories, searchMemoryKeywords, updateMemory } from '../src/memories/repository';
 
@@ -33,6 +36,18 @@ describe('memory storage with D1', () => {
     await expect(createMemory(db,'one','id',input,{...identity,stepKey:'new-create'})).rejects.toThrow();
     expect(await searchMemoryKeywords(db,'one','flower')).toHaveLength(0);
     expect((await db.prepare('SELECT * FROM memory_index_work WHERE user_id=?').bind('one').all()).results).toHaveLength(3);
+  });
+  it('replays a legacy mutation through the Notes alias and rejects changed arguments', async () => {
+    const env = { DB: db } as Env;
+    const args = { title: 'Legacy retry', content: 'Existing data', tags: ['migration'] };
+    const first = await legacyDispatchMemory(env, 'one', 'legacy-capture', 'tool-0-0', '2026-01-01T00:00:00Z', 'memory_add', args);
+    const retry = await dispatchMemory(env, 'one', 'legacy-capture', 'tool-0-0', '2026-01-01T00:00:00Z', 'note_add', args);
+    expect(retry.response).toEqual(first.response);
+    // Rollback to the pre-Notes dispatcher can still replay this legacy journal.
+    const rollback = await legacyDispatchMemory(env, 'one', 'legacy-capture', 'tool-0-0', '2026-01-01T00:00:00Z', 'memory_add', args);
+    expect(rollback.response).toEqual(first.response);
+    expect(await searchMemoryKeywords(db, 'one', 'Legacy retry')).toHaveLength(1);
+    await expect(dispatchMemory(env, 'one', 'legacy-capture', 'tool-0-0', '2026-01-01T00:00:00Z', 'note_add', {...args, content: 'Changed'})).rejects.toThrow();
   });
   it('serializes simultaneous retries and rejects a competing edit', async () => {
     const input={title:'Concurrent',content:'Value',tags:['Race'],recordedAt:'2026-01-02T00:00:00Z'};

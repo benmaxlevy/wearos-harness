@@ -55,6 +55,7 @@ sealed interface CaptureState {
         val fromHistory: Boolean = false,
         val historyTurns: List<ConversationTurn> = emptyList(),
         val searchSourceCount: Int? = null,
+        val memoryRecallCount: Int? = null,
         val conversationId: String? = null,
         val outcome: String? = null,
         val confirmedActionCount: Int? = null,

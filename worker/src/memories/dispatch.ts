@@ -5,6 +5,8 @@ import { searchMemories } from './search';
 
 const fields: Record<string, string[]> = { memory_add:['title','content','tags'], memory_search:['query','tags','from','to','limit'], memory_edit:['memory_id','version','title','content','tags'], memory_delete:['memory_id','version'] };
 export async function dispatchMemory(env:Env,userId:string,captureId:string,stepKey:string,recordedAt:string,name:string,args:Record<string,unknown>):Promise<{response:Record<string,unknown>;action?:CaptureAction}> {
+  // Canonicalize before fingerprinting so old retries identify the same mutation.
+  name = name.replace(/^note_/, "memory_");
   const allowed=fields[name];
   if(!allowed || Object.keys(args).some(k=>!allowed.includes(k))) throw new Error('Invalid memory arguments');
   const string = (key:string, required=false, max=20000) => { const v=args[key]; if(v===undefined&&!required)return undefined; if(typeof v!=='string'||v.length>max||(required&&!v.trim()))throw new Error('Invalid memory arguments'); return v.trim(); };
@@ -30,10 +32,10 @@ export async function dispatchMemory(env:Env,userId:string,captureId:string,step
     id=string('memory_id',true,128)!; const version=args.version;
     if(!Number.isSafeInteger(version)||Number(version)<1)throw new Error('Invalid memory version');
     if(name==='memory_edit') {
-      title=string('title',false,200)??'Memory'; const content=string('content');
+      title=string('title',false,200)??'Note'; const content=string('content');
       if(args.title===undefined&&content===undefined&&tags===undefined)throw new Error('Empty memory edit');
       result=await updateMemory(env.DB,userId,id,Number(version),{...(args.title!==undefined?{title}:{}),...(content!==undefined?{content}:{}),...(tags!==undefined?{tags}:{})},identity); op='update';
-    } else { title='Memory'; result=await deleteMemory(env.DB,userId,id,Number(version),identity); op='delete'; }
+    } else { title='Note'; result=await deleteMemory(env.DB,userId,id,Number(version),identity); op='delete'; }
   }
   if (!result.changed) return {response:{success:true,changed:false,memory_id:result.memoryId,version:result.version}};
   return {response:{success:true,changed:true,memory_id:result.memoryId,version:result.version},action:{domain:'memory',op,title,external_id:result.memoryId,detail:'',reversible:false}};

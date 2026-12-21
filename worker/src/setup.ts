@@ -34,6 +34,10 @@ import {
   type PageNavContext,
 } from "./ui/layout";
 import { PAIRING_INPUT_SCRIPT_CSP_HASH } from "./ui/pairingInput";
+import {
+  IMPORT_CAPACITY_SCRIPT_CSP_HASH,
+  IMPORT_COPY_SCRIPT_CSP_HASH,
+} from "./ui/memoryImportView";
 import { renderSetupViewHtml } from "./ui/setupView";
 import {
   renderHistoryDeleteConfirmHtml,
@@ -118,7 +122,7 @@ export function applySecurityHeaders(c: Context<App>): void {
   c.header("Cache-Control", "no-store");
   c.header(
     "Content-Security-Policy",
-    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH} ${IMPORT_COPY_SCRIPT_CSP_HASH} ${IMPORT_CAPACITY_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   );
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");

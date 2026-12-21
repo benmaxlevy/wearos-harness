@@ -79,6 +79,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -1062,19 +1064,30 @@ private fun AnswerScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    if (turn.searchUsed && index > 0) {
+                    val turnMemoryCount = turn.memoryRecallCount
+                    if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(
-                                WearIcons.Language,
-                                contentDescription = "Web search used",
-                                modifier = Modifier.size((14 * scale).dp),
-                                tint = WearPalette.Primary,
-                            )
-                            turn.searchSourceCount?.let {
-                                Text(" $it", color = WearPalette.Primary, fontSize = (12 * scale).sp)
+                            if (turnMemoryCount != null && turnMemoryCount > 0) {
+                                ProvenanceBadge(
+                                    icon = WearIcons.Brain,
+                                    contentDescription = "Memories used",
+                                    count = turnMemoryCount,
+                                    iconSize = (14 * scale).dp,
+                                    fontSize = (12 * scale).sp,
+                                )
+                            }
+                            if (turn.searchUsed) {
+                                ProvenanceBadge(
+                                    icon = WearIcons.Language,
+                                    contentDescription = "Web search used",
+                                    count = turn.searchSourceCount,
+                                    iconSize = (14 * scale).dp,
+                                    fontSize = (12 * scale).sp,
+                                )
                             }
                         }
                     }
@@ -1148,7 +1161,24 @@ private fun AnswerScreen(
                 .padding(top = (10 * scale).dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = (16 * scale).dp, end = (6 * scale).dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                val memoryRecallCount = state.memoryRecallCount
+                if (memoryRecallCount != null && memoryRecallCount > 0) {
+                    ProvenanceBadge(
+                        icon = WearIcons.Brain,
+                        contentDescription = "Memories used",
+                        count = memoryRecallCount,
+                        iconSize = (18 * scale).dp,
+                        fontSize = (13 * scale).sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
             WearCircleButton(
                 icon = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "Back",
@@ -1163,26 +1193,14 @@ private fun AnswerScreen(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (state.searchUsed) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            WearIcons.Language,
-                            contentDescription = "Web search used",
-                            modifier = Modifier.size((18 * scale).dp),
-                            tint = WearPalette.Primary,
-                        )
-                        state.searchSourceCount?.let {
-                            Text(
-                                text = "$it",
-                                color = WearPalette.Primary,
-                                fontSize = (13 * scale).sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+                    ProvenanceBadge(
+                        icon = WearIcons.Language,
+                        contentDescription = "Web search used",
+                        count = state.searchSourceCount,
+                        iconSize = (18 * scale).dp,
+                        fontSize = (13 * scale).sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }
@@ -1196,6 +1214,37 @@ private fun AnswerScreen(
             tint = WearPalette.OnPrimary,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (8 * scale).dp),
         )
+    }
+}
+
+@Composable
+private fun ProvenanceBadge(
+    icon: ImageVector,
+    contentDescription: String,
+    count: Int?,
+    iconSize: Dp,
+    fontSize: TextUnit,
+    fontWeight: FontWeight? = null,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(
+            icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(iconSize),
+            tint = WearPalette.Primary,
+        )
+        count?.let {
+            Text(
+                text = "$it",
+                color = WearPalette.Primary,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                maxLines = 1,
+            )
+        }
     }
 }
 

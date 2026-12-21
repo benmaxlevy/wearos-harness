@@ -31,16 +31,18 @@ class ConversationHistoryTest {
             controller.openHistory(true)
             assertEquals(2, (controller.state.value as CaptureState.HistoryList).conversations.size)
             assertEquals("a+/=", server.takeRequest().requestUrl!!.queryParameter("cursor"))
-            server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[]},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"search_used":true,"search_source_count":3}]}"""))
+            server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[],"memory_recall_count":1},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"search_used":true,"search_source_count":3,"memory_recall_count":2}]}"""))
             controller.openConversation("one")
             val answer = controller.state.value as CaptureState.Answer
-            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals("one", answer.conversationId)
+            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertEquals(listOf(2, 1), answer.historyTurns.map { it.memoryRecallCount }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals(2, answer.memoryRecallCount); assertEquals("one", answer.conversationId)
             assertEquals("/v1/conversations/one", server.takeRequest().path)
             controller.beginRecording(); controller.cancelRecording(); assertEquals(answer, controller.state.value)
             val recording = controller.beginRecording()!!; files.put("audio")
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap","transcript":"Q3","answer":"A3","actions":[]}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap","transcript":"Q3","answer":"A3","actions":[],"memory_recall_count":4}"""))
             val next = controller.submitRecording(recording.clientCaptureId, "audio") as CaptureState.Answer
             assertEquals(listOf("Q3", "Q2", "Q1"), next.historyTurns.map { it.question })
+            assertEquals(listOf(4, 2, 1), next.historyTurns.map { it.memoryRecallCount })
+            assertEquals(4, next.memoryRecallCount)
             assertTrue(server.takeRequest().body.readUtf8().contains("latest"))
             server.enqueue(MockResponse().setBody("""{"conversations":[],"next_cursor":null}"""))
             controller.dismissAnswer(); controller.state.first { it is CaptureState.HistoryList }
@@ -85,7 +87,7 @@ class ConversationHistoryTest {
             val rec = controller.beginRecording()!!; files.put("m")
             server.enqueue(MockResponse().setBody("""{"capture_id":"cap_h_mix","transcript":"Add reminder","answer":"Done.","actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"tk1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
             val mixed = controller.submitRecording(rec.clientCaptureId, "m") as CaptureState.Answer
-            assertTrue(mixed.fromHistory); assertEquals("Reminder added", mixed.actionSummary); assertEquals(2, mixed.historyTurns.size)
+            assertTrue(mixed.fromHistory); assertEquals("Reminder added", mixed.actionSummary); assertEquals(2, mixed.historyTurns.size); assertNull(mixed.memoryRecallCount)
 
             // Follow-up cancel preserves reopened mixed answer state
             controller.beginRecording(); controller.cancelRecording()
@@ -131,6 +133,7 @@ class ConversationHistoryTest {
             assertEquals("act-turn-1", opened.clientCaptureId)
             assertEquals("Buy milk", opened.actionSummary)
             assertEquals("", opened.text)
+            assertNull(opened.memoryRecallCount)
 
             val replyRec = controller.beginRecording()!!; files.put("reply-audio")
             assertTrue(replyRec.isFollowUp)

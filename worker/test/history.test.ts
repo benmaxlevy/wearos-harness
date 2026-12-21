@@ -45,4 +45,30 @@ describe('durable history D1', () => {
     expect((await app.request('/v1/conversations?limit=0', {}, env)).status).toBe(400);
   });
 
+  it('parses valid positive safe-integer memory_recall_count and ignores invalid or legacy values', async () => {
+    const base = { userId: 'one', answer: 'ok', createdAt: '2026-04-01T00:00:00.000Z', actions: [] };
+    await saveHistoryTurn(db, { ...base, clientCaptureId: 'mrc-valid', question: 'valid', responseJson: JSON.stringify({ memory_recall_count: 3 }) });
+    await saveHistoryTurn(db, { ...base, clientCaptureId: 'mrc-followup', previousClientCaptureId: 'mrc-valid', question: 'followup', createdAt: '2026-04-01T00:01:00.000Z', responseJson: JSON.stringify({ memory_recall_count: 1 }) });
+    expect((await getConversation(db, 'one', 'mrc-valid'))?.turns.map(t => t.memory_recall_count)).toEqual([3, 1]);
+    expect((await getHistoryContext(db, 'one', 'mrc-followup', 2))?.turns.map(t => t.memory_recall_count)).toEqual([3, 1]);
+
+    const invalidCases: Array<[string, string | undefined]> = [
+      ['mrc-legacy', undefined],
+      ['mrc-missing', JSON.stringify({ answer: 'ok' })],
+      ['mrc-zero', JSON.stringify({ memory_recall_count: 0 })],
+      ['mrc-neg', JSON.stringify({ memory_recall_count: -2 })],
+      ['mrc-float', JSON.stringify({ memory_recall_count: 1.5 })],
+      ['mrc-str', JSON.stringify({ memory_recall_count: '2' })],
+      ['mrc-null', JSON.stringify({ memory_recall_count: null })],
+      ['mrc-unsafe', JSON.stringify({ memory_recall_count: Number.MAX_SAFE_INTEGER + 1 })],
+    ];
+    for (const [id, responseJson] of invalidCases) {
+      await saveHistoryTurn(db, { ...base, clientCaptureId: id, question: id, responseJson });
+      const turn = (await getConversation(db, 'one', id))?.turns[0];
+      expect(turn).toBeDefined();
+      expect(turn!.memory_recall_count).toBeUndefined();
+      expect('memory_recall_count' in turn!).toBe(false);
+    }
+  });
+
 });

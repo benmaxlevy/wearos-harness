@@ -2,6 +2,8 @@ package com.wearosharness.ui
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
@@ -263,6 +265,67 @@ internal object WearIcons {
             curveToRelative(-0.38f, -0.38f, -1.02f, -0.38f, -1.41f, 0.01f)
             close()
         }
+    }
+
+    val Brain: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Brain",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(12f, 5f)
+            arcToRelative(3f, 3f, 0f, true, false, -5.997f, 0.125f)
+            arcToRelative(4f, 4f, 0f, false, false, -2.526f, 5.77f)
+            arcToRelative(4f, 4f, 0f, false, false, 0.556f, 6.588f)
+            arcTo(4f, 4f, 0f, true, false, 12f, 18f)
+            close()
+        }.path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(12f, 5f)
+            arcToRelative(3f, 3f, 0f, true, true, 5.997f, 0.125f)
+            arcToRelative(4f, 4f, 0f, false, true, 2.526f, 5.77f)
+            arcToRelative(4f, 4f, 0f, false, true, -0.556f, 6.588f)
+            arcTo(4f, 4f, 0f, true, true, 12f, 18f)
+            close()
+        }.path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(12f, 5f)
+            verticalLineToRelative(13f)
+        }.path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+        ) {
+            moveTo(9f, 11f)
+            arcToRelative(2.5f, 2.5f, 0f, false, true, -2.5f, 2.5f)
+        }.path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+        ) {
+            moveTo(15f, 11f)
+            arcToRelative(2.5f, 2.5f, 0f, false, false, 2.5f, 2.5f)
+        }.build()
     }
 
     private fun icon(name: String, block: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit): ImageVector =

@@ -882,6 +882,7 @@ class CaptureController(
                         fromHistory = true,
                         historyTurns = turns,
                         searchSourceCount = latest.searchSourceCount,
+                        memoryRecallCount = latest.memoryRecallCount,
                         conversationId = result.value.id,
                         outcome = latest.outcome,
                         confirmedActionCount = latest.confirmedActionCount,
@@ -981,15 +982,38 @@ class CaptureController(
                                 ?: "Action completed"
                         }
                     } else null
-                    CaptureState.Answer(clientCaptureId, response.captureId, response.answer.orEmpty(),
-                        response.searchUsed, actionSummary,
-                        previousAnswer?.fromHistory ?: false,
-                        if (previousAnswer?.fromHistory == true) listOf(ConversationTurn(clientCaptureId, response.transcript,
-                            response.answer, recordedAtIso, response.actions, response.searchUsed, response.searchSourceCount,
-                            response.mcpActions, response.captureId, response.errorCode, response.outcome,
-                            response.confirmedActionCount)) + previousAnswer!!.historyTurns
-                        else emptyList(), response.searchSourceCount, response.conversationId ?: previousAnswer?.conversationId,
-                        if (isUnknown) "unknown" else response.outcome, response.confirmedActionCount, response.mcpActions, response.actions)
+                    CaptureState.Answer(
+                        clientCaptureId = clientCaptureId,
+                        captureId = response.captureId,
+                        text = response.answer.orEmpty(),
+                        searchUsed = response.searchUsed,
+                        actionSummary = actionSummary,
+                        fromHistory = previousAnswer?.fromHistory ?: false,
+                        historyTurns = if (previousAnswer?.fromHistory == true) listOf(
+                            ConversationTurn(
+                                clientCaptureId = clientCaptureId,
+                                question = response.transcript,
+                                answer = response.answer,
+                                createdAt = recordedAtIso,
+                                actions = response.actions,
+                                searchUsed = response.searchUsed,
+                                searchSourceCount = response.searchSourceCount,
+                                mcpActions = response.mcpActions,
+                                captureId = response.captureId,
+                                errorCode = response.errorCode,
+                                outcome = response.outcome,
+                                confirmedActionCount = response.confirmedActionCount,
+                                memoryRecallCount = response.memoryRecallCount,
+                            ),
+                        ) + previousAnswer!!.historyTurns else emptyList(),
+                        searchSourceCount = response.searchSourceCount,
+                        memoryRecallCount = response.memoryRecallCount,
+                        conversationId = response.conversationId ?: previousAnswer?.conversationId,
+                        outcome = if (isUnknown) "unknown" else response.outcome,
+                        confirmedActionCount = response.confirmedActionCount,
+                        mcpActions = response.mcpActions,
+                        actions = response.actions,
+                    )
                 } else if (isUnknown) {
                     CaptureState.UnknownOutcome(
                         displaySummary = response.displaySummary,

@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0010 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0014 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -343,6 +343,10 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "0008_gemini_token_usage.sql",
     "0009_memories.sql",
     "0010_memory_index_leases.sql",
+    "0011_assistant_memories.sql",
+    "0012_assistant_memory_plans.sql",
+    "0013_assistant_memory_import.sql",
+    "0014_assistant_memory_source.sql",
   ]);
 
   const tableRows = await db
@@ -370,6 +374,8 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "capture_journal_steps",
     "mcp_invocation_approvals",
     "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
+    "assistant_memories", "assistant_memory_fts", "assistant_memory_index_work",
+    "assistant_memory_index_leases", "assistant_memory_mutation_replay", "assistant_memory_imports", "assistant_memory_plans", "assistant_memory_target_evidence",
   ]) {
     expect(tables.has(expected), `Missing D1 table: ${expected}`).toBe(true);
   }
@@ -395,9 +401,21 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
     "idx_capture_state_expires_at",
     "idx_capture_steps_expires_at",
     "idx_mcp_invocation_approvals_capture",
+    "idx_assistant_memory_work_due",
+    "idx_assistant_memory_replay_memory",
   ]) {
     expect(indexes.has(expected), `Missing D1 index: ${expected}`).toBe(true);
   }
+
+  const memoryColumns = await db.prepare("PRAGMA table_info(assistant_memories)")
+    .all<{ name: string; type: string; notnull: number }>();
+  expect(memoryColumns.results.map((column) => column.name)).toEqual([
+    "user_id", "memory_id", "content", "is_core", "created_at", "updated_at", "version", "source",
+  ]);
+  const noteColumns = await db.prepare("PRAGMA table_info(memories)").all<{ name: string }>();
+  expect(noteColumns.results.map((column) => column.name)).toEqual(expect.arrayContaining([
+    "user_id", "memory_id", "title", "content", "tags_json", "version",
+  ]));
 
   // Verify CHECK constraint independently with valid parent rows
   const checkUser = `usr_check_${crypto.randomUUID()}`;
@@ -422,6 +440,13 @@ it("applies migrations 0001 through 0010 in order with expected tables, indexes,
       )
       .bind(checkUser, checkConn)
       .run(),
+  ).rejects.toThrow(/CHECK/i);
+
+  await expect(
+    db.prepare(`INSERT INTO assistant_memories
+      (user_id,memory_id,content,is_core,created_at,updated_at,version)
+      VALUES (?, 'invalid', 'content', 2, '2026-01-01', '2026-01-01', 1)`)
+      .bind(checkUser).run(),
   ).rejects.toThrow(/CHECK/i);
 
   // Verify FK enforcement independently with distinct grant IDs and missing parents
@@ -538,7 +563,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     actions: [],
     answer: "Water boils at 100°C (212°F) at standard atmospheric pressure.",
   });
-  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["memory_add", "memory_search", "memory_edit", "memory_delete"]);
+  expect(geminiRequests[0]?.tools?.[0]?.functionDeclarations?.map(d => d.name)).toEqual(["note_add", "note_search", "note_edit", "note_delete", "remember", "recall", "forget"]);
 
   geminiQueue.push([
     finalJson({
@@ -673,7 +698,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     ]);
     const res = await postCapture(captureId, "List available tools");
     expect(res.status).toBe(201);
-    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("memory_")) ?? [];
+    return geminiRequests.at(-1)?.tools?.[0]?.functionDeclarations?.map((d) => d.name).filter((name) => name !== "load_tools" && !name.startsWith("note_") && !["remember", "recall", "forget"].includes(name)) ?? [];
   };
   const initialDeclared = await listDeclaredToolNames("550e8400-e29b-41d4-a716-446655440103");
   const readFnName = initialDeclared.find((n) => n.includes("read_note"));
