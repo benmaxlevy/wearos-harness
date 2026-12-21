@@ -1333,7 +1333,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-044` — Reviewable Memory Import
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `DES-004`, `WKR-040`, `WKR-042`
 - Add an Import memories button to the Memory dashboard. Follow the copy-prompt-and-paste interaction described in [Claude’s memory import guide](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude). Offer this copyable provider-neutral prompt for use in another assistant, then accept its plain-text response pasted by the user:
 
@@ -1342,3 +1342,4 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Send bounded pasted input to Gemini once for structured extraction of candidate facts and suggested core/non-core status. Treat pasted and model-produced content as untrusted data; validate output and handle malformed responses and provider failures without saving. Identify possible duplicates within the batch and against existing memories; surface ambiguity for review rather than silently overwriting.
 - Present editable, individually discardable candidates and core choices. No memory mutation occurs until explicit user confirmation. On commit revalidate edited rows, deduplication, ownership, core capacity and concurrent changes; use the existing versioned storage and durable indexing pipeline. Make retry safe and report conflicts and actual saved outcomes clearly.
 - **Acceptance:** Mocked tests cover input and output bounds, extraction failure, duplicate candidates and existing records, edited rows, discard, core capacity, stale/concurrent changes, isolation and repeated confirmation. Cancel or extraction never changes stored memories; confirmed records become searchable through the normal pipeline. Desktop/mobile design covers the complete flow.
+- **Verification:** Independent Helium review passed on attempt 2 after fixing 14 findings (indexing `waitUntil` trigger, discarded row validation, shared length/normalization/tokenization bounds, canonical SHA-256 fingerprint, strict form/replace validation, typed error status mapping, compact D1 concurrency parameter, stale-vs-capacity diagnostics, CSP hash constants, prompt-injection framing, CSS/UX polish, and expanded tests). Worker typecheck and all 243 mocked tests across 32 files passed.
