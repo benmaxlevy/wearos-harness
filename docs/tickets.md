@@ -1353,7 +1353,7 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 
 ### `WKR-045` — Shared Structured Memory Extraction Helper
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-044`
 - **Files:** `worker/src/types/assistant-memory-import.ts`, `worker/src/assistant-memory/extract.ts` (new), `worker/src/assistant-memory/import.ts`, `worker/src/assistant-memory/importRules.ts`, `worker/test/assistant-memory-import.test.ts`, `worker/test/assistant-memory-extract.test.ts` (new)
 - Extract only the small, genuinely shared Gemini structured-extraction pieces out of `worker/src/assistant-memory/import.ts` into `worker/src/assistant-memory/extract.ts` (no class hierarchies or speculative abstractions):
@@ -1364,10 +1364,11 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Move `GeminiExtractionResponse` out of `import.ts` into `worker/src/types/assistant-memory-import.ts` (using `type`, not `interface`), along with the new shared extraction option/result types.
 - Refactor `worker/src/assistant-memory/import.ts` to call the shared helper with zero behavior change to `/setup/memory/import`, error codes, or HTTP statuses.
 - **Acceptance:** `import.ts` preserves all existing validation, bounds, error mapping, and `assistant-memory-import.test.ts` behavior; unit tests for `extract.ts` cover custom `maxCandidates`/`maxCandidateLength`, tag-escape framing, non-`STOP` `finishReason`, extra/missing JSON keys, malformed JSON, oversized responses, timeout/upstream failures, and prompt token count parsing using mocked `fetch`.
+- **Verification:** Commit `f8aea15` implemented `worker/src/assistant-memory/extract.ts`, moved extraction types to `worker/src/types/assistant-memory-import.ts`, refactored `import.ts`, and added `worker/test/assistant-memory-extract.test.ts` (8 mocked tests passing in full Worker suite). No deployment or live provider verification performed.
 
 ### `WKR-046` — Explicit Main-Loop Memory Prompting and Summary Fix
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-045`
 - **Files:** `worker/src/tools.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/agent.ts`, `worker/test/tools.test.ts`, `worker/test/agent.test.ts`
 - Separate explicit main-loop memory operations from implicit background extraction:
@@ -1377,10 +1378,11 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   - Remove `!parsed.answer` from `actions.length && !mcpActions.length && !parsed.answer && parsed.status === "ok" ? memorySummary() : parsed.display_summary as string` so explicit `remember` or `note_*` mutations alongside a non-empty `parsed.answer` (and no `mcpActions`) always return truthful `memorySummary()` (`"Memory saved"` / `"Note saved"`), which the watch live Answer screen already renders via `actionSummary` (no Wear OS change needed).
 - Reuse `normalizeMemoryText` and `tokenizeMemoryText` from `worker/src/assistant-memory/importRules.ts` inside `worker/src/assistant-memory/tools.ts` (instead of duplicating locale-divergent inline `normalize`/`tokens` helpers).
 - **Acceptance:** Mocked tests verify: (a) main-loop system prompt and `remember` description target explicit saves/corrections rather than stalling `googleSearch` for incidental facts; (b) explicit `remember` or `note_add` alongside `parsed.answer` returns truthful `memorySummary()` when no MCP actions ran; (c) existing `agent.test.ts`, `tools.test.ts`, and `notesAndMemory.e2e.test.ts` expectations remain green.
+- **Verification:** `memorySummary()` fix landed in commit `7607c1f`; commit `0fc0c44` updated `worker/src/tools.ts`, `worker/src/assistant-memory/tools.ts` (reusing `normalizeMemoryText`/`tokenizeMemoryText`), `worker/test/agent.test.ts`, and `worker/test/tools.test.ts`. Verified green in mocked Worker suite (no deployment or live provider verification performed).
 
 ### `WKR-047` — Async Background Memory Extraction via `waitUntil`
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-045`, `WKR-046`
 - **Files:** `worker/src/types/assistant-memory.ts`, `worker/src/assistant-memory/background.ts` (new), `worker/src/index.ts`, `worker/test/assistant-memory-background.test.ts` (new), `worker/test/capture.test.ts`
 - Implement `runBackgroundMemoryExtraction(env, input)` in `worker/src/assistant-memory/background.ts` (types in `worker/src/types/assistant-memory.ts` using `type` over `interface`):
@@ -1407,10 +1409,11 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
   - Extraction behavior: incidental facts saved with `core: false`, max 5 candidates enforced, secrets omitted per prompt framing, `untrusted_transcript` escaping prevents prompt injection, already-in-`coreProfile` facts skipped, exact duplicates no-op, similar/semantic matches return `ambiguous_target` without overwriting or throwing, and repeated invocation with the same `client_capture_id` hits `bg-memory-extraction` with zero extra Gemini calls or duplicates.
   - Failure & deletion safety: Gemini timeout/5xx/malformed JSON/per-candidate throw never fails the capture response; `isDeletedHistoryCapture` true aborts writes; saved memories chain `processAssistantMemoryIndexWork` in `waitUntil` when `MEMORY_VECTORS` is bound.
   - Multi-user isolation: background writes and `bg-memory-*` rows remain strictly scoped to `userId`.
+- **Verification:** Commit `a9d0c26` implemented `worker/src/assistant-memory/background.ts`, added types in `worker/src/types/assistant-memory.ts`, wired `waitUntil` triggers in `worker/src/index.ts`, and added mocked coverage in `worker/test/assistant-memory-background.test.ts` and `worker/test/capture.test.ts`. Verified green in mocked Worker suite (no deployment or live provider/`waitUntil` verification performed).
 
 ### `WKR-049` — Assistant Memory Source Provenance
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-047`
 - **Files:** `worker/migrations/0014_assistant_memory_source.sql` (new), `worker/src/types/assistant-memory.ts`, `worker/src/assistant-memory/repository.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/assistant-memory/background.ts`, `worker/src/assistant-memory/import.ts`, `worker/src/assistant-memory/routes.ts`, `worker/src/ui/assistantMemoryView.ts`, `worker/src/ui/styles.ts`, `worker/test/assistant-memory-repository.test.ts`, `worker/test/assistant-memory-tools.test.ts`, `worker/test/assistant-memory-background.test.ts`, `worker/test/assistant-memory-import.test.ts`, `worker/test/assistantMemoryDashboard.test.ts`
 - Add additive nullable `source` provenance column on `assistant_memories` (`worker/migrations/0014_assistant_memory_source.sql`):
@@ -1427,13 +1430,15 @@ Implement on `feat/context-optimization` using Luna subagents and the review/fee
 - Render a compact, escaped provenance badge on each `/setup/memory` card and detail metadata bar (e.g., `Auto`, `Explicit`, `Imported`, `Manual`; omit badge when `source` is null for legacy rows) using existing badge/tag conventions in `worker/src/ui/styles.ts`. Optionally update `/setup/memory` empty-state copy to note that facts shared in conversations are saved automatically in the background.
 - Keep `source` out of the `assistant_memories` Core profile prompt text and out of Wear OS payloads (no watch change required).
 - **Acceptance:** Migration `0014` applies cleanly onto `0001`–`0013` preserving existing rows with `source IS NULL`; mocked tests cover `manual`, `import`, `explicit`, and `auto` inserts, preservation across edit/pin/unpin, `CHECK` constraint rejection of invalid values, `source` not exposed in Gemini `remember` schema, and dashboard badge rendering/omission for null legacy rows (desktop & mobile CSS check).
+- **Verification:** Commit `e0ea106` added `worker/migrations/0014_assistant_memory_source.sql`, propagated `source` across repository, tools, background, import, routes, and `/setup/memory` badges, and added mocked coverage across repository, tools, background, import, indexing, dashboard, and migration rollout suites. Verified locally via Wrangler D1 clean `0001`–`0014` and incremental `0013`→`0014` applies (legacy `source IS NULL` preserved; invalid `'bogus'` rejected by `CHECK`). No deployment or live visual check performed.
 
 ### `WKR-048` — Wave 19 Verification and Documentation Update
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-047`, `WKR-049`
 - **Files:** `worker/test/e2e/notesAndMemory.e2e.test.ts`, `docs/design-doc.md`, `docs/notes-migration.md`, `docs/tickets.md`
 - Add end-to-end mocked coverage in `worker/test/e2e/notesAndMemory.e2e.test.ts` exercising a grounded web search capture (`googleSearch` + incidental personal fact in transcript) returning the search answer immediately while `waitUntil` extracts the fact with `core: false` and `source: "auto"`, queues `assistant_memory_index_work`, and runs `processAssistantMemoryIndexWork`; verify a follow-up capture recalls the newly extracted fact and replay of the original capture does not re-extract or duplicate it. Also verify an explicit `remember` alongside `parsed.answer` returns `"Memory saved"`, records `source: "explicit"`, and skips background extraction.
 - Update `docs/design-doc.md` (currently lines 3, 376, and 395 claim *"no separate extraction call during capture"*) and `docs/notes-migration.md` (migration tree / `0014` rollback note) to document async `waitUntil` extraction, trigger/skip rules, explicit main-loop `remember` scope, `memorySummary()` behavior with `parsed.answer`, `source` provenance (`0014`), and separate live provider/deployed `waitUntil` checks.
 - **Acceptance:** `cd worker && npm run typecheck && npm test` passes with zero live network calls; `0001`–`0014` and `0013`→`0014` migrations apply cleanly to isolated local D1; `docs/design-doc.md` no longer contradicts Wave 19 behavior; no deployment claimed.
+- **Verification:** Added 2 mocked E2E scenarios in `worker/test/e2e/notesAndMemory.e2e.test.ts` (7/7 passed: grounded search answer returns immediately before `waitUntil` extraction completes, extracts `core: false`/`source: "auto"`, indexes via `processAssistantMemoryIndexWork`, follow-up semantic `recall` retrieves it, replay does not re-extract or duplicate; explicit `remember` alongside `parsed.answer` returns `"Memory saved"`, records `source: "explicit"`, skips background extraction). Updated `docs/design-doc.md` and `docs/notes-migration.md` (zero `"no separate extraction"` matches left in either doc; only historical ticket specs remain in `docs/tickets.md`). Isolated local Wrangler D1 (`--local --persist-to` in `/tmp`) verified clean `0001`–`0014` and incremental `0013`→`0014` applies with legacy `source IS NULL` preservation and `CHECK` rejection. Full `cd worker && npm run typecheck && npm test` passed (35 files, 282 tests) with zero live network calls. Pending separate manual live checks: Gemini/Vectorize, deployed `waitUntil` background extraction, and deployed desktop/mobile dashboard visual checks. No deployment performed.
 

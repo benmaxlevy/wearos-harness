@@ -42,6 +42,7 @@ const SEMANTIC_TOPICS: SemanticTopic[] = [
   { dim: 7, terms: ["north", "ridge", "overlook", "trail"] },
   { dim: 8, terms: ["decaf", "caffeine"] },
   { dim: 9, terms: ["legacy", "compat"] },
+  { dim: 10, terms: ["peanut", "peanuts", "allergy", "allergic"] },
 ];
 
 type VectorMockState = {
@@ -203,13 +204,13 @@ function extractFirstIdFromLinks(html: string, prefix: string): string {
   throw new Error(`Expected link matching ${prefix}/<id>`);
 }
 
-describe("Notes and Assistant Memory E2E (migrations 0001-0013)", () => {
+describe("Notes and Assistant Memory E2E (migrations 0001-0014)", () => {
   let db: D1Database;
   let dispose: () => Promise<void>;
   let env: Env;
   let vectorState: VectorMockState;
   let failEmbed: boolean;
-  let geminiQueue: Response[];
+  let geminiQueue: Array<Response | (() => Promise<Response>)>;
   let geminiRequests: GeminiRecordedRequest[];
   let embedCalls: string[];
 
@@ -353,7 +354,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0013)", () => {
         if (!next) {
           throw new Error(`Unexpected Gemini generateContent call #${geminiRequests.length}`);
         }
-        return next;
+        return typeof next === "function" ? await next() : next;
       }
       throw new Error(`Blocked unexpected network fetch in E2E test: ${url}`);
     });
@@ -970,5 +971,214 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0013)", () => {
     expect((await getAssistantMemory(db, "alice", aliceMemory.memoryId))?.content).toBe(
       "Alice prefers ceremonial matcha",
     );
+  });
+
+  it("returns grounded search answers immediately while waitUntil extracts, indexes, and recalls auto memories without replay duplication", async () => {
+    const alice = await seedUser("alice");
+    env.GEMINI_SEARCH_ENABLED = "true";
+
+    let releaseExtraction!: () => void;
+    let extractionStarted!: () => void;
+    const extractionGate = new Promise<void>((resolve) => {
+      releaseExtraction = resolve;
+    });
+    const extractionStartedPromise = new Promise<void>((resolve) => {
+      extractionStarted = resolve;
+    });
+
+    const groundedCaptureId = "22222222-3333-4444-8555-666666666666";
+    geminiQueue.push(
+      Response.json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              role: "model",
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: "ok",
+                    transcript: "My partner Sam is allergic to peanuts, what is a safe Thai dish to order?",
+                    display_summary: "Peanut-free Thai dish",
+                    display_subtitle: "",
+                    answer: "Ask for Pad See Ew without peanuts or crushed peanut garnish.",
+                  }),
+                },
+              ],
+            },
+            groundingMetadata: {
+              webSearchQueries: ["peanut free thai dish"],
+              groundingChunks: [{ web: { uri: "https://example.com/thai-dishes" } }],
+              searchEntryPoint: { renderedContent: "<div>Search</div>" },
+            },
+          },
+        ],
+      }),
+      async () => {
+        extractionStarted();
+        await extractionGate;
+        return geminiPartsReply({
+          text: JSON.stringify({
+            candidates: [{ content: "Partner Sam is allergic to peanuts", core: false }],
+          }),
+        });
+      },
+    );
+
+    const { ctx: capCtx, tasks: capTasks } = makeExecutionCtx();
+    const res = await captureAudio(alice.deviceToken, groundedCaptureId, new Uint8Array([9, 8, 7, 6]), capCtx);
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as CaptureResponse;
+
+    // Grounded answer returned immediately before background extraction resolves
+    expect(body.outcome).toBe("answer");
+    expect(body.search_used).toBe(true);
+    expect(body.search_source_count).toBe(1);
+    expect(body.answer).toBe("Ask for Pad See Ew without peanuts or crushed peanut garnish.");
+    expect(body.actions).toEqual([]);
+    expect(capTasks).toHaveLength(1);
+    expect(await listAssistantMemories(db, "alice", 10)).toHaveLength(0);
+
+    // Wait for extraction to start, then release it and let waitUntil finish extraction + indexing
+    await extractionStartedPromise;
+    releaseExtraction();
+    await Promise.all(capTasks);
+
+    const storedAfterBg = await listAssistantMemories(db, "alice", 10);
+    expect(storedAfterBg).toHaveLength(1);
+    const extracted = storedAfterBg[0]!;
+    expect(extracted.content).toBe("Partner Sam is allergic to peanuts");
+    expect(extracted.core).toBe(false);
+    expect(extracted.source).toBe("auto");
+
+    // Durable marker written and immediate indexing ran inside waitUntil
+    const marker = await db
+      .prepare(
+        "SELECT step_key FROM capture_journal_steps WHERE user_id = 'alice' AND client_capture_id = ? AND step_key = 'bg-memory-extraction'",
+      )
+      .bind(groundedCaptureId)
+      .first<{ step_key: string }>();
+    expect(marker?.step_key).toBe("bg-memory-extraction");
+
+    const bgIndexWork = await db
+      .prepare(
+        "SELECT COUNT(*) AS count, SUM(CASE WHEN submitted_at IS NOT NULL THEN 1 ELSE 0 END) AS submitted FROM assistant_memory_index_work WHERE user_id = 'alice' AND memory_id = ?",
+      )
+      .bind(extracted.memoryId)
+      .first<{ count: number; submitted: number }>();
+    expect(bgIndexWork?.count).toBeGreaterThanOrEqual(1);
+    expect(bgIndexWork?.submitted).toBeGreaterThanOrEqual(1);
+    await drainIndexWork("assistant_memory_index_work");
+
+    // Follow-up capture recalls the newly extracted fact via recall tool
+    const requestsBeforeFollowUp = geminiRequests.length;
+    const followUpCaptureId = "33333333-4444-4555-8666-777777777777";
+    geminiQueue.push(
+      geminiPartsReply({
+        functionCall: {
+          id: "fc-recall",
+          name: "recall",
+          args: { query: "peanut allergy" },
+        },
+      }),
+      geminiPartsReply({
+        text: JSON.stringify({
+          status: "ok",
+          transcript: "Does anyone I know have a peanut allergy?",
+          display_summary: "Sam has a peanut allergy",
+          display_subtitle: "",
+          answer: "Yes, your partner Sam is allergic to peanuts.",
+        }),
+      }),
+      geminiPartsReply({
+        text: JSON.stringify({ candidates: [] }),
+      }),
+    );
+
+    const { ctx: followUpCtx, tasks: followUpTasks } = makeExecutionCtx();
+    const followUpRes = await captureAudio(
+      alice.deviceToken,
+      followUpCaptureId,
+      new Uint8Array([5, 4, 3, 2]),
+      followUpCtx,
+    );
+    expect(followUpRes.status).toBe(201);
+    const followUpBody = (await followUpRes.json()) as CaptureResponse;
+    await Promise.all(followUpTasks);
+
+    expect(followUpBody.outcome).toBe("answer");
+    expect(followUpBody.answer).toContain("Sam is allergic to peanuts");
+    const recallTurn = geminiRequests[requestsBeforeFollowUp + 1]!;
+    expect(JSON.stringify(recallTurn.body.contents)).toContain("Partner Sam is allergic to peanuts");
+    expect(JSON.stringify(recallTurn.body.contents)).toContain(`"semanticCandidateIds":["${extracted.memoryId}"]`);
+    expect(followUpBody.memory_recall_count).toBe(1);
+
+    // Replaying the original grounded capture does not re-extract or duplicate the memory
+    const requestsBeforeReplay = geminiRequests.length;
+    const replayRes = await captureAudio(
+      alice.deviceToken,
+      groundedCaptureId,
+      new Uint8Array([9, 8, 7, 6]),
+    );
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as CaptureResponse;
+    expect(replayBody.capture_id).toBe(body.capture_id);
+    expect(replayBody.search_used).toBe(true);
+    expect(geminiRequests).toHaveLength(requestsBeforeReplay);
+    expect(await listAssistantMemories(db, "alice", 10)).toHaveLength(1);
+  });
+
+  it("returns Memory saved for explicit remember alongside parsed.answer, records explicit source, and skips background extraction", async () => {
+    const alice = await seedUser("alice");
+    const captureId = "44444444-5555-4666-8777-888888888888";
+    geminiQueue.push(
+      geminiPartsReply({
+        functionCall: {
+          id: "fc-remember",
+          name: "remember",
+          args: { content: "Prefers oat milk lattes", core: false },
+        },
+      }),
+      geminiPartsReply({
+        text: JSON.stringify({
+          status: "ok",
+          transcript: "Remember I prefer oat milk lattes. Also, how many ounces are in a grande?",
+          display_summary: "16 ounces",
+          display_subtitle: "",
+          answer: "A grande is 16 ounces.",
+        }),
+      }),
+    );
+
+    const { ctx: capCtx, tasks: capTasks } = makeExecutionCtx();
+    const res = await captureAudio(alice.deviceToken, captureId, new Uint8Array([4, 3, 2, 1]), capCtx);
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as CaptureResponse;
+    await Promise.all(capTasks);
+
+    expect(body.outcome).toBe("completed");
+    expect(body.display_summary).toBe("Memory saved");
+    expect(body.answer).toBe("A grande is 16 ounces.");
+    expect(body.actions.map((a) => `${a.domain}:${a.op}`)).toEqual(["assistant-memory:create"]);
+
+    // Main loop ran exactly 2 Gemini turns; no background extraction call was made
+    expect(geminiRequests).toHaveLength(2);
+
+    const stored = await listAssistantMemories(db, "alice", 10);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      content: "Prefers oat milk lattes",
+      core: false,
+      source: "explicit",
+    });
+
+    // No bg-memory-extraction marker written
+    const marker = await db
+      .prepare(
+        "SELECT step_key FROM capture_journal_steps WHERE user_id = 'alice' AND client_capture_id = ? AND step_key = 'bg-memory-extraction'",
+      )
+      .bind(captureId)
+      .first<{ step_key: string }>();
+    expect(marker).toBeNull();
   });
 });
