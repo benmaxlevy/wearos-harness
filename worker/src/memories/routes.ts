@@ -7,7 +7,7 @@ import type { Memory } from "../types/memories";
 import { renderMemoriesList, renderMemoryDelete, renderMemoryForm } from "../ui/memoriesView";
 import { createMemory, deleteMemory, getMemory, listMemories, listMemoryTags, updateMemory } from "./repository";
 import { searchMemories } from "./search";
-import { processMemoryIndexWork } from "./indexing";
+import { publishOutbox } from "../outbox";
 
 type App = { Bindings: Env; Variables: AppVariables };
 const PAGE_SIZE = 20;
@@ -15,9 +15,9 @@ const base = "/setup/notes";
 export const memoryRoutes = new Hono<App>();
 memoryRoutes.use("*", async (c, next) => {
   await next();
-  if (c.req.method === "POST" && c.res.status === 303 && c.env.MEMORY_VECTORS) {
+  if (c.req.method === "POST" && c.res.status === 303) {
     // A scheduled retry remains available when no execution context exists.
-    try { c.executionCtx.waitUntil(processMemoryIndexWork(c.env, 4)); } catch { /* local app.request */ }
+    try { c.executionCtx.waitUntil(publishOutbox(c.env, { userId: c.get("userId"), jobTypes: ["notes.index"], limit: 4 }).catch(() => 0)); } catch { /* local app.request */ }
   }
 });
 const notices: Record<string, string> = {
@@ -34,6 +34,7 @@ async function authenticate(c: Context<App>) {
     if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
     return { response: c.req.method === "GET" ? c.redirect("/setup", 302) : renderErrorHtml(c, 401, "Sign in to manage notes.") } as const;
   }
+  c.set("userId", session.user_id);
   const nav = buildSessionNav(session, "memories");
   if (!nav.signedIn) throw new Error("Missing signed-in navigation");
   return { session, nav, db: c.env.DB } as const;

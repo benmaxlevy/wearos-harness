@@ -33,4 +33,26 @@ binding = "MEMORY_VECTORS"
 index_name = "wearos-harness-memories"
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
+
+[[queues.producers]]
+binding = "MEMORY_INDEX_QUEUE"
+queue = "wearos-memory-index"
+
+[[queues.producers]]
+binding = "MEMORY_EXTRACT_QUEUE"
+queue = "wearos-memory-extract"
+
+[[queues.consumers]]
+queue = "wearos-memory-index"
+max_batch_size = 5
+max_batch_timeout = 1
+max_concurrency = 2
+max_retries = 20
+
+[[queues.consumers]]
+queue = "wearos-memory-extract"
+max_batch_size = 1
+max_batch_timeout = 1
+max_concurrency = 2
+max_retries = 10

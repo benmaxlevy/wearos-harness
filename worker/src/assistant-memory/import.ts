@@ -1,3 +1,4 @@
+import { prepareOutboxInsert } from '../outbox';
 import { sha256Hex } from '../auth';
 import { primaryD1 } from '../db';
 import type { AssistantMemory, AssistantMemorySource } from '../types/assistant-memory';
@@ -466,12 +467,10 @@ export async function confirmMemoryImport(
            SELECT ?, ?, ? WHERE EXISTS (${claimClause})`,
         )
         .bind(userId, savedEntry.memoryId, row.content, ...claimArgs),
-      db
-        .prepare(
-          `INSERT INTO assistant_memory_index_work (user_id, memory_id, version, operation, next_attempt_at)
-           SELECT ?, ?, ?, 'upsert', ? WHERE EXISTS (${claimClause})`,
-        )
-        .bind(userId, savedEntry.memoryId, savedEntry.version, nowIso, ...claimArgs),
+      prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId, jobType: 'memory.index',
+        dedupeKey: JSON.stringify([savedEntry.memoryId, savedEntry.version, 'upsert']),
+        payload: { memoryId: savedEntry.memoryId, version: savedEntry.version, operation: 'upsert' }, now: Date.parse(nowIso),
+      }, `EXISTS (${claimClause})`, claimArgs),
     );
   });
 

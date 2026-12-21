@@ -10,22 +10,12 @@ import {
 } from "../src/integrations/journal";
 import type { Env } from "../src/types/env";
 import { runCaptureAgent } from "../src/agent";
-import { runBackgroundMemoryExtraction } from "../src/assistant-memory/background";
 import { McpApprovalRequired, McpExecutionError } from "../src/integrations/dispatcher";
 import { UpstreamError } from "../src/utils/http";
 import { createMockD1 } from "./helpers/mockD1";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
-vi.mock("../src/assistant-memory/background", () => ({
-  runBackgroundMemoryExtraction: vi.fn().mockResolvedValue({
-    outcome: "completed",
-    savedCount: 0,
-    skippedCount: 0,
-    ambiguousCount: 0,
-    errorCount: 0,
-    indexed: false,
-  }),
-}));
+const extractionCount = async () => (await db.prepare("SELECT count(*) AS n FROM outbox WHERE job_type='memory.extract'").first<{n:number}>())!.n;
 const id = "550e8400-e29b-41d4-a716-446655440000";
 const body = {
   transcript: "hello",
@@ -63,6 +53,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await db.batch([
+    db.prepare("DELETE FROM outbox"),
     db.prepare("DELETE FROM capture_journal_steps"),
     db.prepare("DELETE FROM capture_state"),
     db.prepare("DELETE FROM conversation_turns"),
@@ -91,14 +82,6 @@ beforeEach(async () => {
       display_summary: "s".repeat(90),
       display_subtitle: "t".repeat(60),
     });
-  vi.mocked(runBackgroundMemoryExtraction).mockReset().mockResolvedValue({
-    outcome: "completed",
-    savedCount: 0,
-    skippedCount: 0,
-    ambiguousCount: 0,
-    errorCount: 0,
-    indexed: false,
-  });
   Object.defineProperty(crypto.subtle, "timingSafeEqual", {
     configurable: true,
     value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]),
@@ -352,7 +335,7 @@ it("retries capture result storage when D1 response persistence fails", async ()
     get(target, prop) {
       if (prop === "prepare") {
         return (query: string) => {
-          if (fail && query.includes("SET response_json = ?")) {
+          if (fail && query.includes("response_json = ?")) {
             fail = false;
             throw new Error("storage secret");
           }
@@ -632,15 +615,11 @@ it("triggers background memory extraction only for eligible ok captures and neve
   // Eligible ok capture triggers extraction.
   const okId = "550e8400-e29b-41d4-a716-446655440500";
   expect((await sendWithCtx({ ...body, client_capture_id: okId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(1);
-  expect(runBackgroundMemoryExtraction).toHaveBeenLastCalledWith(
-    env,
-    expect.objectContaining({ userId: "alice", clientCaptureId: okId, transcript: "hello" }),
-  );
+  expect(await extractionCount()).toBe(1);
 
   // Replay from capture_state.response_json skips extraction.
   expect((await sendWithCtx({ ...body, client_capture_id: okId })).status).toBe(200);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(1);
+  expect(await extractionCount()).toBe(1);
 
   // Search-grounded ok capture triggers extraction, but its history replay skips extraction.
   const searchId = "550e8400-e29b-41d4-a716-446655440501";
@@ -656,18 +635,10 @@ it("triggers background memory extraction only for eligible ok captures and neve
     search_suggestions_html: "<div>suggest</div>",
   });
   expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(2);
-  expect(runBackgroundMemoryExtraction).toHaveBeenLastCalledWith(
-    env,
-    expect.objectContaining({
-      userId: "alice",
-      clientCaptureId: searchId,
-      transcript: "what is the weather in Tokyo?",
-    }),
-  );
+  expect(await extractionCount()).toBe(2);
   // Replay via priorResponse skips extraction.
   expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(200);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(2);
+  expect(await extractionCount()).toBe(2);
 
   // Non-assistant-memory actions still trigger extraction.
   const taskId = "550e8400-e29b-41d4-a716-446655440502";
@@ -679,7 +650,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
     display_subtitle: "",
   });
   expect((await sendWithCtx({ ...body, client_capture_id: taskId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(3);
+  expect(await extractionCount()).toBe(3);
 
   // Non-ok statuses, McpApprovalRequired, failures, whitespace transcript, and assistant-memory actions all skip.
   const skipCases: {
@@ -838,21 +809,13 @@ it("triggers background memory extraction only for eligible ok captures and neve
     tc.setup();
     const res = await sendWithCtx({ ...body, client_capture_id: tc.id });
     expect(res.status, tc.name).toBe(tc.expectedStatus);
-    expect(runBackgroundMemoryExtraction, tc.name).toHaveBeenCalledTimes(3);
+    expect(await extractionCount()).toBe(3);
   }
 
   // Background extraction failure never fails the capture response.
   const failBgId = "550e8400-e29b-41d4-a716-446655440520";
-  vi.mocked(runBackgroundMemoryExtraction).mockResolvedValueOnce({
-    outcome: "failed",
-    savedCount: 0,
-    skippedCount: 0,
-    ambiguousCount: 0,
-    errorCount: 1,
-    indexed: false,
-  });
   expect((await sendWithCtx({ ...body, client_capture_id: failBgId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(4);
+  expect(await extractionCount()).toBe(4);
 
   // Replay short-circuit via saved.response_json returned from claimCaptureState skips extraction.
   const savedReplayId = "550e8400-e29b-41d4-a716-446655440521";
@@ -933,7 +896,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
     const savedReplay = await sendWithCtx({ ...body, client_capture_id: savedReplayId });
     expect(savedReplay.status).toBe(200);
     expect(await savedReplay.json()).toEqual(savedPayload);
-    expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(4);
+    expect(await extractionCount()).toBe(4);
   } finally {
     env.DB = originalDb;
   }
@@ -951,7 +914,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
     answer: "Root answer",
   });
   expect((await sendWithCtx({ ...body, client_capture_id: rootDelId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(5);
+  expect(await extractionCount()).toBe(5);
 
   vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
     await deleteConversation(db, "alice", rootDelId, new Date().toISOString());
@@ -972,7 +935,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
   });
   expect(deleted404.status).toBe(404);
   expect(await deleted404.json()).toMatchObject({ error: "context_not_found" });
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(5);
+  expect(await extractionCount()).toBe(5);
 
   // Follow-up with mcp_actions whose conversation was deleted mid-flight sets threadDeleted and skips extraction.
   const rootDelActionId = "550e8400-e29b-41d4-a716-446655440533";
@@ -985,7 +948,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
     answer: "Root answer 2",
   });
   expect((await sendWithCtx({ ...body, client_capture_id: rootDelActionId })).status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(6);
+  expect(await extractionCount()).toBe(6);
 
   vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
     await deleteConversation(db, "alice", rootDelActionId, new Date().toISOString());
@@ -1017,5 +980,13 @@ it("triggers background memory extraction only for eligible ok captures and neve
     transcript: "Follow up with action after delete",
   });
   expect(deletedWithAction.status).toBe(201);
-  expect(runBackgroundMemoryExtraction).toHaveBeenCalledTimes(6);
+  expect(await extractionCount()).toBe(6);
+});
+
+it('replays an expired state-only capture while its extraction job remains resumable', async () => {
+  expect((await post()).status).toBe(201);
+  await db.prepare("UPDATE capture_state SET expires_at='2000' WHERE user_id='alice' AND client_capture_id=?").bind(id).run();
+  expect((await post()).status).toBe(200);
+  expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+  expect(await extractionCount()).toBe(1);
 });

@@ -48,6 +48,7 @@ describe('durable outbox', () => {
     expect(await redriveOutboxJob(env,'u','delete',100)).toBe(true);
     expect((await getOutboxJob(db,'delete'))?.status).toBe('pending');
     expect(await pruneOutbox(db, 31*24*60*60_000)).toBeGreaterThanOrEqual(1);
+    expect(await getOutboxJob(db,'j')).toMatchObject({status:'completed',payload_json:'{}',dedupe_key:'key'});
     expect((await getOutboxJob(db,'extract'))?.payload_json).toBe('{}');
     expect(await redriveOutboxJob(env,'u','extract',31*24*60*60_000)).toBe(false);
   });

@@ -106,5 +106,9 @@ export async function pruneOutbox(db: D1Database, now = Date.now(), limit = 100)
     db.prepare(`UPDATE capture_state SET extraction_transcript=NULL WHERE EXISTS (SELECT 1 FROM outbox WHERE job_id IN (SELECT job_id FROM outbox WHERE job_type='memory.extract' AND status IN ('completed','cancelled','failed') AND updated_at<=? AND (payload_json!='{}' OR checkpoint_json IS NOT NULL) ORDER BY updated_at LIMIT ?) AND outbox.user_id=capture_state.user_id AND json_extract(outbox.payload_json,'$.captureId')=capture_state.client_capture_id)`).bind(cutoff,bounded),
     db.prepare(`UPDATE outbox SET payload_json='{}',checkpoint_json=NULL WHERE job_id IN (SELECT job_id FROM outbox WHERE job_type='memory.extract' AND status IN ('completed','cancelled','failed') AND updated_at<=? AND (payload_json!='{}' OR checkpoint_json IS NOT NULL) ORDER BY updated_at LIMIT ?)`).bind(cutoff,bounded)
   ]);
-  return results[2]?.meta.changes ?? 0;
+  const indexResults = await db.prepare(`UPDATE outbox SET payload_json='{}',checkpoint_json=NULL
+    WHERE job_id IN (SELECT job_id FROM outbox WHERE job_type IN ('notes.index','memory.index')
+      AND status IN ('completed','cancelled') AND updated_at<=? AND payload_json!='{}'
+      ORDER BY updated_at LIMIT ?)`).bind(cutoff,bounded).run();
+  return (results[2]?.meta.changes ?? 0) + (indexResults.meta.changes ?? 0);
 }

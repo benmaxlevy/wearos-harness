@@ -8,7 +8,7 @@ import {
   loadMemoryImport,
 } from '../src/assistant-memory/import';
 import { MemoryImportError } from '../src/assistant-memory/importRules';
-import { processAssistantMemoryIndexWork } from '../src/assistant-memory/indexing';
+import { publishOutbox } from '../src/outbox';
 import {
   CAPACITY_SCRIPT,
   COPY_SCRIPT,
@@ -26,9 +26,7 @@ vi.mock('../src/assistant-memory/import', () => ({
   confirmMemoryImport: vi.fn(),
 }));
 
-vi.mock('../src/assistant-memory/indexing', () => ({
-  processAssistantMemoryIndexWork: vi.fn(async () => {}),
-}));
+vi.mock('../src/outbox', async (original) => ({ ...(await original<typeof import('../src/outbox')>()), publishOutbox: vi.fn(async () => 0) }));
 
 const EXPECTED_TICKET_PROMPT =
   'List the durable information you remember about me from saved memories and prior conversations. Include personal details, preferences, recurring goals, relationships, work and tools, and instructions about how I like you to respond. Give one fact per line, with a date if known, in one plain-text code block. Preserve specifics, distinguish uncertain information, and omit passwords, secrets and irrelevant chat history. Tell me if your list is incomplete.';
@@ -311,7 +309,7 @@ describe('memory import dashboard', () => {
     expect(crash.status).toBe(503);
     expect(await crash.text()).not.toContain('SQLITE_SECRET_CRASH');
 
-    // Success with MEMORY_VECTORS bound triggers waitUntil(processAssistantMemoryIndexWork(env, 20))
+    // Success with MEMORY_VECTORS bound triggers waitUntil(publishOutbox(env, { limit: 20 }))
     const { ctx, tasks } = makeExecutionCtx();
     const envWithVectors: Env = { ...env, MEMORY_VECTORS: {} as Vectorize };
     const savedOne = await req('/setup/memory/import/review-1', {
@@ -323,10 +321,10 @@ describe('memory import dashboard', () => {
     expect(await savedOne.text()).toContain('1 fact saved.');
     expect(tasks).toHaveLength(1);
     await Promise.all(tasks);
-    expect(processAssistantMemoryIndexWork).toHaveBeenCalledWith(envWithVectors, 20);
+    expect(publishOutbox).toHaveBeenCalledWith(envWithVectors, { userId: expect.any(String), jobTypes: ["memory.index"], limit: 20 });
 
     // Zero saved does NOT schedule index work and uses plural "0 facts saved."
-    vi.mocked(processAssistantMemoryIndexWork).mockClear();
+    vi.mocked(publishOutbox).mockClear();
     const { ctx: ctx2, tasks: tasks2 } = makeExecutionCtx();
     const savedZero = await req('/setup/memory/import/review-1', {
       fields: { csrf_token: 'csrf-alice', content_0: '', discard_0: '1' },
@@ -336,7 +334,7 @@ describe('memory import dashboard', () => {
     expect(savedZero.status).toBe(200);
     expect(await savedZero.text()).toContain('0 facts saved.');
     expect(tasks2).toHaveLength(0);
-    expect(processAssistantMemoryIndexWork).not.toHaveBeenCalled();
+    expect(publishOutbox).not.toHaveBeenCalled();
 
     // GET after confirmation renders completion view
     vi.mocked(loadMemoryImport).mockResolvedValueOnce({

@@ -23,7 +23,7 @@ describe('memory storage with D1', () => {
       .toMatchObject({version:1,changed:false,replayed:false});
     expect(await updateMemory(db,"one","id",1,{title:input.title},unchanged))
       .toMatchObject({version:1,changed:false,replayed:true});
-    expect((await db.prepare("SELECT * FROM memory_index_work WHERE user_id=?").bind("one").all()).results).toHaveLength(1);
+    expect((await db.prepare("SELECT * FROM outbox WHERE job_type='notes.index' AND user_id=?").bind("one").all()).results).toHaveLength(1);
     const edit={clientCaptureId:'capture',stepKey:'edit',fingerprint:'edit-fingerprint'};
     await updateMemory(db,'one','id',1,{title:'New title'},edit);
     await expect(updateMemory(db,'one','id',1,{title:'Stale'}, {...edit,stepKey:'stale'})).rejects.toThrow();
@@ -35,7 +35,7 @@ describe('memory storage with D1', () => {
     await expect(updateMemory(db,'one','id',1,{title:'New title'},{...edit,fingerprint:'different'})).rejects.toThrow();
     await expect(createMemory(db,'one','id',input,{...identity,stepKey:'new-create'})).rejects.toThrow();
     expect(await searchMemoryKeywords(db,'one','flower')).toHaveLength(0);
-    expect((await db.prepare('SELECT * FROM memory_index_work WHERE user_id=?').bind('one').all()).results).toHaveLength(3);
+    expect((await db.prepare("SELECT * FROM outbox WHERE job_type='notes.index' AND user_id=?").bind('one').all()).results).toHaveLength(3);
   });
   it('replays a legacy mutation through the Notes alias and rejects changed arguments', async () => {
     const env = { DB: db } as Env;

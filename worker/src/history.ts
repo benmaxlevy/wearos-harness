@@ -1,5 +1,6 @@
 import type { CaptureAction } from './types/capture';
 import { primaryD1 } from './db';
+import { prepareOutboxInsert } from './outbox';
 import type { ConversationRow, TurnRow, HistoryTurn, SaveTurn } from './types/history';
 function historyTurn(r: TurnRow & { response_json?: string | null }): HistoryTurn {
   let response: Record<string, unknown> = {};
@@ -70,6 +71,8 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
     input.userId, input.clientCaptureId, id, input.userId,
   ));
   statements.push(db.prepare(`UPDATE conversations SET updated_at=MAX(updated_at,?) WHERE conversation_id=? AND user_id=? AND deleted_at IS NULL AND EXISTS(SELECT 1 FROM conversation_turns WHERE user_id=? AND client_capture_id=? AND conversation_id=?)`).bind(input.createdAt,id,input.userId,input.userId,input.clientCaptureId,id));
+  if (input.searchBlockJson) statements.push(db.prepare(`UPDATE capture_state SET search_nonreplayable=1, search_block_json=? WHERE user_id=? AND client_capture_id=?`).bind(input.searchBlockJson,input.userId,input.clientCaptureId));
+  if (input.extract) statements.push(prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId: input.userId, jobType: 'memory.extract', dedupeKey: input.clientCaptureId, payload: { captureId: input.clientCaptureId, threadId: id }, now: Date.now() }, `EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`, [input.userId, input.clientCaptureId]));
   await db.batch(statements);
   return (await resolve(db,input.userId,input.clientCaptureId))?.conversation_id ?? null;
 }
@@ -85,10 +88,13 @@ export async function getConversation(db: D1Database, userId: string, id: string
 export async function deleteConversation(db: D1Database, userId: string, id: string, nowIso: string) {
   const result = await db.batch([
     db.prepare(`INSERT OR IGNORE INTO deleted_conversation_captures(user_id,client_capture_id) SELECT user_id,client_capture_id FROM conversation_turns WHERE user_id=? AND conversation_id=?`).bind(userId,id),
+    db.prepare(`UPDATE outbox SET status='cancelled',checkpoint_json=NULL,payload_json='{}',lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE user_id=? AND job_type='memory.extract' AND dedupe_key IN (SELECT client_capture_id FROM conversation_turns WHERE user_id=? AND conversation_id=?) AND status NOT IN ('completed','cancelled')`).bind(Date.now(),userId,userId,id),
+    db.prepare(`UPDATE capture_state SET extraction_transcript=NULL WHERE user_id=? AND client_capture_id IN (SELECT client_capture_id FROM conversation_turns WHERE user_id=? AND conversation_id=?)`).bind(userId,userId,id),
+    db.prepare(`DELETE FROM assistant_memory_plans WHERE user_id=? AND step_key GLOB 'bg-memory-[0-9]*' AND client_capture_id IN (SELECT client_capture_id FROM conversation_turns WHERE user_id=? AND conversation_id=?)`).bind(userId,userId,id),
     db.prepare(`UPDATE conversations SET deleted_at=?, title='' WHERE user_id=? AND conversation_id=? AND deleted_at IS NULL`).bind(nowIso,userId,id),
     db.prepare(`DELETE FROM conversation_turns WHERE user_id=? AND conversation_id=? AND EXISTS(SELECT 1 FROM conversations WHERE user_id=? AND conversation_id=? AND deleted_at IS NOT NULL)`).bind(userId,id,userId,id),
   ]);
-  return (result[1]?.meta.changes ?? 0)>0;
+  return (result[4]?.meta.changes ?? 0)>0;
 }
 export async function getHistoryContext(db: D1Database, userId: string, previousId: string, limit=10) {
   const row = await primaryD1(db).prepare(`SELECT c.conversation_id,t.created_at FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL`).bind(userId,previousId).first<{conversation_id:string;created_at:string}>();

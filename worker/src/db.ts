@@ -405,8 +405,8 @@ export async function claimCaptureState(
   },
 ): Promise<{ row: CaptureStateRow; claimed: boolean }> {
   await db.batch([
-    db.prepare("DELETE FROM capture_journal_steps WHERE expires_at <= ?").bind(input.nowIso),
-    db.prepare("DELETE FROM capture_state WHERE expires_at <= ?").bind(input.nowIso),
+    db.prepare("DELETE FROM capture_journal_steps WHERE expires_at <= ? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_journal_steps.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_journal_steps.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))").bind(input.nowIso),
+    db.prepare("DELETE FROM capture_state WHERE expires_at <= ? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_state.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_state.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))").bind(input.nowIso),
     db
       .prepare(
         `INSERT INTO capture_state (
@@ -471,7 +471,7 @@ export async function getCaptureState(
   return primaryD1(db)
     .prepare(
       `SELECT * FROM capture_state
-       WHERE user_id = ? AND client_capture_id = ? AND expires_at > ?`,
+       WHERE user_id = ? AND client_capture_id = ? AND (expires_at > ? OR EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_state.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_state.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}'))))`,
     )
     .bind(userId, clientCaptureId, nowIso)
     .first<CaptureStateRow>();
@@ -521,27 +521,38 @@ export async function saveCaptureResponse(
   input: {
     userId: string;
     clientCaptureId: string;
-    responseJson: string;
-    responseStatus: number;
+    responseJson: string | null;
+    responseStatus: number | null;
     expiresAt: string;
+    extractionTranscript?: string;
+    searchBlockJson?: string;
   },
 ): Promise<void> {
-  await db
+  const statement = db
     .prepare(
       `UPDATE capture_state
-       SET response_json = ?,
+       SET extraction_transcript = COALESCE(?, extraction_transcript),
+           search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
+           search_block_json = COALESCE(?, search_block_json),
+           response_json = ?,
            response_status = ?,
            expires_at = MAX(expires_at, ?)
        WHERE user_id = ? AND client_capture_id = ?`,
     )
     .bind(
+      input.extractionTranscript ?? null,
+      input.searchBlockJson ?? null,
+      input.searchBlockJson ?? null,
       input.responseJson,
       input.responseStatus,
       input.expiresAt,
       input.userId,
       input.clientCaptureId,
     )
-    .run();
+    ;
+  if (!input.extractionTranscript) { await statement.run(); return; }
+  const { prepareOutboxInsert } = await import('./outbox');
+  await db.batch([statement, prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId: input.userId, jobType: 'memory.extract', dedupeKey: input.clientCaptureId, payload: { captureId: input.clientCaptureId }, now: Date.now() }, `EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`, [input.userId, input.clientCaptureId, input.userId, input.clientCaptureId])]);
 }
 
 /** Reads an unexpired capture journal step memo from primary D1. */
@@ -555,7 +566,7 @@ export async function getCaptureJournalStep<T>(
   const row = await primaryD1(db)
     .prepare(
       `SELECT value_json FROM capture_journal_steps
-       WHERE user_id = ? AND client_capture_id = ? AND step_key = ? AND expires_at > ?`,
+       WHERE user_id = ? AND client_capture_id = ? AND step_key = ? AND (expires_at > ? OR EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_journal_steps.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_journal_steps.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}'))))`,
     )
     .bind(userId, clientCaptureId, stepKey, nowIso)
     .first<{ value_json: string }>();

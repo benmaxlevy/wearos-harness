@@ -127,7 +127,7 @@ describe('memory import', () => {
     expect(searchResult.memories[0]!.source).toBe('import');
 
     const work = await db
-      .prepare('SELECT * FROM assistant_memory_index_work WHERE user_id = ? AND memory_id = ?')
+      .prepare("SELECT * FROM outbox WHERE job_type='memory.index' AND user_id = ? AND json_extract(payload_json,'$.memoryId') = ?")
       .bind('one', result.saved[0]!.memoryId)
       .all();
     expect(work.results).toHaveLength(1);
@@ -172,7 +172,7 @@ describe('memory import', () => {
 
     const work = await db
       .prepare(
-        "SELECT memory_id, version, operation FROM assistant_memory_index_work WHERE user_id = 'one' AND memory_id = 'mem-tea' ORDER BY version",
+        "SELECT json_extract(payload_json,'$.memoryId') AS memory_id, json_extract(payload_json,'$.version') AS version, json_extract(payload_json,'$.operation') AS operation FROM outbox WHERE job_type='memory.index' AND user_id = 'one' AND json_extract(payload_json,'$.memoryId') = 'mem-tea' ORDER BY version",
       )
       .all<{ memory_id: string; version: number; operation: string }>();
     expect(work.results.at(-1)).toEqual({ memory_id: 'mem-tea', version: 2, operation: 'upsert' });
