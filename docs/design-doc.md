@@ -66,13 +66,13 @@ Decouple voice capture from AI reasoning and remote tool execution:
 | `GEMINI_SEARCH_ENABLED` | `wrangler.toml` `[vars]` | Defaults to `"false"`. Only exact string `"true"` enables experimental Google Search grounding. |
 | `GOOGLE_SIGNIN_REDIRECT_URI` | `wrangler.toml` `[vars]` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
 | `ENROLLMENT_MODE` | `wrangler.toml` `[vars]` | Template sets `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
-| `ALLOWED_GOOGLE_SUBS` | `wrangler.toml` `[vars]` | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
+| `ALLOWED_GOOGLE_SUBS` | `.dev.vars` / Worker secret (`[secrets].required`) | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
 | `MCP_OAUTH_REDIRECT_URI` | Optional env var (`env.ts`) | Overrides the default integration OAuth callback `<origin>/setup/integrations/oauth/callback`. |
 | `MCP_OAUTH_CLIENT_METADATA_URL` | Optional env var (`env.ts`) | Overrides the default CIMD URL `<origin>/oauth/client-metadata.json`. |
-| `GEMINI_API_KEY` | `.dev.vars` / Worker secret | Gemini API key. |
-| `GOOGLE_CLIENT_ID` | `.dev.vars` / Worker secret | Google OAuth 2.0 Web Client ID for **OIDC sign-in only** (separate from per-user MCP OAuth profiles). |
-| `GOOGLE_CLIENT_SECRET` | `.dev.vars` / Worker secret | Google OAuth 2.0 Web Client Secret for **OIDC sign-in only**. |
-| `INTEGRATION_ENCRYPTION_KEY` | `.dev.vars` / Worker secret | 32-byte base64 or base64url AES-256-GCM key used as version `"v1"` (also accepts `version:base64`). |
+| `GEMINI_API_KEY` | `.dev.vars` / Worker secret (`[secrets].required`) | Gemini API key. |
+| `GOOGLE_CLIENT_ID` | `.dev.vars` / Worker secret (`[secrets].required`) | Google OAuth 2.0 Web Client ID for **OIDC sign-in only** (separate from per-user MCP OAuth profiles). |
+| `GOOGLE_CLIENT_SECRET` | `.dev.vars` / Worker secret (`[secrets].required`) | Google OAuth 2.0 Web Client Secret for **OIDC sign-in only**. |
+| `INTEGRATION_ENCRYPTION_KEY` | `.dev.vars` / Worker secret (`[secrets].required`) | 32-byte base64 or base64url AES-256-GCM key used as version `"v1"` (also accepts `version:base64`). |
 | `INTEGRATION_ENCRYPTION_KEYS` | Optional `.dev.vars` / secret | Comma-separated `version:base64` rotation keyring. The last entry is active for new encryptions and takes precedence over `INTEGRATION_ENCRYPTION_KEY` (earlier versions remain readable for decryption). |
 
 Removed legacy variables/secrets (no longer read anywhere): `KEEP_BRIDGE_URL`, `KEEP_BRIDGE_TOKEN`, `DEFAULT_TASKS_LIST`, `DEFAULT_CALENDAR_ID`, `GOOGLE_CONNECT_REDIRECT_URI`, `AUTH_SETUP_SECRET`.

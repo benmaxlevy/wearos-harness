@@ -20,17 +20,19 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
 1. Copy [`worker/.dev.vars.example`](worker/.dev.vars.example) to `worker/.dev.vars` (never commit `.dev.vars`) and fill in:
    - `GEMINI_API_KEY`: Gemini API key.
    - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`: Google OAuth 2.0 Web Client used **only for Google OpenID Connect sign-in** (`/setup/signin` → `/setup/callback`). Per-user Google Tasks/Calendar MCP grants are configured separately inside `/setup/integrations`.
+   - `ALLOWED_GOOGLE_SUBS`: Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"` (leave empty for local `"open"` development; set to `"<OWNER_GOOGLE_SUB>"` for a private owner-only deployment).
    - `INTEGRATION_ENCRYPTION_KEY`: Base64/base64url-encoded 32-byte AES-256-GCM key used (as version `v1`) to encrypt saved MCP tokens, OAuth grants, OAuth profiles, and PKCE verifiers in D1.
      - Generate one locally with `openssl rand -base64 32` (or `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`).
-     - Optional rotation keyring: `INTEGRATION_ENCRYPTION_KEYS="v1:<old>,v2:<new>"` (the last entry is active for new encryptions while older versions remain readable until re-encrypted).
-2. Review [`worker/wrangler.toml`](worker/wrangler.toml) (`[vars]`):
+     - Optional rotation keyring: `INTEGRATION_ENCRYPTION_KEYS="v1:<old>,v2:<new>"` (the last entry is active for new encryptions while older versions remain readable until re-encrypted). When `[secrets].required` is configured in `worker/wrangler.toml`, `wrangler dev` ignores unlisted `.dev.vars` keys, so temporarily add `INTEGRATION_ENCRYPTION_KEYS` there if testing rotation locally.
+2. Review [`worker/wrangler.toml`](worker/wrangler.toml) (`[vars]` and `[secrets]`):
    - `GEMINI_MODEL = "gemini-3.5-flash-lite"`
    - `GEMINI_SEARCH_ENABLED = "false"` (leave disabled until isolated grounded search-suggestion rendering is addressed)
    - `GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"`
-   - `ENROLLMENT_MODE = "open"` in the template; set `ENROLLMENT_MODE = "restricted"` and `ALLOWED_GOOGLE_SUBS = "<OWNER_GOOGLE_SUB>"` for a private owner-only deployment.
+   - `ENROLLMENT_MODE = "open"` in the template; set `ENROLLMENT_MODE = "restricted"` (along with `ALLOWED_GOOGLE_SUBS` as a secret) for a private owner-only deployment.
    - Optional overrides (supported in `worker/src/types/env.ts`, unset by default): `MCP_OAUTH_REDIRECT_URI` (defaults to `<origin>/setup/integrations/oauth/callback`) and `MCP_OAUTH_CLIENT_METADATA_URL` (defaults to `<origin>/oauth/client-metadata.json`).
+   - `[secrets].required` lists `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INTEGRATION_ENCRYPTION_KEY`, and `ALLOWED_GOOGLE_SUBS`.
 3. In Google Cloud Console for the **sign-in** OAuth client, register `http://localhost:8787/setup/callback` (and `https://<worker-domain>/setup/callback` for production). No deployment-wide Tasks/Calendar scopes are required on this sign-in client.
-4. For production deployments, store secrets via `wrangler secret put GEMINI_API_KEY`, `wrangler secret put GOOGLE_CLIENT_ID`, `wrangler secret put GOOGLE_CLIENT_SECRET`, and `wrangler secret put INTEGRATION_ENCRYPTION_KEY` (or `INTEGRATION_ENCRYPTION_KEYS`).
+4. For production deployments, store secrets via `wrangler secret put GEMINI_API_KEY`, `wrangler secret put GOOGLE_CLIENT_ID`, `wrangler secret put GOOGLE_CLIENT_SECRET`, `wrangler secret put INTEGRATION_ENCRYPTION_KEY` (and `INTEGRATION_ENCRYPTION_KEYS` during rotation), and `wrangler secret put ALLOWED_GOOGLE_SUBS`.
 
 ### 2. Apply D1 Migrations & Start the Local Worker
 
