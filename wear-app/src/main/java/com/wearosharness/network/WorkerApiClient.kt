@@ -38,6 +38,7 @@ data class CaptureResponseDto(
     val answer: String? = null,
     val searchUsed: Boolean = false,
     val searchSourceCount: Int? = null,
+    val memoryRecallCount: Int? = null,
     val conversationId: String? = null,
     val mcpActions: List<McpActionDto> = emptyList(),
     val outcome: String? = null,
@@ -60,7 +61,7 @@ data class McpActionDto(
 )
 
 data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
-data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null)
+data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null)
 data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
 sealed interface HistoryResult<out T> {
     data class Success<T>(val value: T) : HistoryResult<T>
@@ -201,7 +202,7 @@ class WorkerApiClient(
                     if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
                     parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn),
                     parseMcpActions(turn.optJSONArray("mcp_actions")), optionalString(turn, "capture_id"), optionalString(turn, "error"),
-                    optionalString(turn, "outcome"), optionalInt(turn, "confirmed_action_count"))
+                    optionalString(turn, "outcome"), optionalInt(turn, "confirmed_action_count"), positiveCount(turn, "memory_recall_count"))
             })
         }
     }
@@ -486,10 +487,15 @@ class WorkerApiClient(
         )
     }
 
+    private fun positiveCount(json: JSONObject, key: String): Int? = when (val value = json.opt(key)) {
+        is Int -> value.takeIf { it > 0 }
+        is Long -> value.takeIf { it > 0L && it <= Int.MAX_VALUE }?.toInt()
+        else -> null
+    }
+
     private fun sourceCount(json: JSONObject): Int? {
         if (!json.optBoolean("search_used", false)) return null
-        val value = json.opt("search_source_count")
-        return (value as? Int)?.takeIf { it > 0 }
+        return positiveCount(json, "search_source_count")
     }
 
     private fun parseCaptureSuccess(json: JSONObject?, fallbackClientCaptureId: String): CaptureApiOutcome {
@@ -514,6 +520,7 @@ class WorkerApiClient(
             answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
             searchUsed = json.optBoolean("search_used", false),
             searchSourceCount = sourceCount(json),
+            memoryRecallCount = positiveCount(json, "memory_recall_count"),
             conversationId = optionalString(json, "conversation_id"),
             mcpActions = parseMcpActions(json.optJSONArray("mcp_actions")),
             outcome = optionalString(json, "outcome"),
