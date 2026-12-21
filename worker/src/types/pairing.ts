@@ -26,6 +26,7 @@ export type DeviceRow = {
 };
 
 export type DeviceAuthRow = {
+  id: string;
   user_id: string;
   revoked_at: string | null;
 };

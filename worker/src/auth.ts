@@ -23,6 +23,7 @@ export const requireWatchAuth: MiddlewareHandler<App> = async (c, next) => {
   const device = await getDeviceAuthByTokenHash(c.env.DB, tokenHash);
   if (!device || device.revoked_at !== null || !device.user_id) return unauthorized(c);
   c.set("userId", device.user_id);
+  c.set("deviceId", device.id);
   await next();
 };
 export async function getHealthStatus(_env: Env): Promise<HealthResponse> {

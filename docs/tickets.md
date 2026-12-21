@@ -1594,12 +1594,13 @@ Notify opted-in watches when automatic background extraction creates at least on
 
 ### `WKR-061` — Authenticated Watch Push Registration
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-060`
 - **Files:** `worker/migrations/0016_push_devices.sql` (new), `worker/src/push/devices.ts` (new), `worker/src/types/push.ts` (new), `worker/src/index.ts`, `worker/src/auth.ts`, `worker/src/db.ts`, `worker/src/setup.ts`, `worker/src/pairing.ts`, `worker/test/push-devices.test.ts` (new), `worker/test/e2e/migrationRollout.e2e.test.ts`.
 - Add authenticated watch endpoints (`PUT /v1/device/push-token` and `DELETE /v1/device/push-token`) to upsert a per-installation FCM registration and revoke it on opt-out, logout, or unpair. Bind registrations to the authenticated user and active watch credential; never trust a supplied user ID. Return an opaque registration generation for client-side fencing. Keep the generation stable on identical registrations and rotate it on token/identity changes or re-enablement. Handle token rotation idempotently and prevent a token reassigned to another installation or user from continuing to receive the former user's notifications. Fence in-flight sends against registration version/revocation where possible. Integrate existing credential revocation and account deletion paths; validate and bound inputs, never log tokens, and return sanitized errors.
 - Define bounded retention and deletion behavior for registrations. Register only opted-in devices.
 - **Acceptance:** Tests cover initial registration, replay, rotation, opt-out, credential revocation, cross-user access, token reassignment, and clean/incremental migrations. Token and memory content never appear in logs or unauthenticated responses.
+- **Verification:** Registration lifecycle, generation fencing, reassignment, revocation race and bounded retention tests passed. Typecheck and full mocked suite passed (38 files / 302 tests), with focused re-verification after final cleanup changes. Clean and seeded incremental SQLite migration checks passed.
 
 ### `WKR-062` — FCM Transport
 

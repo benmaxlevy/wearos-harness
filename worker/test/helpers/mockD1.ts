@@ -7,12 +7,15 @@ const MIGRATION_STATEMENTS = readdirSync(MIGRATIONS_DIR)
   .sort()
   .map((name) =>
     readFileSync(new URL(name, MIGRATIONS_DIR), "utf8")
+      .replace(/(CREATE TRIGGER[\s\S]*?BEGIN[\s\S]*?);([\s\S]*?END);/gi, "$1__TRIGGER_SEMICOLON__$2;")
       .split(";")
+      .map((stmt) => stmt.replaceAll("__TRIGGER_SEMICOLON__", ";"))
       .map((stmt) => stmt.trim())
       .filter(Boolean),
   );
 
 const RESET_TABLES = [
+  "push_devices",
   "outbox",
   "assistant_memory_imports",
   "assistant_memory_target_evidence",

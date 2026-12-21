@@ -20,6 +20,7 @@ export type Env = {
 };
 export type AppVariables = {
   userId: string;
+  deviceId: string;
   sessionId?: string;
   sessionUserId?: string;
 };

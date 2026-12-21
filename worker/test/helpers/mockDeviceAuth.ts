@@ -6,7 +6,7 @@ export function mockDeviceAuth() {
   const db = {
     batch: async () => [],
     prepare(query: string) {
-      if (query !== "SELECT user_id, revoked_at FROM devices WHERE token_hash = ?") {
+      if (query !== "SELECT id, user_id, revoked_at FROM devices WHERE token_hash = ?") {
         if (/conversation_turns|deleted_conversation_captures/.test(query)) {
           return { bind: () => ({ first: async () => null }) };
         }
@@ -28,7 +28,7 @@ export function mockDeviceAuth() {
     db,
     async add(token: string, userId: string, revoked = false) {
       devices.set(await sha256Hex(token), {
-        user_id: userId,
+        id: "test-device", user_id: userId,
         revoked_at: revoked ? new Date().toISOString() : null,
       });
       return token;

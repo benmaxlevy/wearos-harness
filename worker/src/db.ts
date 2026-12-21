@@ -360,7 +360,7 @@ export async function getDeviceAuthByTokenHash(
   tokenHash: string,
 ): Promise<DeviceAuthRow | null> {
   return primaryD1(db)
-    .prepare("SELECT user_id, revoked_at FROM devices WHERE token_hash = ?")
+    .prepare("SELECT id, user_id, revoked_at FROM devices WHERE token_hash = ?")
     .bind(tokenHash)
     .first<DeviceAuthRow>();
 }

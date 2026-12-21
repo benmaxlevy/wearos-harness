@@ -1,3 +1,4 @@
+import { prunePushDevices, pushDeviceRoutes } from "./push/devices";
 import { assistantMemoryRoutes } from "./assistant-memory/routes";
 import { processExtractionOutboxJob } from "./assistant-memory/background";
 import { processTargetIndexJob as processAssistantIndexJob } from "./assistant-memory/indexing";
@@ -291,6 +292,7 @@ app.post("/setup/devices/link", handleSetupLinkDevice);
 app.post("/setup/devices/:deviceId/remove", handleSetupRemoveDevice);
 app.post("/setup/logout", handleSetupLogout);
 app.use("/v1/*", requireWatchAuth);
+app.route("/v1", pushDeviceRoutes);
 app.route("/v1", historyRoutes);
 app.post("/v1/capture", async (c) => {
   const invalid = () =>
@@ -698,6 +700,7 @@ export default {
       await reconcileLegacyIndexWork(env.DB);
       await publishOutbox(env);
       await pruneOutbox(env.DB);
+      await prunePushDevices(env.DB).catch(() => console.error("[push] Registration cleanup failed"));
     })());
   },
   queue(batch: MessageBatch<unknown>, env: Env) {
