@@ -13,6 +13,7 @@ import { runCaptureAgent } from "../src/agent";
 import { McpApprovalRequired, McpExecutionError } from "../src/integrations/dispatcher";
 import { UpstreamError } from "../src/utils/http";
 import { createMockD1 } from "./helpers/mockD1";
+import { installTimingSafeEqualShim } from "./helpers/timingSafeEqual";
 
 vi.mock("../src/agent", () => ({ runCaptureAgent: vi.fn() }));
 const extractionCount = async () => (await db.prepare("SELECT count(*) AS n FROM outbox WHERE job_type='memory.extract'").first<{n:number}>())!.n;
@@ -26,10 +27,7 @@ const body = {
 let db: D1Database;
 let dispose: () => Promise<void>;
 let env: Env;
-const original = Object.getOwnPropertyDescriptor(
-  crypto.subtle,
-  "timingSafeEqual",
-);
+let restoreTimingSafeEqual: (() => void) | undefined;
 const post = (payload: unknown = body, headers: Record<string, string> = {}) =>
   app.request(
     "/v1/capture",
@@ -82,15 +80,11 @@ beforeEach(async () => {
       display_summary: "s".repeat(90),
       display_subtitle: "t".repeat(60),
     });
-  Object.defineProperty(crypto.subtle, "timingSafeEqual", {
-    configurable: true,
-    value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]),
-  });
+  restoreTimingSafeEqual = installTimingSafeEqualShim();
 });
 afterEach(() => {
-  if (original)
-    Object.defineProperty(crypto.subtle, "timingSafeEqual", original);
-  else Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  restoreTimingSafeEqual?.();
+  restoreTimingSafeEqual = undefined;
   vi.restoreAllMocks();
 });
 it("rejects removed administrative and undo routes and unknown credentials", async () => {

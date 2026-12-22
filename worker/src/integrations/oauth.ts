@@ -370,46 +370,25 @@ export async function validateAndApplyOAuthOverrides(input: {
   const issuer = normalizedOverrideIssuer ?? normalizedDiscoveredIssuer ?? normalizedExistingIssuer!;
   const issuerUrl = await validateHttpsEndpoint(issuer, "OAuth issuer", outbound);
 
-  let authorizationUrl: string | undefined;
-  if (overrides?.authorizationUrl?.trim()) {
-    const parsed = await validateHttpsEndpoint(
-      overrides.authorizationUrl,
-      "OAuth authorization URL",
-      outbound,
-    );
-    if (
-      !isAllowedOverrideOrigin(
-        parsed,
-        issuerUrl,
-        "authorization",
-        discoveredMetadata?.authorization_endpoint,
-      )
-    ) {
+  async function validateOverride(
+    value: string | null | undefined,
+    kind: "authorization" | "token",
+    discoveredEndpoint: string | undefined,
+  ): Promise<string | undefined> {
+    if (!value?.trim()) return undefined;
+    const parsed = await validateHttpsEndpoint(value, `OAuth ${kind} URL`, outbound);
+    if (!isAllowedOverrideOrigin(parsed, issuerUrl, kind, discoveredEndpoint)) {
       throw new IntegrationRegistryError(
         "issuer_mismatch",
-        "OAuth authorization URL override origin does not match the intended issuer",
+        `OAuth ${kind} URL override origin does not match the intended issuer`,
       );
     }
-    authorizationUrl = parsed.href;
+    return parsed.href;
   }
-
-  let tokenUrl: string | undefined;
-  if (overrides?.tokenUrl?.trim()) {
-    const parsed = await validateHttpsEndpoint(
-      overrides.tokenUrl,
-      "OAuth token URL",
-      outbound,
-    );
-    if (
-      !isAllowedOverrideOrigin(parsed, issuerUrl, "token", discoveredMetadata?.token_endpoint)
-    ) {
-      throw new IntegrationRegistryError(
-        "issuer_mismatch",
-        "OAuth token URL override origin does not match the intended issuer",
-      );
-    }
-    tokenUrl = parsed.href;
-  }
+  const authorizationUrl = await validateOverride(
+    overrides?.authorizationUrl, "authorization", discoveredMetadata?.authorization_endpoint,
+  );
+  const tokenUrl = await validateOverride(overrides?.tokenUrl, "token", discoveredMetadata?.token_endpoint);
 
   let scopes: string[] | undefined;
   if (overrides?.scopes !== undefined) {

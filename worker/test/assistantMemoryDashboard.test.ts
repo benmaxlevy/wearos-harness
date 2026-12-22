@@ -7,11 +7,12 @@ import { renderMemorySourceBadge } from '../src/ui/assistantMemoryView';
 import { SHARED_STYLES } from '../src/ui/styles';
 import type { Env } from '../src/types/env';
 import { createMockD1 } from './helpers/mockD1';
+import { installTimingSafeEqualShim } from './helpers/timingSafeEqual';
 describe('assistant memory dashboard', () => {
   let db: D1Database, dispose: () => Promise<void>, env: Env;
-  const orig = Object.getOwnPropertyDescriptor(crypto.subtle, 'timingSafeEqual');
+  let restoreTimingSafeEqual: (() => void) | undefined;
   beforeAll(async () => {
-    Object.defineProperty(crypto.subtle, 'timingSafeEqual', { configurable: true, value: (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]) });
+    restoreTimingSafeEqual = installTimingSafeEqualShim();
     ({ db, dispose } = await createMockD1());
     env = { DB: db, GEMINI_API_KEY: 'test', GEMINI_MODEL: 'test', GOOGLE_CLIENT_ID: 'test', GOOGLE_CLIENT_SECRET: 'test' };
     for(const u of ['alice', 'bob']) {
@@ -20,11 +21,11 @@ describe('assistant memory dashboard', () => {
     }
   });
   afterAll(async () => {
-    await dispose?.();
-    if(orig)
-      Object.defineProperty(crypto.subtle, 'timingSafeEqual', orig);
-    else
-      Reflect.deleteProperty(crypto.subtle, 'timingSafeEqual');
+    try {
+      await dispose?.();
+    } finally {
+      restoreTimingSafeEqual?.();
+    }
   });
   const request = (path: string, user?: string, fields?: Record<string, string>) => app.request(path, { method: fields ? 'POST' : 'GET', headers: { ...(user ? { Cookie: `setup_session=${user}` } : {}), ...(fields ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) }, ...(fields ? { body: new URLSearchParams(fields) } : {}) }, env);
   it('protects access, escapes content, preserves stale drafts, enforces capacity and deletes', async () => {

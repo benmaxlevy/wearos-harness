@@ -29,6 +29,13 @@ it('atomically groups committed candidates and supports owned, versioned review 
  const res=await req(path); expect(res.status).toBe(200); expect((await res.json() as {memories:unknown[]}).memories).toHaveLength(2);
  expect((await req(`${path}/memories/missing`,'DELETE',{version:1,mutation_id:'m'})).status).toBe(404);
  expect((await req(`${path}/memories/a`,'DELETE',{version:2,mutation_id:'m'})).status).toBe(409);
+ await db.prepare("CREATE TRIGGER fail_memory_delete BEFORE DELETE ON assistant_memories BEGIN SELECT RAISE(ABORT,'storage failure'); END").run();
+ try {
+  expect((await req(`${path}/memories/b`,'DELETE',{version:1,mutation_id:'storage-failure'})).status).toBe(500);
+  expect(await db.prepare("SELECT memory_id FROM assistant_memories WHERE memory_id='b'").first()).toBeTruthy();
+ } finally {
+  await db.prepare('DROP TRIGGER fail_memory_delete').run();
+ }
  expect((await req(`${path}/memories/a`,'DELETE',{version:1,mutation_id:'m'})).status).toBe(204);
  expect((await req(`${path}/memories/a`,'DELETE',{version:1,mutation_id:'m'})).status).toBe(204);
  expect((await (await req(path)).json() as {memories:unknown[]}).memories).toHaveLength(1);

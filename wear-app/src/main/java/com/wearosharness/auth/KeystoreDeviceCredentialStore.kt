@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import kotlinx.coroutines.flow.Flow
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -35,6 +36,8 @@ class KeystoreDeviceCredentialStore(
         context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     private val lock = Any()
+
+    override val changes: Flow<Unit> = preferenceChanges(prefs)
 
     override fun getCredential(): StoredDeviceCredential? = synchronized(lock) {
         val state = readStateLocked() ?: return null

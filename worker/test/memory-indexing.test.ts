@@ -7,7 +7,7 @@ import { memoryVectorId } from '../src/memory-provider';
 import type { Env } from '../src/types/env';
 
 describe('memory indexing with D1', () => {
-  let db: D1Database; let dispose: () => Promise<void>;
+  let db: D1Database; let dispose: (() => Promise<void>) | undefined;
   const vectors = new Map<string, VectorizeVector>();
   const index = {
     upsert: vi.fn(async (items: VectorizeVector[]) => { items.forEach(v => vectors.set(v.id,v)); return { mutationId:'mutation' }; }),
@@ -37,7 +37,7 @@ describe('memory indexing with D1', () => {
     await db.prepare('INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES(?,?,?,?)').bind('u','u','2026-01-01','2026-01-01').run();
     env = { DB:db, MEMORY_VECTORS:index, GEMINI_API_KEY:'key' } as Env;
   });
-  afterAll(async () => { await dispose(); });
+  afterAll(async () => { await dispose?.(); });
   afterEach(() => vi.unstubAllGlobals());
   it('retries outages, confirms indexing, and removes superseded and deleted vectors', async () => {
     await createMemory(db,'u','id',{title:'Tea',content:'Green',tags:[],recordedAt:'2026-01-01'}, {clientCaptureId:'c',stepKey:'create',fingerprint:'1'});

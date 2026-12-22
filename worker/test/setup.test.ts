@@ -6,14 +6,10 @@ import type { SetupUserRow } from "../src/types/setup";
 import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 import { mockFetch } from "./helpers/mockFetch";
 import { createMockOidcSigner } from "./helpers/mockOidc";
+import { installTimingSafeEqualShim } from "./helpers/timingSafeEqual";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
-
-const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(
-  crypto.subtle,
-  "timingSafeEqual",
-);
 
 class CookieJar {
   private cookies = new Map<string, string>();
@@ -63,6 +59,7 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
   let disposeD1: () => Promise<void>;
   let env: Env;
   let signer: Awaited<ReturnType<typeof createMockOidcSigner>>;
+  let restoreTimingSafeEqual: (() => void) | undefined;
 
   beforeAll(async () => {
     signer = await createMockOidcSigner("kid-primary");
@@ -72,11 +69,7 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
   });
 
   beforeEach(async () => {
-    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
-      configurable: true,
-      value: (a: Uint8Array, b: Uint8Array) =>
-        a.length === b.length && a.every((v, i) => v === b[i]),
-    });
+    restoreTimingSafeEqual = installTimingSafeEqualShim();
 
     await resetMockD1(db);
 
@@ -93,11 +86,8 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
   });
 
   afterEach(async () => {
-    if (originalTimingSafeEqual) {
-      Object.defineProperty(crypto.subtle, "timingSafeEqual", originalTimingSafeEqual);
-    } else {
-      Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
-    }
+    restoreTimingSafeEqual?.();
+    restoreTimingSafeEqual = undefined;
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -105,7 +95,7 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
 
   afterAll(async () => {
     vi.restoreAllMocks();
-    await disposeD1();
+    await disposeD1?.();
   });
 
   async function req(

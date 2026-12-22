@@ -202,8 +202,13 @@ export async function handlePairingStart(c: Context<App>): Promise<Response> {
       });
       inserted = true;
       break;
-    } catch {
-      // Retry only in the unlikely event of a generated code collision.
+    } catch (error) {
+      // D1 reports UNIQUE constraint failures with this column-specific message.
+      // Do not turn transient or unrelated database failures into code retries.
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes("UNIQUE constraint failed: pairing_attempts.code_hash")) {
+        throw error;
+      }
     }
   }
   if (!inserted) {

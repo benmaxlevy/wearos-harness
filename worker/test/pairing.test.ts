@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/auth";
 import { app } from "../src/index";
+import { createPairingAttempt } from "../src/db";
 import { normalizePairingCode } from "../src/pairing";
 import type { CaptureResponse } from "../src/types/capture";
 import { listEnabledCatalogToolsForUser } from "../src/integrations/registry";
@@ -19,16 +20,13 @@ import { seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoo
 import { mockFetch } from "./helpers/mockFetch";
 import { mockMcp } from "./helpers/mockMcp";
 import { createMockOidcSigner } from "./helpers/mockOidc";
+import { installTimingSafeEqualShim } from "./helpers/timingSafeEqual";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const GEMINI_URL =
   "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
 
-const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(
-  crypto.subtle,
-  "timingSafeEqual",
-);
 
 class CookieJar {
   private cookies = new Map<string, string>();
@@ -73,26 +71,61 @@ function extractRemovePaths(html: string): string[] {
   return Array.from(matches, (m) => m[1]!);
 }
 
+function failPairingInsert(db: D1Database, error: Error, failOnRun = 1): { db: D1Database; runCount: () => number } {
+  const prepare = db.prepare.bind(db);
+  let runCount = 0;
+  const failedDb = new Proxy(db, {
+    get(target, key, receiver) {
+      if (key !== "prepare") return Reflect.get(target, key, receiver);
+      return (query: string) => {
+        const statement = prepare(query);
+        if (!query.includes("INSERT INTO pairing_attempts")) return statement;
+        return new Proxy(statement, {
+          get(stmt, property, stmtReceiver) {
+            if (property !== "bind") return Reflect.get(stmt, property, stmtReceiver);
+            return (...values: unknown[]) => {
+              const bound = stmt.bind(...values as Parameters<typeof stmt.bind>);
+              return new Proxy(bound, {
+                get(boundStmt, method, boundReceiver) {
+                  if (method !== "run") return Reflect.get(boundStmt, method, boundReceiver);
+                  return async (...args: unknown[]) => {
+                    runCount += 1;
+                    if (runCount === failOnRun) throw error;
+                    return boundStmt.run(...args as Parameters<typeof boundStmt.run>);
+                  };
+                },
+              });
+            };
+          },
+        });
+      };
+    },
+  });
+  return { db: failedDb, runCount: () => runCount };
+}
+
 describe("WKR-015 watch pairing and device management", () => {
   let db: D1Database;
-  let disposeD1: () => Promise<void>;
+  let disposeD1: (() => Promise<void>) | undefined;
+  let restoreTimingSafeEqual: (() => void) | undefined;
   let env: Env;
   let signer: Awaited<ReturnType<typeof createMockOidcSigner>>;
 
   beforeAll(async () => {
-    signer = await createMockOidcSigner("kid-pairing");
-    const d1 = await createMockD1();
-    db = d1.db;
-    disposeD1 = d1.dispose;
+    restoreTimingSafeEqual = installTimingSafeEqualShim();
+    try {
+      signer = await createMockOidcSigner("kid-pairing");
+      const d1 = await createMockD1();
+      db = d1.db;
+      disposeD1 = d1.dispose;
+    } catch (error) {
+      restoreTimingSafeEqual();
+      restoreTimingSafeEqual = undefined;
+      throw error;
+    }
   });
 
   beforeEach(async () => {
-    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
-      configurable: true,
-      value: (a: Uint8Array, b: Uint8Array) =>
-        a.length === b.length && a.every((v, i) => v === b[i]),
-    });
-
     await resetMockD1(db);
 
     env = {
@@ -109,11 +142,6 @@ describe("WKR-015 watch pairing and device management", () => {
   });
 
   afterEach(async () => {
-    if (originalTimingSafeEqual) {
-      Object.defineProperty(crypto.subtle, "timingSafeEqual", originalTimingSafeEqual);
-    } else {
-      Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
-    }
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -121,7 +149,7 @@ describe("WKR-015 watch pairing and device management", () => {
 
   afterAll(async () => {
     vi.restoreAllMocks();
-    await disposeD1();
+    try { await disposeD1?.(); } finally { restoreTimingSafeEqual?.(); }
   });
 
   async function req(
@@ -137,6 +165,47 @@ describe("WKR-015 watch pairing and device management", () => {
     jar?.updateFrom(res);
     return res;
   }
+
+  it("retries a generated code_hash collision but propagates other D1 insert errors", async () => {
+    let uuidIndex = 0;
+    vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+      uuidIndex += 1;
+      return `00000000-0000-4000-8000-${String(uuidIndex).padStart(12, "0")}`;
+    });
+    const baseDb = env.DB!;
+    const collision = failPairingInsert(baseDb, new Error("UNIQUE constraint failed: pairing_attempts.code_hash"));
+    env.DB = collision.db;
+    const success = await req("/pairing/start", { method: "POST", body: JSON.stringify({ device_label: "Retry" }) });
+    expect(success.status).toBe(201);
+    expect(collision.runCount()).toBe(2);
+
+    const unavailable = failPairingInsert(baseDb, new Error("database unavailable"));
+    env.DB = unavailable.db;
+    const failed = await req("/pairing/start", { method: "POST", body: JSON.stringify({ device_label: "Fail" }) });
+    expect(failed.status).toBe(502);
+    expect(unavailable.runCount()).toBe(1);
+    env.DB = baseDb;
+    vi.spyOn(crypto, "randomUUID").mockRestore();
+  });
+
+  it("reports the actual D1 code_hash uniqueness error used by pairing retry detection", async () => {
+    const attempt = {
+      id: "pairing-collision-first",
+      code_hash: "same-code-hash",
+      poll_secret_hash: "poll-secret-hash",
+      device_label: "Collision test",
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    await createPairingAttempt(db, attempt);
+    let message = "";
+    try {
+      await createPairingAttempt(db, { ...attempt, id: "pairing-collision-second" });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("UNIQUE constraint failed: pairing_attempts.code_hash");
+  });
 
   async function signInUser(sub: string, email: string): Promise<{
     jar: CookieJar;

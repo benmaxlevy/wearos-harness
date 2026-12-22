@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { primaryD1 } from '../db';
 import { sha256Hex } from '../auth';
-import { deleteAssistantMemory } from '../assistant-memory/repository';
+import { deleteAssistantMemory, MemoryMutationConflict } from '../assistant-memory/repository';
 import { publishOutbox } from '../outbox';
 import type { Env, AppVariables } from '../types/env';
 
@@ -36,5 +36,8 @@ memoryNotificationRoutes.delete('/memory-notifications/:eventId/memories/:memory
     await deleteAssistantMemory(c.env.DB,userId,memoryId,Number(v.version),{clientCaptureId:`notification:${eventId}`,stepKey:v.mutation_id,fingerprint,notificationEventId:eventId});
     await publishOutbox(c.env,{userId,jobTypes:['memory.index']}).catch(() => {});
     return c.body(null,204);
-  } catch { return c.json(conflict,409); }
+  } catch (error) {
+    if (error instanceof MemoryMutationConflict) return c.json(conflict,409);
+    throw error;
+  }
 });

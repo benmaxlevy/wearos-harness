@@ -6,6 +6,7 @@ import type { Env, AppVariables } from "../src/types/env";
 import { mockDeviceAuth } from "./helpers/mockDeviceAuth";
 import { UpstreamError } from "../src/utils/http";
 import { mockFetch } from "./helpers/mockFetch";
+import { installTimingSafeEqualShim } from "./helpers/timingSafeEqual";
 
 type App = { Bindings: Env; Variables: AppVariables };
 const app = new Hono<App>();
@@ -15,16 +16,16 @@ let env: Env;
 let devices: ReturnType<typeof mockDeviceAuth>;
 const request = (path: string, init?: RequestInit) => app.request(path, init, env);
 const tokenUrl = "https://oauth2.googleapis.com/token";
-const originalTimingSafeEqual = Object.getOwnPropertyDescriptor(crypto.subtle, "timingSafeEqual");
+let restoreTimingSafeEqual: (() => void) | undefined;
 
 beforeEach(() => {
   devices = mockDeviceAuth();
   env = { DB: devices.db, GEMINI_MODEL: "test", GEMINI_API_KEY: "key", GOOGLE_CLIENT_ID: "client", GOOGLE_CLIENT_SECRET: "client-secret" };
-  Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: (a: Uint8Array, b: Uint8Array) => a.every((v, i) => v === b[i]) });
+  restoreTimingSafeEqual = installTimingSafeEqualShim();
 });
 afterEach(() => {
-  if (originalTimingSafeEqual) Object.defineProperty(crypto.subtle, "timingSafeEqual", originalTimingSafeEqual);
-  else Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  restoreTimingSafeEqual?.();
+  restoreTimingSafeEqual = undefined;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
