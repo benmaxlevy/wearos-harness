@@ -139,11 +139,18 @@ class CaptureActivity : ComponentActivity() {
         }
     }
 
+    private val requestNotificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         settingsStore = SettingsStore(applicationContext)
         currentSettings = settingsStore.current
+        requestNotificationPermissionIfNeeded()
         openMemoryReview(intent)
         com.wearosharness.push.PushRegistrationWorker.enqueue(applicationContext)
         val endpoint = RuntimeEndpointFactory(applicationContext).forSettings(currentSettings)
@@ -344,6 +351,16 @@ class CaptureActivity : ComponentActivity() {
             pendingFreshRecording = fresh
             requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33 ||
+            !currentSettings.memoryNotifications ||
+            !com.wearosharness.push.FirebaseTokenProvider.isConfigured ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) return
+
+        requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun beginAudioCapture(fresh: Boolean = false) {

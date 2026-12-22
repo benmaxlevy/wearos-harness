@@ -90,10 +90,10 @@ fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUpdate: ((AppSet
                     permissionAvailable = NotificationManagerCompat.from(context).areNotificationsEnabled()
                     when {
                         !com.wearosharness.push.FirebaseTokenProvider.isConfigured -> onUpdate { it.copy(memoryNotifications = false) }
-                        settings.memoryNotifications -> onUpdate { it.copy(memoryNotifications = false) }
-                        permissionAvailable -> onUpdate { it.copy(memoryNotifications = true) }
-                        Build.VERSION.SDK_INT >= 33 -> permissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        else -> context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                        !settings.memoryNotifications && permissionAvailable -> onUpdate { it.copy(memoryNotifications = true) }
+                        settings.memoryNotifications && !permissionAvailable && Build.VERSION.SDK_INT >= 33 -> permissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        settings.memoryNotifications && !permissionAvailable -> context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                        else -> onUpdate { it.copy(memoryNotifications = false) }
                     }
                 } }
                 if (!com.wearosharness.push.FirebaseTokenProvider.isConfigured) item { Text("Notifications unavailable: Firebase is not configured", color = WearPalette.Warning, textAlign = TextAlign.Center, fontSize = 12.sp) }
