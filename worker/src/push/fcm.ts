@@ -50,33 +50,66 @@ async function accessToken(credentials: Credentials): Promise<string | FcmResult
     const cryptoKey = await crypto.subtle.importKey("pkcs8", Uint8Array.from(binary, c => c.charCodeAt(0)), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
     const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", cryptoKey, new TextEncoder().encode(unsigned));
     assertion = `${unsigned}.${base64url(new Uint8Array(signature))}`;
-  } catch { return { status: "configuration_error" }; }
+  } catch (error) {
+    console.error("[push] OAuth signing configuration failed", { kind: error instanceof Error ? error.name : "unknown" });
+    return { status: "configuration_error" };
+  }
   try {
     const { response, body: rawBody } = await boundedFetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString() });
-    if (!response.ok) return classify(response);
+    if (!response.ok) {
+      console.error("[push] OAuth token request rejected", { status: response.status });
+      return classify(response);
+    }
     const body = rawBody as { access_token?: unknown; expires_in?: unknown } | null;
-    if (!body || typeof body.access_token !== "string" || !body.access_token || typeof body.expires_in !== "number" || !Number.isFinite(body.expires_in) || body.expires_in <= 0) return { status: "configuration_error" };
+    if (!body || typeof body.access_token !== "string" || !body.access_token || typeof body.expires_in !== "number" || !Number.isFinite(body.expires_in) || body.expires_in <= 0) {
+      console.error("[push] OAuth response malformed", { hasBody: !!body });
+      return { status: "configuration_error" };
+    }
     cached = { key, token: body.access_token, expires: Date.now() + Math.min(body.expires_in, 3600) * 1000 };
     return body.access_token;
-  } catch { return { status: "retry" }; }
+  } catch (error) {
+    console.error("[push] OAuth token request failed", { kind: error instanceof Error ? error.name : "unknown" });
+    return { status: "retry" };
+  }
 }
 export async function sendFcm(env: Pick<Env, "FCM_SERVICE_ACCOUNT_JSON">, destination: string, eventId: string, generation: string, ttlSeconds = 86400): Promise<FcmResult> {
   if (!Number.isFinite(ttlSeconds) || ttlSeconds < 1) return { status: "configuration_error" };
   let credentials: Credentials;
   try {
-    credentials = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON || "");
-    if (!credentials || !/^[a-z0-9][a-z0-9-]{4,62}$/.test(credentials.project_id) || typeof credentials.client_email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(credentials.client_email) || typeof credentials.private_key !== "string" || !credentials.private_key) throw new Error();
-  } catch { return { status: "configuration_error" }; }
+    const parsed: unknown = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON || "");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.error("[push] Service account configuration invalid", { reason: "invalid_json_shape" });
+      return { status: "configuration_error" };
+    }
+    const input = parsed as Record<string, unknown>;
+    const invalidFields = [
+      !/^[a-z0-9][a-z0-9-]{4,62}$/.test(typeof input.project_id === "string" ? input.project_id : "") ? "project_id" : undefined,
+      typeof input.client_email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.client_email) ? "client_email" : undefined,
+      typeof input.private_key !== "string" || !input.private_key ? "private_key" : undefined,
+    ].filter((field): field is string => field !== undefined);
+    if (invalidFields.length) {
+      console.error("[push] Service account configuration invalid", { reason: "invalid_fields", fields: invalidFields });
+      return { status: "configuration_error" };
+    }
+    credentials = input as unknown as Credentials;
+  } catch {
+    console.error("[push] Service account configuration invalid", { reason: "malformed_json" });
+    return { status: "configuration_error" };
+  }
   const token = await accessToken(credentials);
   if (typeof token !== "string") return token;
   try {
     const { response, body: rawBody } = await boundedFetch(`https://fcm.googleapis.com/v1/projects/${credentials.project_id}/messages:send`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ message: { token: destination, data: { type: "memory_notification", event_id: eventId, generation }, android: { priority: "HIGH", ttl: `${Math.min(86400, Math.floor(ttlSeconds))}s` } } }) });
     if (response.ok) return { status: "sent" };
+    console.error("[push] FCM send rejected", { status: response.status, code: (rawBody as { error?: { status?: unknown } } | null)?.error?.status ?? "unknown" });
     if (response.status === 401) { cached = undefined; return { status: "retry" }; }
     if (response.status === 404 || response.status === 400) {
       const body = rawBody as { error?: { details?: Array<{ errorCode?: string }> } } | null;
       if (body?.error?.details?.some(detail => detail.errorCode === "UNREGISTERED")) return { status: "invalid_token" };
     }
     return classify(response);
-  } catch { return { status: "retry" }; }
+  } catch (error) {
+    console.error("[push] FCM send failed", { kind: error instanceof Error ? error.name : "unknown" });
+    return { status: "retry" };
+  }
 }
