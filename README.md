@@ -142,6 +142,14 @@ adb shell am start -n com.wearosharness/.ui.CaptureActivity
 
 ## Automated Tests
 
+### GitHub Actions
+
+Pull requests run the Worker typecheck, tests, and local D1 migrations, plus the Wear unit tests and debug build. Pushes to `master` run the same checks. Once the CI workflow succeeds, a separate CD workflow publishes the tested APK and applies pending remote D1 migrations and deploys the Worker from the tested commit. Migrations change the production database and are not undone by rolling back Worker code; write migrations that are compatible with the deployed version and have a recovery plan.
+
+To enable deployment, add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as GitHub Actions repository secrets. The token needs access to deploy the Worker and apply migrations to its D1 database. Worker application secrets and variables remain managed in Cloudflare.
+
+The CD workflow publishes the tested debug APK to its run's **Artifacts** section in GitHub Actions for 30 days. Download and install it manually. Set the GitHub Actions repository variable `WORKER_BASE_URL` to the deployed HTTPS Worker URL to include it in the APK; otherwise the app defaults to the emulator's local address. Optional repository variables `FIREBASE_APPLICATION_ID`, `FIREBASE_API_KEY`, `FIREBASE_PROJECT_ID`, and `FIREBASE_SENDER_ID` enable the corresponding Firebase build configuration. Without a persistent signing key, APKs from different runners may not install as updates over one another; uninstalling an existing app removes its local data. This artifact is not a signed production release or a Play Store deployment.
+
 - **Worker (TypeScript + Vitest, mocked `fetch` + local Miniflare D1):**
   ```bash
   cd worker
