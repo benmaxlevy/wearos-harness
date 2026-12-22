@@ -2,8 +2,6 @@ package com.wearosharness.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -11,6 +9,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.wear.compose.material.Text
 import com.wearosharness.data.RuntimeEndpointFactory
 import com.wearosharness.network.HistoryResult
@@ -63,20 +64,22 @@ fun MemoryReviewScreen(eventId: String, generation: String, onBack: () -> Unit) 
             delay(1000)
         }
     }
-    BackHandler { onBack() }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(status)
-        if (authorized()) rows.forEach { memory ->
-            Text(memory.content)
-            WearPillButton("Forget", { confirm = memory }, enabled = !busy)
+    val selected = confirm?.takeIf { authorized() }
+    BackHandler { if (selected != null) confirm = null else onBack() }
+    if (selected == null) {
+        WearScrollableColumn(horizontalPadding = 32.dp, verticalPadding = 40.dp, spacing = 10.dp) {
+            Text(status, color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            if (authorized()) rows.forEach { memory ->
+                Text(memory.content, color = WearPalette.TextPrimary, fontSize = 14.sp, textAlign = TextAlign.Center)
+                WearPillButton("Forget", { confirm = memory }, enabled = !busy)
+            }
+            if (!busy) WearPillButton("Refresh", { scope.launch { refresh() } })
+            WearTextButton("Back", onBack)
         }
-        if (!busy) WearPillButton("Refresh", { scope.launch { refresh() } })
-        WearTextButton("Back", onBack)
-    }
-    confirm?.takeIf { authorized() }?.let { memory ->
-        androidx.compose.ui.window.Dialog(onDismissRequest = { confirm = null }) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Forget this memory?")
+    } else {
+        val memory = selected
+        WearScrollableColumn(horizontalPadding = 32.dp, verticalPadding = 40.dp, spacing = 10.dp) {
+                Text("Forget this memory?", color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                 WearPillButton("Forget", {
                     confirm = null
                     scope.launch {
@@ -93,9 +96,8 @@ fun MemoryReviewScreen(eventId: String, generation: String, onBack: () -> Unit) 
                             HistoryResult.Unavailable -> status = "Could not forget. Try again."
                         }
                     }
-                }, enabled = !busy)
+                }, enabled = !busy, isPrimary = true)
                 WearTextButton("Cancel", { confirm = null })
-            }
         }
     }
 }
