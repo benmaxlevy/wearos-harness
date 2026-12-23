@@ -106,6 +106,8 @@ class CaptureController(
             hasUnread = unreadAnswers.isNotEmpty(),
             pausedAuthCount = lastPausedAuthCount,
         )
+        // WorkManager waits for connectivity; schedule even when launch is offline.
+        if (pendingCount > 0) enqueueBackgroundSync()
         if (resumeInteractive) {
             val blockedByApproval = resumeInteractiveQueue(credential)
             if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
