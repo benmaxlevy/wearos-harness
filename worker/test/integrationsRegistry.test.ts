@@ -91,7 +91,7 @@ describe("WKR-022 MCP connection registry and encrypted OAuth profiles", () => {
   });
 
   afterAll(async () => {
-    await dispose();
+    await dispose?.();
   });
 
   beforeEach(async () => {

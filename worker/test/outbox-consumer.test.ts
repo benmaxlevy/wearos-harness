@@ -15,7 +15,7 @@ beforeAll(async () => {
   env = { DB: db } as Env;
   await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('queue-user','queue-sub','now','now')").run();
 });
-afterAll(async () => dispose());
+afterAll(async () => dispose?.());
 
 it("routes valid jobs independently and acknowledges malformed, missing, misrouted and duplicate references", async () => {
   for (const id of ["ok", "retry"]) await prepareOutboxInsert(db, {

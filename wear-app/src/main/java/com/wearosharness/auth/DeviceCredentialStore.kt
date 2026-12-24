@@ -1,5 +1,7 @@
 package com.wearosharness.auth
 
+import kotlinx.coroutines.flow.Flow
+
 /**
  * Runtime device credential delivered by `/pairing/poll` and held in encrypted local storage.
  */
@@ -15,6 +17,9 @@ data class StoredDeviceCredential(
  * Storage contract for the watch's runtime bearer credential and auth-pause state.
  */
 interface DeviceCredentialStore {
+    /** Emits when persisted auth state changes. The flow contains no credential data. */
+    val changes: Flow<Unit>
+
     /** Returns the active linked credential, or null if unlinked or paused after revocation. */
     fun getCredential(): StoredDeviceCredential?
 

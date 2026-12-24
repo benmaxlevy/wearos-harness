@@ -8,7 +8,7 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
 - Implementation backlog & status: [`docs/tickets.md`](docs/tickets.md)
 - Agent workflow & engineering standards: [`docs/agent-workflow.md`](docs/agent-workflow.md)
 
-> **Wave 13–18 summary:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0013`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Wave 18 renames the personal knowledge library to **Notes** (`/setup/notes`, keeping legacy `/setup/memories` compatible), adds a distinct **Memory** store (`/setup/memory`) with a ~500 estimated-token pinned core profile and native `remember` / `recall` / `forget` tools, and adds reviewable **Memory import** (`/setup/memory/import`). Historical rows remain readable (display-only).
+> **Wave 13–18 summary:** The Google Tasks/Calendar adapters, `PIPELINE_KV`, and one-tap Undo (`DELETE /v1/capture/:capture_id`) have been removed. All storage is now in Cloudflare D1 (`0001`–`0013`), all MCP servers run through the generic dynamic tool catalog, and users undo actions conversationally by tapping **Reply** and saying `"undo that"`. Wave 18 renames the personal knowledge library to **Notes** (`/setup/notes`, with `/setup/memories` removed (404)), adds a distinct **Memory** store (`/setup/memory`) with a ~500 estimated-token pinned core profile and native `remember` / `recall` / `forget` tools, and adds reviewable **Memory import** (`/setup/memory/import`). Historical rows remain readable (display-only).
 
 > **Watch settings (WEAR-017/018):** Settings are available below History and from Link watch, with Relink inside Settings. Preferences use SharedPreferences. The Worker endpoint can be overridden at runtime; HTTPS is required except for local development addresses and the existing build default. Endpoint credentials and queued captures remain isolated by normalized endpoint, including the legacy build-default endpoint.
 
@@ -81,6 +81,7 @@ If upgrading an existing checkout, move your previous root `local.properties` in
      ```bash
      adb reverse tcp:8787 tcp:8787
      ```
+     Debug builds permit cleartext HTTP to any host, including LAN addresses, for local development. Release builds deny all cleartext traffic. The CI-distributed debug APK has the same debug policy; use HTTPS for deployed endpoints.
    - *(For untethered use away from ADB, point `WORKER_BASE_URL` to your deployed `https://<worker>.workers.dev` URL.)*
 
 ##### Linux CLI Equivalent (`adb` + Port Forwarding + Install/Launch)

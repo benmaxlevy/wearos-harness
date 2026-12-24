@@ -4,12 +4,12 @@ import { prepareOutboxInsert, getOutboxJob, claimOutboxJob, checkpointOutboxJob,
 import type { Env } from '../src/types/env';
 
 describe('durable outbox', () => {
-  let db: D1Database; let dispose: () => Promise<void>;
+  let db: D1Database; let dispose: (() => Promise<void>) | undefined;
   beforeAll(async () => {
     ({ db, dispose } = await createMockD1());
     await db.prepare('INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES(?,?,?,?)').bind('u','u','now','now').run();
   });
-  afterAll(async () => { await dispose(); });
+  afterAll(async () => { await dispose?.(); });
   it('deduplicates intent and fences expired owners', async () => {
     const job = { jobId:'j', userId:'u', jobType:'notes.index' as const, dedupeKey:'key', payload:{memoryId:'m',version:1,operation:'upsert' as const}, now:100 };
     await db.batch([prepareOutboxInsert(db,job), prepareOutboxInsert(db,{...job,jobId:'duplicate'})]);

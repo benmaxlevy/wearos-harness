@@ -9,20 +9,14 @@ import com.wearosharness.data.UnreadAnswerEntity
 import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.ApprovalPromptDto
 import com.wearosharness.network.CaptureApiOutcome
-import com.wearosharness.network.PairingPollResult
-import com.wearosharness.network.PairingStartResult
 import com.wearosharness.network.WorkerApiClient
-import com.wearosharness.network.HistoryResult
 import com.wearosharness.network.ConversationTurn
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.OffsetDateTime
@@ -75,13 +69,17 @@ class CaptureController(
     private var reconnectCapture: RetryCapture? = null
     private var reconnectSyncConnectionId: String? = null
     private var reconnectSyncClientCaptureId: String? = null
-    private var historyGeneration = 0
     private var interactiveResumeGeneration = 0
     private var queueSyncGeneration = 0
     private var activeManualSyncGeneration: Int? = null
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
     private var lastPausedAuthCount = 0
+    private val history = CaptureHistory(
+        apiClient, credentialStore, queueManager, _state,
+        setUnread = { unreadAnswers = it },
+        onUnauthorized = { historyUnauthorized(it) },
+    )
 
     suspend fun initialize(resumeInteractive: Boolean = true): CaptureState {
         val credential = credentialStore.getCredential()
@@ -108,6 +106,8 @@ class CaptureController(
             hasUnread = unreadAnswers.isNotEmpty(),
             pausedAuthCount = lastPausedAuthCount,
         )
+        // WorkManager waits for connectivity; schedule even when launch is offline.
+        if (pendingCount > 0) enqueueBackgroundSync()
         if (resumeInteractive) {
             val blockedByApproval = resumeInteractiveQueue(credential)
             if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
@@ -203,146 +203,21 @@ class CaptureController(
         }
     }
 
-    /**
-     * Runs one pairing attempt (`POST /pairing/start`) and polls (`POST /pairing/poll`)
-     * until linked, expired/revoked, or cancelled.
-     */
-    suspend fun executePairingSession(): CaptureState {
-        _state.value = CaptureState.LinkRequired(
-            setupUrl = apiClient.setupPageUrl,
-            pairingCode = null,
-            statusMessage = "Requesting pairing code...",
-            isLoading = true,
-            isExpired = false,
-            errorMessage = null,
-        )
-
-        val started = when (val startResult = apiClient.startPairing(deviceLabel)) {
-            is PairingStartResult.Started -> startResult
-            is PairingStartResult.RateLimited -> {
-                _state.value = CaptureState.LinkRequired(
-                    setupUrl = apiClient.setupPageUrl,
-                    pairingCode = null,
-                    statusMessage = "Rate limited",
-                    isLoading = false,
-                    isExpired = false,
-                    errorMessage = startResult.displaySummary,
-                )
-                return _state.value
-            }
-            is PairingStartResult.Error -> {
-                _state.value = CaptureState.LinkRequired(
-                    setupUrl = apiClient.setupPageUrl,
-                    pairingCode = null,
-                    statusMessage = "Unable to reach Worker",
-                    isLoading = false,
-                    isExpired = false,
-                    errorMessage = startResult.message,
-                )
-                return _state.value
-            }
-        }
-
-        _state.value = CaptureState.LinkRequired(
-            setupUrl = started.setupUrl,
-            pairingCode = started.userCode,
-            statusMessage = "Enter code on setup page",
-            isLoading = false,
-            isExpired = false,
-            errorMessage = null,
-        )
-
-        val pollDelayMs = (started.intervalSeconds * 1000L).coerceAtLeast(100L)
-        while (currentCoroutineContext().isActive) {
-            delayProvider(pollDelayMs)
-
-            when (val poll = apiClient.pollPairing(started.attemptId, started.pollSecret)) {
-                is PairingPollResult.Pending -> {
-                    _state.value = CaptureState.LinkRequired(
-                        setupUrl = started.setupUrl,
-                        pairingCode = started.userCode,
-                        statusMessage = "Waiting for browser approval...",
-                        isLoading = false,
-                        isExpired = false,
-                        errorMessage = null,
-                    )
-                }
-
-                is PairingPollResult.Linked -> {
-                    val credential = StoredDeviceCredential(
-                        deviceToken = poll.deviceToken,
-                        userId = poll.userId,
-                        deviceId = poll.deviceId,
-                        label = poll.label.ifBlank { deviceLabel },
-                        linkedAtIso = nowIsoProvider(),
-                    )
-                    queueManager.onRelinked(credential)
-                    unreadAnswers = queueManager.unreadForUser(credential.userId)
-                    val pendingCount = queueManager.pendingCountForActiveUser()
-                    lastPendingCount = pendingCount
-                    if (pendingCount > 0) {
-                        enqueueBackgroundSync()
-                    }
-                    _state.value = CaptureState.Ready(
-                        deviceLabel = credential.label,
-                        userId = credential.userId,
-                        pendingCount = pendingCount,
-                        hasUnread = unreadAnswers.isNotEmpty(),
-                    )
-                    return _state.value
-                }
-
-                is PairingPollResult.Expired -> {
-                    _state.value = CaptureState.LinkRequired(
-                        setupUrl = started.setupUrl,
-                        pairingCode = started.userCode,
-                        statusMessage = "Code expired",
-                        isLoading = false,
-                        isExpired = true,
-                        errorMessage = poll.displaySummary,
-                    )
-                    return _state.value
-                }
-
-                is PairingPollResult.Revoked -> {
-                    _state.value = CaptureState.LinkRequired(
-                        setupUrl = started.setupUrl,
-                        pairingCode = started.userCode,
-                        statusMessage = "Device removed",
-                        isLoading = false,
-                        isExpired = true,
-                        errorMessage = poll.displaySummary,
-                    )
-                    return _state.value
-                }
-
-                is PairingPollResult.UnauthorizedOrNotFound -> {
-                    _state.value = CaptureState.LinkRequired(
-                        setupUrl = started.setupUrl,
-                        pairingCode = started.userCode,
-                        statusMessage = "Pairing code invalid",
-                        isLoading = false,
-                        isExpired = true,
-                        errorMessage = poll.displaySummary,
-                    )
-                    return _state.value
-                }
-
-                is PairingPollResult.TransientError -> {
-                    _state.value = CaptureState.LinkRequired(
-                        setupUrl = started.setupUrl,
-                        pairingCode = started.userCode,
-                        statusMessage = "Retrying connection...",
-                        isLoading = false,
-                        isExpired = false,
-                        errorMessage = null,
-                    )
-                }
-            }
-        }
-
-        throw CancellationException("Pairing cancelled")
-    }
+    suspend fun executePairingSession(): CaptureState = PairingSession(
+        apiClient, deviceLabel, nowIsoProvider, delayProvider, _state,
+    ) { credential ->
+        queueManager.onRelinked(credential)
+        unreadAnswers = queueManager.unreadForUser(credential.userId)
+        val pendingCount = queueManager.pendingCountForActiveUser()
+        lastPendingCount = pendingCount
+        if (pendingCount > 0) enqueueBackgroundSync()
+        CaptureState.Ready(
+            deviceLabel = credential.label,
+            userId = credential.userId,
+            pendingCount = pendingCount,
+            hasUnread = unreadAnswers.isNotEmpty(),
+        ).also { _state.value = it }
+    }.run()
 
     fun beginRecording(isCalibrating: Boolean = false, fresh: Boolean = false): CaptureState.Recording? {
         val credential = credentialStore.getCredential()
@@ -351,7 +226,7 @@ class CaptureController(
             return null
         }
 
-        historyGeneration++
+        history.invalidate()
         interactiveResumeGeneration++
         queueSyncGeneration++
         if (fresh) {
@@ -834,72 +709,14 @@ class CaptureController(
         if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
         interactiveResumeGeneration++
         queueSyncGeneration++
-        val generation = ++historyGeneration
-        _state.value = existing?.copy(loadingMore = true, pageError = false) ?: CaptureState.HistoryLoading
-        val result = apiClient.listConversations(credential.deviceToken, existing?.nextCursor)
-        val unread = queueManager.unreadForUser(credential.userId)
-        if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
-        unreadAnswers = unread
-        when (result) {
-            is HistoryResult.Success -> _state.value = CaptureState.HistoryList(
-                (existing?.conversations.orEmpty() + result.value.conversations).distinctBy { it.id }, result.value.nextCursor,
-                unreadConversationIds = unread.map { it.conversationId }.toSet())
-            HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
-            else -> _state.value = existing?.copy(loadingMore = false, pageError = true) ?: CaptureState.HistoryUnavailable()
-        }
+        history.openHistory(credential, existing)
     }
 
     suspend fun openConversation(id: String) {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
-        val generation = ++historyGeneration
         queueSyncGeneration++
-        _state.value = CaptureState.HistoryLoading
-        val result = apiClient.getConversation(credential.deviceToken, id)
-        if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
-        when (result) {
-            is HistoryResult.Success -> {
-                val turns = result.value.turns.asReversed()
-                val latest = turns.firstOrNull()
-                if (latest != null) {
-                    queueManager.markAnswersRead(credential.userId, result.value.id, turns.map { it.clientCaptureId })
-                    unreadAnswers = queueManager.unreadForUser(credential.userId)
-                    if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
-                }
-                _state.value = if (latest == null) CaptureState.ConversationUnavailable else {
-                    val mcpWrites = latest.mcpActions.filter { !it.isReadOnly && !it.isError }
-                    val summary = when {
-                        latest.actions.isNotEmpty() -> latest.actions.joinToString { it.title }
-                        mcpWrites.isNotEmpty() -> mcpWrites.joinToString { formatActionLine(it) }
-                        else -> null
-                    }
-                    CaptureState.Answer(
-                        clientCaptureId = latest.clientCaptureId,
-                        captureId = latest.captureId.orEmpty(),
-                        text = latest.answer ?: "",
-                        searchUsed = latest.searchUsed,
-                        actionSummary = summary,
-                        fromHistory = true,
-                        historyTurns = turns,
-                        searchSourceCount = latest.searchSourceCount,
-                        memoryRecallCount = latest.memoryRecallCount,
-                        conversationId = result.value.id,
-                        outcome = latest.outcome,
-                        confirmedActionCount = latest.confirmedActionCount,
-                        mcpActions = latest.mcpActions,
-                        actions = latest.actions,
-                    )
-                }
-            }
-            HistoryResult.Unauthorized -> historyUnauthorized(credential.userId)
-            HistoryResult.NotFound -> {
-                queueManager.markConversationRead(credential.userId, id)
-                unreadAnswers = queueManager.unreadForUser(credential.userId)
-                if (generation != historyGeneration || credentialStore.getCredential()?.deviceToken != credential.deviceToken) return
-                _state.value = CaptureState.ConversationUnavailable
-            }
-            HistoryResult.Unavailable -> _state.value = CaptureState.HistoryUnavailable(id)
-        }
+        history.openConversation(credential, id)
     }
 
     private suspend fun historyUnauthorized(userId: String) {
@@ -909,7 +726,7 @@ class CaptureController(
     }
 
     fun dismissHistory() {
-        historyGeneration++
+        history.invalidate()
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null
@@ -1173,7 +990,7 @@ class CaptureController(
         unreadAnswers = emptyList()
         lastPendingCount = 0
         lastPausedAuthCount = 0
-        historyGeneration++
+        history.invalidate()
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null

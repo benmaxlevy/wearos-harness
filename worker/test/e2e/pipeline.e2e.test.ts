@@ -308,11 +308,11 @@ it("shares delayed watch memories with the dashboard, recalls edits, and deletes
   expect(await (await capture(key,id,{},"Remember Bob cannot eat peanuts")).json()).toEqual(saved);
   const history = await app.request(`/v1/conversations/${id}`,{headers:{Authorization:`Bearer ${key}`}},env);
   expect(await history.json()).toMatchObject({turns:[{actions:[{domain:"memory",op:"create"}]}]});
-  const detail = await app.request(`/setup/memories/${memoryId}`,{headers:cookie},env);
+  const detail = await app.request(`/setup/notes/${memoryId}`,{headers:cookie},env);
   const html = await detail.text();
   expect(html).toContain("Bob cannot eat peanuts");
   expect(html).toContain(`/setup/history/${id}`);
-  const dashboardEdit = await app.request(`/setup/memories/${memoryId}`, {method:"POST",headers:{...cookie,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({csrf_token:"csrf",version:"1",title:"Bob allergy",content:"Bob cannot eat peanuts or walnuts",tags:"family",request_id:crypto.randomUUID()}).toString()},env);
+  const dashboardEdit = await app.request(`/setup/notes/${memoryId}`, {method:"POST",headers:{...cookie,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({csrf_token:"csrf",version:"1",title:"Bob allergy",content:"Bob cannot eat peanuts or walnuts",tags:"family",request_id:crypto.randomUUID()}).toString()},env);
   expect(dashboardEdit.status).toBe(303);
   const recallId = "550e8400-e29b-41d4-a716-446655440012";
   parts.push([call("note_search",{query:"Bob"})],[{text:JSON.stringify({status:"ok",transcript:"What should I cook for Bob?",display_summary:"Dinner idea",display_subtitle:"",answer:"Avoid peanuts and walnuts."})}]);
@@ -325,7 +325,7 @@ it("shares delayed watch memories with the dashboard, recalls edits, and deletes
   const deleteId = "550e8400-e29b-41d4-a716-446655440014";
   parts.push([call("note_delete",{memory_id:memoryId,version:3})],[final]);
   expect((await (await capture(key,deleteId,{},"Forget Bob's allergy")).json() as CaptureResponse).actions[0]?.op).toBe("delete");
-  expect((await app.request(`/setup/memories/${memoryId}`,{headers:cookie},env)).status).toBe(404);
+  expect((await app.request(`/setup/notes/${memoryId}`,{headers:cookie},env)).status).toBe(404);
 });
 
 it("persists and replays a dynamic MCP action capture from D1 history", async () => {

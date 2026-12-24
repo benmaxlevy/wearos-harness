@@ -1,6 +1,6 @@
 # Notes compatibility
 
-Notes uses the existing memory tables, indexes, vector namespace, IDs and mutation journal. No rows are copied. `/setup/notes` is canonical; `/setup/memories` and its detail and form URLs remain supported against the same data. Rolling back to the previous worker therefore exposes the same records under the old URLs. New note tool calls are canonicalized to the legacy memory tool names before computing mutation fingerprints; saved legacy calls continue to replay through the same dispatcher. This preserves legacy-journal idempotency across an interrupted capture and rollback, subject to the capture drain below.
+Notes uses the existing memory tables, indexes, vector namespace, IDs and mutation journal. No rows are copied. `/setup/notes` is the dashboard route; the removed `/setup/memories` alias returns 404. New note tool calls are canonicalized to the legacy memory tool names before computing mutation fingerprints; saved legacy calls continue to replay through the same dispatcher. This preserves legacy-journal idempotency across an interrupted capture and rollback, subject to the capture drain below.
 
 Keep legacy URLs and tool names until old links and saved capture journals have expired or been migrated, including retry and rollback windows. Removal requires a separate migration and explicit verification that no retained history or in-flight capture needs them.
 

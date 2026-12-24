@@ -65,6 +65,27 @@ class QueuedRetryFlowTest {
     }
 
     @Test
+    fun initializationSchedulesQueuedCapturesEvenWhenOffline() = runTest {
+        files.put("/tmp/recovery.m4a", byteArrayOf(1, 2, 3))
+        queueManager.enqueueRecording("recovery", "/tmp/recovery.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")
+        var scheduled = 0
+        val controller = CaptureController(
+            apiClient = apiClient,
+            credentialStore = store,
+            queueManager = queueManager,
+            scope = this,
+            isOnlineProvider = { false },
+            enqueueBackgroundSync = { scheduled++ },
+            readAudioBytes = files.reader,
+            deleteAudioFile = files.deleter,
+        )
+
+        val ready = controller.initialize() as CaptureState.Ready
+        assertEquals(1, ready.pendingCount)
+        assertEquals(1, scheduled)
+    }
+
+    @Test
     fun retryQueuedCapturesSuccessClearsCountAndSetsUnreadDot() = runTest {
         files.put("/tmp/q_ans.m4a", byteArrayOf(1, 2, 3))
         queueManager.enqueueRecording("cap_q_ans", "/tmp/q_ans.m4a", "audio/mp4", "2026-12-19T00:00:00Z", "UTC")

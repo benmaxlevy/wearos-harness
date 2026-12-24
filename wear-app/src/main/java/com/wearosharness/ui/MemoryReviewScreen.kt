@@ -1,26 +1,30 @@
 package com.wearosharness.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.wear.compose.material.Text
 import com.wearosharness.data.RuntimeEndpointFactory
 import com.wearosharness.network.HistoryResult
 import com.wearosharness.network.NotificationMemory
 import com.wearosharness.push.activeGeneration
 import com.wearosharness.settings.SettingsStore
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import java.util.UUID
 
 @Composable
@@ -28,76 +32,69 @@ fun MemoryReviewScreen(eventId: String, generation: String, onBack: () -> Unit) 
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var rows by remember(eventId, generation) { mutableStateOf<List<NotificationMemory>>(emptyList()) }
-    var status by remember(eventId, generation) { mutableStateOf("Loading…") }
-    var confirm by remember(eventId, generation) { mutableStateOf<NotificationMemory?>(null) }
-    var busy by remember(eventId, generation) { mutableStateOf(false) }
-    val settings = SettingsStore(context).current
+    val settingsStore = remember(context) { SettingsStore(context) }
+    val settings by settingsStore.settings.collectAsState(initial = settingsStore.current)
     val endpoint = remember(settings.workerEndpoint) { RuntimeEndpointFactory(context).forSettings(settings) }
-    val credential = endpoint.credentialStore.getCredential()
-    fun authorized(): Boolean = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activeGeneration(context) == generation && SettingsStore(context).current.workerEndpoint == endpoint.endpoint && credential != null && endpoint.credentialStore.getCredential() == credential
-    suspend fun refresh() {
-        if (!authorized()) { rows = emptyList(); status = "Notification unavailable"; return }
-        busy = true; status = "Loading…"
-        val result = endpoint.apiClient.getMemoryNotification(credential!!.deviceToken, eventId)
-        busy = false
-        if (!authorized()) { rows = emptyList(); status = "Notification unavailable"; return }
-        when (result) {
-            is HistoryResult.Success -> { rows = result.value; status = if (rows.isEmpty()) "No memories available" else "Saved memories" }
-            HistoryResult.Unauthorized -> { rows = emptyList(); status = "Link watch again to review" }
-            HistoryResult.NotFound -> { rows = emptyList(); status = "Notification expired or unavailable" }
-            HistoryResult.Unavailable -> { rows = emptyList(); status = "Could not load. Try again." }
-        }
+    var authorizationRevision by remember(endpoint) { mutableIntStateOf(0) }
+    val credential = remember(endpoint, authorizationRevision) { endpoint.credentialStore.getCredential() }
+    fun authorized(): Boolean = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        activeGeneration(context) == generation && settingsStore.current.workerEndpoint == endpoint.endpoint &&
+        credential != null && endpoint.credentialStore.getCredential() == credential
+
+    val controller = remember(eventId, generation, endpoint, credential) {
+        MemoryReviewController(
+            scope = scope,
+            authorized = ::authorized,
+            fetch = { credential?.let { endpoint.apiClient.getMemoryNotification(it.deviceToken, eventId) } ?: HistoryResult.Unauthorized },
+            forget = { memory ->
+                if (credential == null) HistoryResult.Unauthorized else {
+                    val id = memoryMutationId(endpoint.endpoint, credential.deviceId, eventId, memory.id, memory.version)
+                    endpoint.apiClient.forgetNotificationMemory(credential.deviceToken, eventId, memory.id, memory.version, id)
+                }
+            },
+        )
     }
-    DisposableEffect(lifecycle, eventId, generation) {
+    val state by controller.state.collectAsState()
+    var confirm by remember(eventId, generation, controller) { mutableStateOf<NotificationMemory?>(null) }
+
+    DisposableEffect(lifecycle, controller) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) { rows = emptyList(); confirm = null }
-            if (event == Lifecycle.Event.ON_RESUME) scope.launch { refresh() }
+            if (event == Lifecycle.Event.ON_PAUSE) { controller.invalidate(); confirm = null }
+            if (event == Lifecycle.Event.ON_RESUME) controller.refresh()
         }
         lifecycle.addObserver(observer)
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) scope.launch { refresh() }
-        onDispose { lifecycle.removeObserver(observer) }
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) controller.refresh()
+        onDispose { controller.invalidate(); lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(eventId, generation) {
-        while (isActive) {
-            if (!authorized()) { rows = emptyList(); confirm = null }
-            delay(1000)
-        }
+    LaunchedEffect(controller, endpoint) {
+        observeReviewAuthorization(
+            changes = memoryReviewAuthorizationChanges(context, settingsStore, endpoint.credentialStore),
+            authorized = ::authorized,
+            onInvalidated = {
+                controller.invalidate()
+                confirm = null
+            },
+            onRestored = controller::refresh,
+            onChange = { authorizationRevision++ },
+        )
     }
     val selected = confirm?.takeIf { authorized() }
     BackHandler { if (selected != null) confirm = null else onBack() }
     if (selected == null) {
         WearScrollableColumn(horizontalPadding = 32.dp, verticalPadding = 40.dp, spacing = 10.dp) {
-            Text(status, color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-            if (authorized()) rows.forEach { memory ->
+            Text(state.status, color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            if (authorized()) state.rows.forEach { memory ->
                 Text(memory.content, color = WearPalette.TextPrimary, fontSize = 14.sp, textAlign = TextAlign.Center)
-                WearPillButton("Forget", { confirm = memory }, enabled = !busy)
+                WearPillButton("Forget", { confirm = memory }, enabled = !state.busy)
             }
-            if (!busy) WearPillButton("Refresh", { scope.launch { refresh() } })
+            if (!state.busy) WearPillButton("Refresh", controller::refresh)
             WearTextButton("Back", onBack)
         }
     } else {
-        val memory = selected
         WearScrollableColumn(horizontalPadding = 32.dp, verticalPadding = 40.dp, spacing = 10.dp) {
-                Text("Forget this memory?", color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-                WearPillButton("Forget", {
-                    confirm = null
-                    scope.launch {
-                        if (!authorized()) { rows = emptyList(); status = "Notification unavailable"; return@launch }
-                        busy = true
-                        val id = memoryMutationId(endpoint.endpoint, credential!!.deviceId, eventId, memory.id, memory.version)
-                        val result = endpoint.apiClient.forgetNotificationMemory(credential.deviceToken, eventId, memory.id, memory.version, id)
-                        busy = false
-                        if (!authorized()) { rows = emptyList(); status = "Notification unavailable"; return@launch }
-                        when (result) {
-                            is HistoryResult.Success -> { rows = rows.filterNot { it.id == memory.id }; status = if (rows.isEmpty()) "No memories available" else "Saved memories" }
-                            HistoryResult.NotFound -> refresh()
-                            HistoryResult.Unauthorized -> { rows = emptyList(); status = "Link watch again to review" }
-                            HistoryResult.Unavailable -> status = "Could not forget. Try again."
-                        }
-                    }
-                }, enabled = !busy, isPrimary = true)
-                WearTextButton("Cancel", { confirm = null })
+            Text("Forget this memory?", color = WearPalette.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            WearPillButton("Forget", { confirm = null; controller.forget(selected) }, enabled = !state.busy, isPrimary = true)
+            WearTextButton("Cancel", { confirm = null })
         }
     }
 }

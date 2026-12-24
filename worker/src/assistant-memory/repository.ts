@@ -44,12 +44,13 @@ export async function searchAssistantMemoryKeywords(db: D1Database, userId: stri
   return rows.results.map(map);
 }
 type Op = "create" | "update" | "delete";
+export class MemoryMutationConflict extends Error {}
 type Replay = { operation: Op; fingerprint: string; memory_id: string; version: number; claim_token: string; };
 async function replay(db: D1Database, userId: string, identity: MemoryMutationIdentity) {
   return primaryD1(db).prepare("SELECT operation,fingerprint,memory_id,version,claim_token FROM assistant_memory_mutation_replay WHERE user_id=? AND client_capture_id=? AND step_key=?").bind(userId, identity.clientCaptureId, identity.stepKey).first<Replay>();
 }
 function result(row: Replay, identity: MemoryMutationIdentity, op: Op, id: string, expected: number, token?: string): MemoryMutationResult {
-  if (row.operation !== op || row.fingerprint !== identity.fingerprint || row.memory_id !== id) throw new Error("Mutation identity conflict");
+  if (row.operation !== op || row.fingerprint !== identity.fingerprint || row.memory_id !== id) throw new MemoryMutationConflict("Mutation identity conflict");
   return { memoryId: id, version: row.version, replayed: row.claim_token !== token, changed: op !== "update" || row.version !== expected };
 }
 function validate(input: AssistantMemoryInput): AssistantMemoryInput {
@@ -125,7 +126,7 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   if (!row) {
     const current = await getAssistantMemory(db, userId, id);
     if (data?.core && ((op === "create" && !current) || (op === "update" && current?.version === expected))) throw new Error(`Core profile exceeds ${CORE_PROFILE_TOKEN_LIMIT} estimated tokens; shorten or unpin a memory`);
-    throw new Error("Memory not found or version conflict");
+    throw new MemoryMutationConflict("Memory not found or version conflict");
   }
   return result(row, identity, op, id, expected, token);
 }
@@ -137,7 +138,7 @@ export async function updateAssistantMemory(db: D1Database, userId: string, id: 
   if (!current) {
     const concurrent = await replay(db, userId, identity);
     if (concurrent) return result(concurrent, identity, "update", id, expected);
-    throw new Error("Memory not found or version conflict");
+    throw new MemoryMutationConflict("Memory not found or version conflict");
   }
   const data = validate({ content: current.content, core: current.core, ...patch });
   return mutate(db, userId, id, "update", expected, data, identity, now, current.version === expected && current.content === data.content && current.core === data.core);

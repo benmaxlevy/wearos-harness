@@ -5,10 +5,12 @@ import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.data.PendingCaptureDao
 import com.wearosharness.data.PendingCaptureEntity
 import com.wearosharness.data.UnreadAnswerEntity
+import kotlinx.coroutines.flow.MutableSharedFlow
 
 class InMemoryDeviceCredentialStore(
     initialCredential: StoredDeviceCredential? = null,
 ) : DeviceCredentialStore {
+    override val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     private var credential: StoredDeviceCredential? = initialCredential
     private var authPaused: Boolean = false
@@ -25,18 +27,21 @@ class InMemoryDeviceCredentialStore(
         this.credential = credential
         this.authPaused = false
         this.lastUserId = credential.userId
+        changes.tryEmit(Unit)
     }
 
     override fun markAuthRevoked() {
         this.lastUserId = this.credential?.userId ?: this.lastUserId
         this.credential = null
         this.authPaused = true
+        changes.tryEmit(Unit)
     }
 
     override fun clearAll() {
         this.credential = null
         this.authPaused = false
         this.lastUserId = null
+        changes.tryEmit(Unit)
     }
 }
 

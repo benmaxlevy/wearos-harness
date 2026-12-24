@@ -10,10 +10,10 @@ import { updateAssistantMemory } from '../src/assistant-memory/repository';
 const captureId = 'capture-one';
 describe('durable background extraction', () => {
   let db: D1Database;
-  let dispose: () => Promise<void>;
+  let dispose: (() => Promise<void>) | undefined;
   let env: Env;
   beforeAll(async () => { ({db, dispose} = await createMockD1()); });
-  afterAll(async () => { await dispose(); });
+  afterAll(async () => { await dispose?.(); });
   beforeEach(async () => {
     await resetMockD1(db);
     await db.prepare("INSERT INTO users(user_id,google_sub,created_at,updated_at) VALUES('alice','sub','2026','2026')").run();

@@ -1378,6 +1378,44 @@ export function renderToolPermissionsHtml(input: {
   });
 }
 
+function renderConnectionConfirmPage(input: {
+  nav: PageNavContext;
+  csrfToken: string;
+  connection: McpConnectionView;
+  action: "reconnect" | "disable" | "delete";
+  description: string;
+  submitLabel: string;
+  danger?: boolean;
+  notice?: IntegrationNotice;
+  warning?: string | null;
+}): string {
+  const encodedId = encodeURIComponent(input.connection.id);
+  const name = escapeHtml(input.connection.name);
+  const label = input.action.charAt(0).toUpperCase() + input.action.slice(1);
+  return renderPageShell({
+    title: `${label} ${input.connection.name} · Wear OS Capture`,
+    nav: input.nav,
+    narrow: true,
+    body: `
+      ${renderBreadcrumb([
+        { label: "Integrations", href: "/setup/integrations" },
+        { label: input.connection.name, href: `/setup/integrations/${encodedId}` },
+        { label },
+      ])}
+      <section class="card card-stack">
+        <div><h1>${label} ${name}?</h1><p class="muted">${escapeHtml(input.description)}</p></div>
+        ${renderNotice(input.notice)}
+        ${input.warning ? `<div class="notice notice-warn" role="status">${escapeHtml(input.warning)}</div>` : ""}
+        ${input.action === "reconnect" ? `<p class="field-hint">Pending watch approvals bound to previous credentials will not execute under a new grant.</p>` : ""}
+        <form method="post" action="/setup/integrations/${encodedId}/${input.action}" class="button-row">
+          <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
+          <button type="submit" class="btn ${input.danger ? "btn-danger" : "btn-primary"}">${input.submitLabel}</button>
+          <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Cancel</a>
+        </form>
+      </section>`,
+  });
+}
+
 /** Renders `GET /setup/integrations/:id/reconnect` confirmation page. */
 export function renderReconnectConfirmHtml(input: {
   nav: PageNavContext;
@@ -1386,7 +1424,6 @@ export function renderReconnectConfirmHtml(input: {
   notice?: IntegrationNotice;
 }): string {
   const { connection } = input;
-  const encodedId = encodeURIComponent(connection.id);
   const actionDescription =
     connection.authMode === "token"
       ? "Enter a new bearer token or API key to verify and restore this connection."
@@ -1394,31 +1431,9 @@ export function renderReconnectConfirmHtml(input: {
         ? "Re-verify this anonymous MCP endpoint and refresh its tool catalog."
         : "Re-authorize this connection with your OAuth provider and refresh its tool catalog.";
 
-  return renderPageShell({
-    title: `Reconnect ${connection.name} · Wear OS Capture`,
-    nav: input.nav,
-    narrow: true,
-    body: `
-      ${renderBreadcrumb([
-        { label: "Integrations", href: "/setup/integrations" },
-        { label: connection.name, href: `/setup/integrations/${encodedId}` },
-        { label: "Reconnect" },
-      ])}
-      <section class="card card-stack">
-        <div>
-          <h1>Reconnect ${escapeHtml(connection.name)}?</h1>
-          <p class="muted">${escapeHtml(actionDescription)}</p>
-        </div>
-        ${renderNotice(input.notice)}
-        ${connection.lastError ? `<div class="notice notice-warn" role="status">${escapeHtml(connection.lastError)}</div>` : ""}
-        <p class="field-hint">Pending watch approvals bound to previous credentials will not execute under a new grant.</p>
-        <form method="post" action="/setup/integrations/${encodedId}/reconnect" class="button-row">
-          <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-          <button type="submit" class="btn btn-primary">Continue to reconnect</button>
-          <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Cancel</a>
-        </form>
-      </section>
-    `,
+  return renderConnectionConfirmPage({
+    ...input, action: "reconnect", description: actionDescription,
+    submitLabel: "Continue to reconnect", warning: connection.lastError,
   });
 }
 
@@ -1428,30 +1443,10 @@ export function renderDisableConfirmHtml(input: {
   csrfToken: string;
   connection: McpConnectionView;
 }): string {
-  const { connection } = input;
-  const encodedId = encodeURIComponent(connection.id);
-  return renderPageShell({
-    title: `Disable ${connection.name} · Wear OS Capture`,
-    nav: input.nav,
-    narrow: true,
-    body: `
-      ${renderBreadcrumb([
-        { label: "Integrations", href: "/setup/integrations" },
-        { label: connection.name, href: `/setup/integrations/${encodedId}` },
-        { label: "Disable" },
-      ])}
-      <section class="card card-stack">
-        <div>
-          <h1>Disable ${escapeHtml(connection.name)}?</h1>
-          <p class="muted">All tools from this connection will be suppressed immediately. Your saved settings, credentials, and Deny/Ask/Allow permissions stay intact so you can re-enable later.</p>
-        </div>
-        <form method="post" action="/setup/integrations/${encodedId}/disable" class="button-row">
-          <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-          <button type="submit" class="btn btn-primary">Disable connection</button>
-          <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Cancel</a>
-        </form>
-      </section>
-    `,
+  return renderConnectionConfirmPage({
+    ...input, action: "disable",
+    description: "All tools from this connection will be suppressed immediately. Your saved settings, credentials, and Deny/Ask/Allow permissions stay intact so you can re-enable later.",
+    submitLabel: "Disable connection",
   });
 }
 
@@ -1461,30 +1456,10 @@ export function renderDeleteConfirmHtml(input: {
   csrfToken: string;
   connection: McpConnectionView;
 }): string {
-  const { connection } = input;
-  const encodedId = encodeURIComponent(connection.id);
-  return renderPageShell({
-    title: `Delete ${connection.name} · Wear OS Capture`,
-    nav: input.nav,
-    narrow: true,
-    body: `
-      ${renderBreadcrumb([
-        { label: "Integrations", href: "/setup/integrations" },
-        { label: connection.name, href: `/setup/integrations/${encodedId}` },
-        { label: "Delete" },
-      ])}
-      <section class="card card-stack">
-        <div>
-          <h1>Delete ${escapeHtml(connection.name)}?</h1>
-          <p class="muted">This permanently removes the connection, its encrypted tokens (with best-effort OAuth revocation when supported), and its tool permissions. Pending calls cannot rebind to another server.</p>
-        </div>
-        <form method="post" action="/setup/integrations/${encodedId}/delete" class="button-row">
-          <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-          <button type="submit" class="btn btn-danger">Delete connection</button>
-          <a href="/setup/integrations/${encodedId}" class="btn btn-secondary">Cancel</a>
-        </form>
-      </section>
-    `,
+  return renderConnectionConfirmPage({
+    ...input, action: "delete", danger: true,
+    description: "This permanently removes the connection, its encrypted tokens (with best-effort OAuth revocation when supported), and its tool permissions. Pending calls cannot rebind to another server.",
+    submitLabel: "Delete connection",
   });
 }
 

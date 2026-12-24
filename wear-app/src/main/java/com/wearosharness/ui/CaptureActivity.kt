@@ -198,9 +198,6 @@ class CaptureActivity : ComponentActivity() {
             when (initial) {
                 is CaptureState.LinkRequired -> controller.startPairingInBackground(initial.errorMessage)
                 is CaptureState.Ready -> {
-                    if (initial.pendingCount > 0 && isNetworkValidated()) {
-                        UploadCaptureWorker.enqueue(applicationContext)
-                    }
                     if (startRecordingOnCreate) {
                         startOrRequestMicPermission(fresh = true)
                     }

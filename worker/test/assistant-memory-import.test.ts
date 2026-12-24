@@ -44,7 +44,7 @@ describe('memory import', () => {
   });
 
   afterAll(async () => {
-    await dispose();
+    await dispose?.();
   });
 
   afterEach(() => {

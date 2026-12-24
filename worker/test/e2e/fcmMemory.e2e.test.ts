@@ -2,11 +2,16 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import worker, { app } from '../../src/index';
 import { createMockQueue } from '../helpers/mockQueue';
 import { sha256Hex } from '../../src/auth';
-import { claimOutboxJob, finishOutboxJob, getOutboxJob, prepareOutboxInsert } from '../../src/outbox';
+import { claimOutboxJob, getOutboxJob, prepareOutboxInsert } from '../../src/outbox';
 import { createMockD1 } from '../helpers/mockD1';
+import { installTimingSafeEqualShim } from '../helpers/timingSafeEqual';
 import type { Env } from '../../src/types/env';
-let db: D1Database, dispose: () => Promise<void>, env: Env;
-const req=(p:string,i:RequestInit={}) => app.request('https://harness.example'+p,i,env);
+let db: D1Database;
+let dispose: (() => Promise<void>) | undefined;
+let env: Env;
+let restoreTimingSafeEqual: (() => void) | undefined;
+const req = (path: string, init: RequestInit = {}) =>
+  app.request(`https://harness.example${path}`, init, env);
 const json=(v:unknown) => ({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(v)});
 const auth=(t:string)=>({Authorization:`Bearer ${t}`,'Content-Type':'application/json'});
 async function pair(user:string) {
@@ -19,8 +24,36 @@ async function pair(user:string) {
  const poll=await req('/pairing/poll',json({attempt_id:a.attempt_id,poll_secret:a.poll_secret})); expect(poll.status).toBe(200);
  return (await poll.json() as {device_token:string}).device_token;
 }
-beforeAll(async()=>{({db,dispose}=await createMockD1());env={DB:db,GEMINI_MODEL:'test',GEMINI_API_KEY:'test',GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test'};Object.defineProperty(crypto.subtle,'timingSafeEqual',{configurable:true,value:(a:Uint8Array,b:Uint8Array)=>a.length===b.length && a.every((x,i)=>x===b[i])});});
-afterAll(async()=>{await dispose?.();});afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
+beforeAll(async () => {
+  restoreTimingSafeEqual = installTimingSafeEqualShim();
+  try {
+    ({ db, dispose } = await createMockD1());
+    env = {
+      DB: db,
+      GEMINI_MODEL: 'test',
+      GEMINI_API_KEY: 'test',
+      GOOGLE_CLIENT_ID: 'test',
+      GOOGLE_CLIENT_SECRET: 'test',
+    };
+  } catch (error) {
+    restoreTimingSafeEqual();
+    restoreTimingSafeEqual = undefined;
+    throw error;
+  }
+});
+
+afterAll(async () => {
+  try {
+    await dispose?.();
+  } finally {
+    restoreTimingSafeEqual?.();
+  }
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 it('pairs, captures, publishes and delivers one grouped notification, and protects review and forget',async()=>{
  const watch=await pair('alice'), other=await pair('bob');
  const registration=await req('/v1/device/push-token',{method:'PUT',headers:auth(watch),body:JSON.stringify({token:'synthetic-device-token'})});expect(registration.status).toBe(200);const generation=(await registration.json() as {generation:string}).generation;expect(generation).toBeTruthy();

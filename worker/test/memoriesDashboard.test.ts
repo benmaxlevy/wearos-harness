@@ -5,16 +5,15 @@ import { createSession } from "../src/db";
 import { getMemory, listMemories } from "../src/memories/repository";
 import type { Env } from "../src/types/env";
 import { createMockD1 } from "./helpers/mockD1";
+import { installTimingSafeEqualShim } from "./helpers/timingSafeEqual";
 
 describe("Memories dashboard", () => {
   let db: D1Database;
   let dispose: () => Promise<void>;
   let env: Env;
-  const orig = Object.getOwnPropertyDescriptor(crypto.subtle, "timingSafeEqual");
+  let restoreTimingSafeEqual: (() => void) | undefined;
   beforeAll(async () => {
-    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
-      configurable: true, value: (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]),
-    });
+    restoreTimingSafeEqual = installTimingSafeEqualShim();
     ({ db, dispose } = await createMockD1());
     env = { DB: db, GEMINI_API_KEY: "test", GEMINI_MODEL: "test", GOOGLE_CLIENT_ID: "test", GOOGLE_CLIENT_SECRET: "test" };
     for (const user of ["alice", "bob"]) {
@@ -26,9 +25,11 @@ describe("Memories dashboard", () => {
     }
   });
   afterAll(async () => {
-    await dispose?.();
-    if (orig) Object.defineProperty(crypto.subtle, "timingSafeEqual", orig);
-    else Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+    try {
+      await dispose?.();
+    } finally {
+      restoreTimingSafeEqual?.();
+    }
   });
   const request = (path: string, user?: string, fields?: Record<string, string>) => app.request(path, {
     method: fields ? "POST" : "GET",
@@ -43,11 +44,9 @@ describe("Memories dashboard", () => {
     expect((await request(`${base}/new`, "alice", form)).status).toBe(303);
     const memory = (await listMemories(db, "alice"))[0]!;
     expect(memory.tags).toEqual(["Food", "Bob"]);
-    // The old detail URL continues to address the same record, and both routes
-    // share the same storage even after an edit through the new route.
+    // The removed plural alias no longer resolves; canonical Notes stays available.
     const legacy = `/setup/memories/${memory.memoryId}`;
-    expect((await request(legacy, "alice")).status).toBe(200);
-    expect(await (await request(legacy, "alice")).text()).toContain("Cashew allergy");
+    expect((await request(legacy, "alice")).status).toBe(404);
     const list = await request(`${base}?tag=food`, "alice");
     expect(list.status).toBe(200);
     expect(await list.text()).toContain("&lt;script&gt;");
@@ -55,7 +54,7 @@ describe("Memories dashboard", () => {
     expect((await request(`${base}/${memory.memoryId}`, "bob")).status).toBe(404);
     const url = `${base}/${memory.memoryId}`;
     expect((await request(url, "alice", { ...form, version: "1", content: "Cashew and walnut allergy" })).status).toBe(303);
-    expect(await (await request(legacy, "alice")).text()).toContain("Cashew and walnut allergy");
+    expect((await request(`${base}/${memory.memoryId}`, "alice")).status).toBe(200);
     const conflict = await request(url, "alice", { ...form, version: "1", content: "My preserved draft" });
     expect(conflict.status).toBe(409);
     expect(await conflict.text()).toContain("My preserved draft");

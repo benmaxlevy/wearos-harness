@@ -316,7 +316,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
   });
 
   afterAll(async () => {
-    await dispose();
+    await dispose?.();
     if (SUBTLE_DESCRIPTOR) {
       Object.defineProperty(crypto.subtle, "timingSafeEqual", SUBTLE_DESCRIPTOR);
     } else {
@@ -424,7 +424,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect((await db.prepare("SELECT count(*) AS count FROM outbox WHERE status='completed' AND job_type='notes.index'").first<{count:number}>())?.count).toBe(2);
   });
 
-  it("supports Notes/legacy /setup/memories compatibility and isolates Notes from Memory", async () => {
+  it("supports Notes routes and isolates Notes from Memory", async () => {
     const alice = await seedUser("alice");
     const { ctx: noteCtx, tasks: noteTasks } = makeExecutionCtx();
 
@@ -442,18 +442,14 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect(extractLocation(createNoteRes)).toBe("/setup/notes?status=saved");
     await Promise.all(noteTasks);
 
-    // Search via canonical /setup/notes AND legacy /setup/memories
     const notesHtml = await (await dash("/setup/notes?q=bromeliad", alice)).text();
     expect(notesHtml).toContain("Botanical field note");
-    const legacyNotesHtml = await (await dash("/setup/memories?q=bromeliad", alice)).text();
-    expect(legacyNotesHtml).toContain("Botanical field note");
-    const noteId = extractFirstIdFromLinks(legacyNotesHtml, "/setup/notes");
+    const noteId = extractFirstIdFromLinks(notesHtml, "/setup/notes");
 
-    // Legacy detail & edit URL works against the exact same Note record
-    const legacyDetailHtml = await (await dash(`/setup/memories/${encodeURIComponent(noteId)}`, alice)).text();
-    expect(legacyDetailHtml).toContain("bromeliad");
-    const noteVersion = extractVersionInput(legacyDetailHtml);
-    const editNoteRes = await dash(`/setup/memories/${encodeURIComponent(noteId)}`, alice, {
+    const detailHtml = await (await dash(`/setup/notes/${encodeURIComponent(noteId)}`, alice)).text();
+    expect(detailHtml).toContain("bromeliad");
+    const noteVersion = extractVersionInput(detailHtml);
+    const editNoteRes = await dash(`/setup/notes/${encodeURIComponent(noteId)}`, alice, {
       fields: {
         csrf_token: alice.csrf,
         request_id: crypto.randomUUID(),
@@ -551,7 +547,6 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect((await searchMemories(env, "alice", "matcha")).memories).toHaveLength(0);
     expect((await searchMemories(env, "alice", "bicycle")).memories).toHaveLength(0);
     expect(await (await dash("/setup/notes?q=matcha", alice)).text()).not.toContain("unsweetened");
-    expect(await (await dash("/setup/memories?q=matcha", alice)).text()).not.toContain("unsweetened");
   }, 15_000);
 
   it("runs the full unmocked Memory import flow with edit, discard, replace, indexing, and idempotent retry", async () => {
@@ -929,9 +924,8 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
 
     // Bob cannot access, edit, or delete Alice's Notes (canonical or legacy)
     for (const url of [
-      `/setup/notes/${aliceNote.memoryId}`,
       `/setup/notes/${aliceNote.memoryId}/delete`,
-      `/setup/memories/${aliceNote.memoryId}`,
+      `/setup/notes/${aliceNote.memoryId}`,
     ]) {
       expect((await dash(url, bob)).status).toBe(404);
     }

@@ -263,7 +263,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
   });
 
   afterAll(async () => {
-    await dispose();
+    await dispose?.();
   });
 
   beforeEach(async () => {

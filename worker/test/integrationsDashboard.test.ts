@@ -167,7 +167,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
 
   afterAll(async () => {
     vi.restoreAllMocks();
-    await disposeD1();
+    await disposeD1?.();
   });
 
   async function req(
