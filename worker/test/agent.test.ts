@@ -643,19 +643,253 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(mcpCalls).toHaveLength(1);
   });
 
-  it("does not dispatch custom calls from an unjournaled grounded candidate", async () => {
+  it("does not dispatch custom calls from an unjournaled grounded candidate and logs safe metadata", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const createFn = await toolFnName("create_task");
+      const { journal, store } = makeMemoryJournal();
+      const response = {
+        candidates: [{
+          content: {
+            role: "model",
+            parts: [
+              { toolCall: { toolType: "GOOGLE_SEARCH_WEB", args: { query: "secret-query" } } },
+              call(createFn, { title: "one" }),
+            ],
+          },
+          finishReason: "STOP",
+          groundingMetadata: { webSearchQueries: ["secret-query"], searchEntryPoint: { renderedContent: "<div>suggestion</div>" } },
+        }],
+      };
+      const { geminiBodies, mcpCalls } = createRoutingFetch([new Response(JSON.stringify(response))]);
+      await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input, journal)).rejects.toMatchObject({ service: "search_mixed_unavailable" });
+      expect(store.get("search-nonreplayable")).toBe(true);
+      await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input, journal)).rejects.toMatchObject({ service: "search_replay_unavailable" });
+      expect(mcpCalls).toHaveLength(0);
+      expect(geminiBodies).toHaveLength(2);
+      expect((geminiBodies[0]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(true);
+      expect((geminiBodies[0]!.toolConfig as { includeServerSideToolInvocations: boolean }).includeServerSideToolInvocations).toBe(true);
+      expect((geminiBodies[1]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(false);
+      expect(geminiBodies[1]!.toolConfig).toBeUndefined();
+      expect(warnSpy).toHaveBeenNthCalledWith(
+        1,
+        "[capture-agent] Mixed grounded response and functionCall",
+        expect.objectContaining({
+          turn: 0,
+          retrying: true,
+          callNames: [createFn],
+          grounding: [
+            expect.objectContaining({
+              metadataKeys: ["webSearchQueries", "searchEntryPoint"],
+              webSearchQueryCount: 1,
+              nonEmptyQueryCount: 1,
+              hasSearchEntryPoint: true,
+              serverPartCount: 1,
+              serverToolTypes: ["GOOGLE_SEARCH_WEB"],
+            }),
+          ],
+        }),
+      );
+      expect(warnSpy).toHaveBeenNthCalledWith(
+        2,
+        "[capture-agent] Mixed grounded response and functionCall",
+        expect.objectContaining({
+          turn: 0,
+          retrying: false,
+          callNames: [createFn],
+        }),
+      );
+      const logged = JSON.stringify(warnSpy.mock.calls);
+      expect(logged).not.toContain("secret-query");
+      expect(logged).not.toContain("suggestion");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("retries a mixed grounded tool-discovery turn without search and re-enables search afterward", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const createFn = await toolFnName("create_task");
+      const { journal, store } = makeMemoryJournal();
+      const mixedLoad = new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            role: "model",
+            parts: [
+              { toolCall: { toolType: "GOOGLE_SEARCH_WEB", args: { query: "secret-query" } } },
+              load(createFn),
+            ],
+          },
+          finishReason: "STOP",
+          groundingMetadata: {
+            webSearchQueries: ["secret-query"],
+            groundingChunks: [{ web: { uri: "https://rejected.example" } }],
+            searchEntryPoint: { renderedContent: "<div>rejected-suggestion</div>" },
+          },
+        }],
+      }));
+      const groundedFinal = new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            role: "model",
+            parts: [
+              { text: JSON.stringify({ status: "ok", transcript: "q", display_summary: "Done", display_subtitle: "", answer: "It rained." }) },
+            ],
+          },
+          groundingMetadata: {
+            webSearchQueries: ["weather"],
+            groundingChunks: [{ web: { uri: "https://final-1.example" } }, { web: { uri: "https://final-2.example" } }],
+            searchEntryPoint: { renderedContent: "<div>final-suggestions</div>" },
+          },
+        }],
+      }));
+      const { geminiBodies, mcpCalls } = createRoutingFetch([
+        mixedLoad,
+        reply(load(createFn)),
+        reply(call(createFn, { title: "umbrella" })),
+        groundedFinal,
+      ]);
+      const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, { ...input, clientCaptureId: `cap-mixed-recover-${seq}` }, journal);
+      expect(result).toMatchObject({
+        status: "ok",
+        answer: "It rained.",
+        search_used: true,
+        search_source_count: 2,
+        search_suggestions_html: "<div>final-suggestions</div>",
+      });
+      expect(mcpCalls).toEqual([{ toolName: "create_task", args: { title: "umbrella" } }]);
+      expect(geminiBodies).toHaveLength(4);
+      expect((geminiBodies[0]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(true);
+      expect((geminiBodies[1]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(false);
+      expect(geminiBodies[1]!.toolConfig).toBeUndefined();
+      expect(JSON.stringify(geminiBodies[1]!.systemInstruction)).toContain(
+        "Your previous response mixed web search with function calls, which is not allowed in the same turn. Perform any needed function calls first and only use web search in a later final answer turn.",
+      );
+      expect((geminiBodies[2]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(true);
+      expect((geminiBodies[2]!.toolConfig as { includeServerSideToolInvocations: boolean }).includeServerSideToolInvocations).toBe(true);
+      expect((geminiBodies[3]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(true);
+      expect(store.get("gemini-0")).toMatchObject({
+        value: { candidates: [{ content: { parts: [load(createFn)] } }] },
+      });
+      expect(JSON.stringify(store.get("gemini-0"))).not.toContain("groundingMetadata");
+      expect(JSON.stringify(store.get("gemini-0"))).not.toContain("toolCall");
+      for (const value of store.values()) {
+        const serialized = JSON.stringify(value);
+        expect(serialized).not.toContain("secret-query");
+        expect(serialized).not.toContain("rejected.example");
+        expect(serialized).not.toContain("rejected-suggestion");
+        expect(serialized).not.toContain("final-suggestions");
+      }
+      expect(store.get("search-nonreplayable")).toBe(true);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[capture-agent] Mixed grounded response and functionCall",
+        expect.objectContaining({ turn: 0, retrying: true }),
+      );
+      const logged = JSON.stringify(warnSpy.mock.calls);
+      expect(logged).not.toContain("secret-query");
+      expect(logged).not.toContain("rejected.example");
+      expect(logged).not.toContain("rejected-suggestion");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("caps mixed grounded retries to once per capture", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const createFn = await toolFnName("create_task");
+      const { journal, store } = makeMemoryJournal();
+      const mixed = (part: unknown) =>
+        new Response(JSON.stringify({
+          candidates: [{
+            content: { role: "model", parts: [part] },
+            groundingMetadata: { webSearchQueries: ["q"] },
+          }],
+        }));
+      const { geminiBodies, mcpCalls } = createRoutingFetch([
+        mixed(load(createFn)),
+        reply(load(createFn)),
+        mixed(call(createFn, { title: "one" })),
+      ]);
+      await expect(
+        runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, { ...input, clientCaptureId: `cap-mixed-cap-${seq}` }, journal),
+      ).rejects.toMatchObject({ service: "search_mixed_unavailable" });
+      expect(geminiBodies).toHaveLength(3);
+      expect(mcpCalls).toHaveLength(0);
+      expect(store.get("search-nonreplayable")).toBe(true);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenNthCalledWith(
+        1,
+        "[capture-agent] Mixed grounded response and functionCall",
+        expect.objectContaining({ turn: 0, retrying: true }),
+      );
+      expect(warnSpy).toHaveBeenNthCalledWith(
+        2,
+        "[capture-agent] Mixed grounded response and functionCall",
+        expect.objectContaining({ turn: 1, retrying: false }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("fails immediately without retrying when search is disabled and a grounded functionCall arrives", async () => {
     const createFn = await toolFnName("create_task");
-    const { journal } = makeMemoryJournal();
-    const response = {
-      candidates: [{
-        content: { role: "model", parts: [call(createFn, { title: "one" })] },
-        groundingMetadata: { webSearchQueries: ["q"], searchEntryPoint: { renderedContent: "<div>suggestion</div>" } },
-      }],
-    };
-    const { mcpCalls } = createRoutingFetch([new Response(JSON.stringify(response))]);
-    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input, journal)).rejects.toMatchObject({ service: "search_mixed_unavailable" });
-    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input, journal)).rejects.toMatchObject({ service: "search_replay_unavailable" });
+    const { journal, store } = makeMemoryJournal();
+    const { geminiBodies, mcpCalls } = createRoutingFetch([
+      new Response(JSON.stringify({
+        candidates: [{
+          content: { role: "model", parts: [call(createFn, { title: "one" })] },
+          groundingMetadata: { webSearchQueries: ["q"] },
+        }],
+      })),
+    ]);
+    await expect(
+      runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "false" }, userId, { ...input, clientCaptureId: `cap-search-off-${seq}` }, journal),
+    ).rejects.toMatchObject({ status: 502, service: "search_attribution_unavailable" });
+    expect(geminiBodies).toHaveLength(1);
     expect(mcpCalls).toHaveLength(0);
+    expect(store.get("search-nonreplayable")).toBe(true);
+  });
+
+  it("ignores empty or placeholder groundingMetadata on tool-call turns", async () => {
+    const createFn = await toolFnName("create_task");
+    const { journal, store } = makeMemoryJournal();
+    const placeholder = (groundingMetadata: Record<string, unknown>, parts: unknown[]) =>
+      new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts }, groundingMetadata }] }));
+    const { mcpCalls } = createRoutingFetch([
+      placeholder({ webSearchQueries: [], groundingChunks: [], groundingSupports: [] }, [load(createFn)]),
+      placeholder({ webSearchQueries: ["   "], searchEntryPoint: { renderedContent: "  " } }, [call(createFn, { title: "one" })]),
+      reply({ text: JSON.stringify({ status: "ok", transcript: "add task", display_summary: "Done", display_subtitle: "" }) }),
+    ]);
+    const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, { ...input, clientCaptureId: `cap-placeholder-${seq}` }, journal);
+    expect(result.status).toBe("ok");
+    expect(result.search_used).toBeUndefined();
+    expect(result.mcpActions).toHaveLength(1);
+    expect(mcpCalls).toEqual([{ toolName: "create_task", args: { title: "one" } }]);
+    expect(store.has("search-nonreplayable")).toBe(false);
+    expect(store.has("gemini-0")).toBe(true);
+    expect(JSON.stringify(store.get("gemini-0"))).not.toContain("groundingMetadata");
+    expect(JSON.stringify(store.get("gemini-1"))).not.toContain("groundingMetadata");
+  });
+
+  it("treats groundingSupports or searchEntryPoint alone as grounded activity", async () => {
+    const createFn = await toolFnName("create_task");
+    for (const groundingMetadata of [
+      { groundingSupports: [{ segment: {} }] },
+      { searchEntryPoint: { renderedContent: "<div>suggestions</div>" } },
+      { groundingChunks: [{ web: { uri: "https://example.com" } }] },
+    ]) {
+      const { journal } = makeMemoryJournal();
+      createRoutingFetch([
+        new Response(JSON.stringify({
+          candidates: [{ content: { role: "model", parts: [call(createFn, { title: "one" })] }, groundingMetadata }],
+        })),
+      ]);
+      await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input, journal)).rejects.toMatchObject({ service: "search_mixed_unavailable" });
+    }
   });
 
   it("keeps confirmed mcpActions when Search quota fails later", async () => {
