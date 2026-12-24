@@ -31,8 +31,14 @@ export type GeminiGenerateRequest = {
   toolConfig?: { includeServerSideToolInvocations: boolean };
   generationConfig?: { temperature?: number; responseMimeType?: string };
 };
+export type GeminiGroundingMetadata = {
+  webSearchQueries?: string[];
+  searchEntryPoint?: { renderedContent?: string };
+  groundingChunks?: { web?: { uri?: string } }[];
+  groundingSupports?: unknown[];
+};
 export type GeminiGenerateResponse = {
-  candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: { webSearchQueries?: string[]; searchEntryPoint?: { renderedContent?: string }; groundingChunks?: { web?: { uri?: string } }[] } }[];
+  candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: GeminiGroundingMetadata }[];
   usageMetadata?: { promptTokenCount?: number };
 };
 export type GeminiToolDiscovery = { toolNames: string[]; parts: GeminiPart[] };
