@@ -43,6 +43,8 @@ describe("system prompt", () => {
       "Honor an explicit destination between Notes and Memory",
       "Do not repeat identical read-only lookups",
       "broaden filters",
+      "do not silently substitute a different or narrower mutation",
+      "explain what was blocked and ask the user how they want to proceed",
     ]) {
       expect(prompt).toContain(value);
     }
