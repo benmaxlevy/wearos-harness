@@ -562,7 +562,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(geminiBodies).toHaveLength(2);
   });
 
-  it("completes multi-step discovery (list_task_lists -> list_tasks -> update_task -> final JSON) within 5 turns", async () => {
+  it("completes multi-step discovery (list_task_lists -> list_tasks -> update_task -> final JSON) within 10 turns", async () => {
     const listListsFn = await toolFnName("list_task_lists");
     const listTasksFn = await toolFnName("list_tasks");
     const updateTaskFn = await toolFnName("update_task");
@@ -580,7 +580,7 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(result.answer).toBe("Renamed the task.");
   });
 
-  it("uses up to five Gemini turns before returning answer_unavailable for read-only loops", async () => {
+  it("uses up to ten Gemini turns before returning answer_unavailable for read-only loops", async () => {
     const listTasksFn = await toolFnName("list_tasks");
     const { geminiBodies, mcpCalls } = createRoutingFetch([
       reply(load(listTasksFn)),
@@ -588,8 +588,8 @@ describe("capture agent (pure dynamic MCP)", () => {
     ]);
     const result = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `cap-cap-${seq}` });
     expect(result.failure).toMatchObject({ service: "answer_unavailable", status: 502 });
-    expect(geminiBodies).toHaveLength(6);
-    expect(mcpCalls).toHaveLength(5);
+    expect(geminiBodies).toHaveLength(11);
+    expect(mcpCalls).toHaveLength(10);
   });
 
   it("uses Search only for explicit true and never reports ordinary answers as searched", async () => {
@@ -842,16 +842,33 @@ describe("capture agent (pure dynamic MCP)", () => {
       new Response(JSON.stringify({
         candidates: [{
           content: { role: "model", parts: [call(createFn, { title: "one" })] },
-          groundingMetadata: { webSearchQueries: ["q"] },
+          groundingMetadata: { webSearchQueries: ["secret query"] },
         }],
       })),
     ]);
-    await expect(
-      runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "false" }, userId, { ...input, clientCaptureId: `cap-search-off-${seq}` }, journal),
-    ).rejects.toMatchObject({ status: 502, service: "search_attribution_unavailable" });
-    expect(geminiBodies).toHaveLength(1);
-    expect(mcpCalls).toHaveLength(0);
-    expect(store.get("search-nonreplayable")).toBe(true);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "false" }, userId, { ...input, clientCaptureId: `cap-search-off-${seq}` }, journal),
+      ).rejects.toMatchObject({ status: 502, service: "search_attribution_unavailable" });
+      expect(geminiBodies).toHaveLength(1);
+      expect(mcpCalls).toHaveLength(0);
+      expect(store.get("search-nonreplayable")).toBe(true);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[capture-agent] Search attribution unavailable",
+        expect.objectContaining({
+          turn: 0,
+          reason: "search_disabled",
+          searchEnabled: false,
+          sawServerSearch: false,
+          hasSuggestions: false,
+          grounding: [expect.objectContaining({ nonEmptyQueryCount: 1, hasSearchEntryPoint: false })],
+        }),
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("secret query");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it("ignores empty or placeholder groundingMetadata on tool-call turns", async () => {
@@ -907,9 +924,29 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(mcpCalls).toHaveLength(1);
   });
 
-  it("fails closed when grounding lacks associated suggestions", async () => {
-    createRoutingFetch([new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "{}" }] }, groundingMetadata: { webSearchQueries: ["q"] } }] }))]);
-    await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input)).rejects.toMatchObject({ service: "search_attribution_unavailable" });
+  it("fails closed and logs structural grounding metadata when grounding lacks associated suggestions", async () => {
+    createRoutingFetch([new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "{}" }] }, groundingMetadata: { webSearchQueries: ["private query"] } }] }))]);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input)).rejects.toMatchObject({ service: "search_attribution_unavailable" });
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[capture-agent] Search attribution unavailable",
+        expect.objectContaining({
+          turn: 0,
+          reason: "missing_suggestions",
+          searchEnabled: true,
+          sawServerSearch: true,
+          hasSuggestions: false,
+          callsCount: 0,
+          textLength: 2,
+          partKeys: ["text"],
+          grounding: [expect.objectContaining({ nonEmptyQueryCount: 1, hasSearchEntryPoint: false })],
+        }),
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("private query");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it("rejects unknown non-MCP tool names and empty transcripts", async () => {

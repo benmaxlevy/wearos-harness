@@ -702,6 +702,7 @@ class WorkerApiClient(
             "stale_capture", "write_outcome_unknown", "approval_invalidated", "approval_denied",
             "approval_unavailable", "legacy_integration_removed", "tool_denied",
             "connection_disabled", "connection_authorization_required", "authorization_changed",
+            "search_attribution_unavailable",
         )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 

@@ -31,7 +31,7 @@ import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 import { fetchJson, UpstreamError } from "./utils/http";
 
 const AGENT_TIME_BUDGET_MS = 45_000;
-const MAX_AGENT_TURNS = 5;
+const MAX_AGENT_TURNS = 10;
 const MAX_DISCOVERY_TURNS = 2;
 const LOAD_TOOLS: GeminiFunctionDeclaration = {
   name: "load_tools",
@@ -314,9 +314,30 @@ export async function runCaptureAgent(
       const candidate = candidates[0];
       const finishReason = candidate?.finishReason;
       const metadata = candidate?.groundingMetadata;
+      const logSearchAttributionUnavailable = (
+        reason: "search_disabled" | "missing_suggestions" | "max_turns_after_search",
+        extra: Record<string, unknown> = {},
+      ) => {
+        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+        console.error("[capture-agent] Search attribution unavailable", {
+          captureId: fallbackCaptureId,
+          turn,
+          model: env.GEMINI_MODEL,
+          finishReason,
+          reason,
+          searchEnabled,
+          sawServerSearch,
+          hasSuggestions: Boolean(suggestions),
+          sourceCount: sources.size,
+          partKeys: [...new Set(parts.flatMap((part) => (part && typeof part === "object" ? Object.keys(part) : [])))],
+          ...extra,
+          grounding: summarizeGroundingForLog(candidates),
+        });
+      };
       const grounded = candidates.some(hasGroundingActivity);
       if (grounded && !searchEnabled) {
         if (!searched && journal) await journal.put("search-nonreplayable", true);
+        logSearchAttributionUnavailable("search_disabled");
         throw new UpstreamError(502, "search_attribution_unavailable");
       }
       const saveTurn = async (discovery?: GeminiToolDiscovery) => {
@@ -413,10 +434,9 @@ export async function runCaptureAgent(
         .join("");
       const final = () => {
         if (sawServerSearch && !suggestions) {
-          console.error("[capture-agent] Search attribution unavailable on final turn", {
-            captureId: fallbackCaptureId,
-            turn,
-            finishReason,
+          logSearchAttributionUnavailable("missing_suggestions", {
+            callsCount: calls.length,
+            textLength: text.length,
           });
           throw new UpstreamError(502, "search_attribution_unavailable");
         }
@@ -483,7 +503,13 @@ export async function runCaptureAgent(
         };
       };
       if (!calls.length) {
-        if (sawServerSearch && !suggestions) throw new UpstreamError(502, "search_attribution_unavailable");
+        if (sawServerSearch && !suggestions) {
+          logSearchAttributionUnavailable("missing_suggestions", {
+            callsCount: 0,
+            textLength: text.length,
+          });
+          throw new UpstreamError(502, "search_attribution_unavailable");
+        }
         const summary = final();
         await saveTurn();
         return summary;
@@ -666,7 +692,12 @@ export async function runCaptureAgent(
       )
         throw new UpstreamError(502, "answer_unavailable");
       if (executionTurns === MAX_AGENT_TURNS) {
-        if (sawServerSearch) throw new UpstreamError(502, "search_attribution_unavailable");
+        if (sawServerSearch) {
+          logSearchAttributionUnavailable("max_turns_after_search", {
+            callsCount: calls.length,
+          });
+          throw new UpstreamError(502, "search_attribution_unavailable");
+        }
         return synthesize();
       }
     }

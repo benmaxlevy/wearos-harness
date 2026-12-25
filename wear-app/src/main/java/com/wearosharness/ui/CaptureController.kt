@@ -1021,6 +1021,7 @@ internal fun formatQueueSyncError(message: String): String {
         normalized.contains("rate limit") -> "Rate limit reached"
         normalized == "integration unavailable" -> "Integration unavailable"
         normalized == "tool unavailable" -> "Tool unavailable"
+        normalized == "search unavailable" -> "Search unavailable"
         normalized == "could not finish answer" -> "Could not finish answer"
         normalized == "service unavailable" || normalized == "server unavailable" ||
             normalized == "upstream error" || normalized.startsWith("server error") -> "Service unavailable"

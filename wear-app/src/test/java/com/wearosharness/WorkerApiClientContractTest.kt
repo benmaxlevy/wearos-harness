@@ -65,6 +65,11 @@ class WorkerApiClientContractTest {
         assertEquals("write_outcome_unknown", unknown.errorCode)
         assertEquals("cap-u", unknown.partialCapture?.captureId)
 
+        server.enqueue(MockResponse().setResponseCode(502).setBody("""{"error":"search_attribution_unavailable","display_summary":"Search unavailable"}"""))
+        val searchUnavailable = client.uploadCapture("token", byteArrayOf(3), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-3s") as CaptureApiOutcome.PermanentError
+        assertEquals("search_attribution_unavailable", searchUnavailable.errorCode)
+        assertEquals("Search unavailable", searchUnavailable.displaySummary)
+
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"connection_authorization_required","display_summary":"Reconnect Remote","provider":"mcp","connection_id":"conn","connection_name":"Remote service"}"""))
         val auth = client.uploadCapture("token", byteArrayOf(4), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-4") as CaptureApiOutcome.GoogleAuthRequired
         assertEquals("conn", auth.connectionId)

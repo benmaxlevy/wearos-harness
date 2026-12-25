@@ -1579,7 +1579,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect((await getInvocationByStep(db, userId, cap, "tool-0-0"))?.status).toBe("failed");
   });
 
-  it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 5-turn limit", async () => {
+  it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 10-turn limit", async () => {
     const conn = await createConnection(db, userId, {
       name: "Search",
       endpointUrl: "https://search.example/mcp",
@@ -1621,7 +1621,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const res = await postCapture("Find docs forever", nextUuid());
     expect(res.status).toBe(502);
     expect(((await res.json()) as { error: string }).error).toBe("answer_unavailable");
-    expect(geminiCalls).toBe(6);
+    expect(geminiCalls).toBe(11);
   });
 
   it("updates grant_id across OAuth token refresh before server elicitation and eagerly cancels pending on credential replacement", async () => {
