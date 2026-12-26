@@ -19,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -113,6 +114,11 @@ internal class AnswerReadingState(
 
     internal fun setAutoScroll(job: Job?) { autoScroll = job }
 
+    internal fun stopAutoScroll() {
+        autoScroll?.cancel()
+        autoScroll = null
+    }
+
     internal fun beginGesture() {
         fingerDown = true
         moved = false
@@ -187,7 +193,7 @@ internal fun rememberAnswerReadingState(captureId: Any?, finished: Boolean): Ans
     }
     LaunchedEffect(reading, finished) {
         if (!finished) reading.restoreControls()
-        else reading.setAutoScroll(null)
+        else reading.stopAutoScroll()
     }
     LaunchedEffect(reading, finished) {
         if (!finished) {
@@ -207,10 +213,8 @@ internal fun rememberAnswerReadingState(captureId: Any?, finished: Boolean): Ans
 }
 
 /** Observes consumed touch movement while leaving the normal scroll and fling handling intact. */
-internal fun Modifier.answerReadingInput(reading: AnswerReadingState): Modifier = composedReadingInput(reading)
-
-private fun Modifier.composedReadingInput(reading: AnswerReadingState): Modifier = this
-    .nestedScroll(object : NestedScrollConnection {
+internal fun Modifier.answerReadingInput(reading: AnswerReadingState): Modifier = composed {
+    val connection = remember(reading) { object : NestedScrollConnection {
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
             if (source == NestedScrollSource.UserInput) reading.beforeUserScroll(available.y)
             return Offset.Zero
@@ -223,8 +227,8 @@ private fun Modifier.composedReadingInput(reading: AnswerReadingState): Modifier
             reading.scheduleRestore()
             return Velocity.Zero
         }
-    })
-    .pointerInput(reading) {
+    } }
+    this.nestedScroll(connection).pointerInput(reading) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             reading.beginGesture()
@@ -236,3 +240,5 @@ private fun Modifier.composedReadingInput(reading: AnswerReadingState): Modifier
             } while (event.changes.any { it.pressed })
         }
     }
+
+}
