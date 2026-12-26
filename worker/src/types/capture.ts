@@ -69,6 +69,8 @@ export type CaptureStreamEvent =
 
 export type CaptureAgentJournal = {
   decision?: ApprovalDecision;
+  leaseToken?: string;
+  checkAdmission?(): Promise<boolean>;
   get<T>(stepKey: string): Promise<T | null>;
   put(stepKey: string, value: unknown): Promise<void>;
   addPromptTokens?(count: number): Promise<void>;

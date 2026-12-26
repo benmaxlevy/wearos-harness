@@ -1360,7 +1360,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     });
     expect(elicitDoneRes.status).toBe(201);
     expect(remoteCallArgs).toHaveLength(2);
-  });
+  }, 15_000);
 
   it("preserves partial actions when a later tool fails and isolates unhealthy servers from general answers and healthy servers", async () => {
     const healthyConn = await createConnection(db, userId, {

@@ -47,7 +47,7 @@ export type GeminiJournalTurn = {
   lazyLoading?: true;
   discovery?: GeminiToolDiscovery;
 };
-export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript" | "no_integrations";
+export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript" | "no_integrations" | "stopped";
 export type AgentFinalSummary = {
   status: AgentStatus;
   transcript: string;
@@ -68,6 +68,8 @@ export type AgentInput = (
   context?: GeminiContent[];
   clientCaptureId?: string;
   mcpDispatchOptions?: DynamicMcpDispatchOptions;
+  stopSignal?: AbortSignal;
+  checkAdmission?: () => Promise<boolean>;
   onStreamEvent?: (event: CaptureStreamEvent) => void;
 };
 export type AgentResult = AgentFinalSummary & {

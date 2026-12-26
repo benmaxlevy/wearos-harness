@@ -5,13 +5,16 @@ import { dispatchMemory } from "./memories/dispatch";
 import { listMemoryTags } from "./memories/repository";
 import type { CaptureAction, CaptureStreamStage } from "./types/capture";
 import {
+  McpApprovalRequired,
   McpExecutionError,
   dispatchDynamicMcpTool,
   replayExistingMcpInvocation,
 } from "./integrations/dispatcher";
+import { invalidatePendingApprovalsForCapture } from "./integrations/journal";
 import { listEnabledCatalogToolsForUser } from "./integrations/registry";
 import { buildDynamicToolCatalog, sanitizeInlineText } from "./integrations/schema";
-import type { CaptureAgentJournal } from "./types/capture";
+import { admitCaptureWork } from "./db";
+import { STOPPED_DISPLAY_SUMMARY, type CaptureAgentJournal } from "./types/capture";
 import type { Env } from "./types/env";
 import type {
   AgentInput,
@@ -28,7 +31,13 @@ import type { DynamicMcpExecutionSummary, DynamicMcpToolBinding } from "./types/
 import { buildSystemPrompt } from "./tools";
 import { arrayBufferToBase64 } from "./utils/base64";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
-import { fetchJson, streamGeminiGenerateContent, UpstreamError } from "./utils/http";
+import {
+  CaptureStoppedError,
+  combineAbortSignals,
+  fetchJson,
+  streamGeminiGenerateContent,
+  UpstreamError,
+} from "./utils/http";
 import { createStreamingJsonExtractor, type StreamingJsonCandidate } from "./utils/streamingJson";
 
 const AGENT_TIME_BUDGET_MS = 45_000;
@@ -246,6 +255,20 @@ export async function runCaptureAgent(
   const transcript = input.kind === "text" ? input.transcript : "";
   const deadlineMs = Date.now() + AGENT_TIME_BUDGET_MS;
   const fallbackCaptureId = input.clientCaptureId ?? crypto.randomUUID();
+  const checkAdmissionFn =
+    input.checkAdmission ??
+    journal?.checkAdmission ??
+    (journal?.leaseToken && input.clientCaptureId
+      ? () => admitCaptureWork(env.DB, userId, input.clientCaptureId!, journal.leaseToken!)
+      : undefined);
+  const effectiveLeaseToken = input.mcpDispatchOptions?.leaseToken ?? journal?.leaseToken;
+  let lastKnownTranscript = transcript;
+  const ensureAdmitted = async () => {
+    if (input.stopSignal?.aborted) throw new CaptureStoppedError();
+    if (checkAdmissionFn && !(await checkAdmissionFn())) {
+      throw new CaptureStoppedError();
+    }
+  };
   const enabledTools = await listEnabledCatalogToolsForUser(env.DB, userId);
   const dynamicCatalog = await buildDynamicToolCatalog(
     enabledTools,
@@ -318,22 +341,23 @@ export async function runCaptureAgent(
   let lastStageKey = "";
   let transcriptEmitted = false;
   const emitStage = (stage: CaptureStreamStage, label: string) => {
-    if (!onStreamEvent) return;
+    if (!onStreamEvent || input.stopSignal?.aborted) return;
     const key = `${stage}:${label}`;
     if (key === lastStageKey) return;
     lastStageKey = key;
     onStreamEvent({ type: "stage", data: { stage, label } });
   };
   const emitTranscript = (text: string | undefined) => {
-    if (!onStreamEvent || transcriptEmitted || typeof text !== "string") return;
-    if (text.length > MAX_EARLY_TRANSCRIPT_CHARS) return;
+    if (typeof text !== "string" || text.length > MAX_EARLY_TRANSCRIPT_CHARS) return;
     const trimmed = text.trim();
     if (!trimmed) return;
+    if (!lastKnownTranscript.trim()) lastKnownTranscript = trimmed;
+    if (!onStreamEvent || transcriptEmitted || input.stopSignal?.aborted) return;
     transcriptEmitted = true;
     onStreamEvent({ type: "transcript", data: { text: trimmed } });
   };
   const emitCandidate = (candidateEvent: StreamingJsonCandidate) => {
-    if (!onStreamEvent) return;
+    if (!onStreamEvent || input.stopSignal?.aborted) return;
     if (candidateEvent.type === "transcript") {
       emitTranscript(candidateEvent.data.text);
       return;
@@ -361,10 +385,24 @@ export async function runCaptureAgent(
   let suggestions: string | undefined;
   const sources = new Set<string>();
 
+  const stoppedResult = (failure?: unknown): AgentResult => ({
+    status: "stopped",
+    transcript: lastKnownTranscript,
+    actions,
+    ...(mcpActions.length ? { mcpActions } : {}),
+    ...(recalledMemoryIds.size ? { memory_recall_count: recalledMemoryIds.size } : {}),
+    ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
+    ...(searched && sources.size ? { search_used: true, search_source_count: sources.size } : {}),
+    ...(failure !== undefined ? { failure } : {}),
+    display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
+    display_subtitle: "",
+  });
+
   const run = async (): Promise<AgentResult> => {
     if (journal && (await journal.get("search-nonreplayable")))
       throw new UpstreamError(409, "search_replay_unavailable");
     for (let turn = 0; turn < MAX_AGENT_TURNS + MAX_DISCOVERY_TURNS; turn++) {
+      await ensureAdmitted();
       if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
       if (sawServerSearch) {
         emitStage("searching_web", "Searching the web...");
@@ -446,71 +484,83 @@ export async function runCaptureAgent(
         generationConfig: { temperature: 0.1 },
       });
       const generate = async () => {
+        await ensureAdmitted();
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`;
+        const { signal, cleanup } = combineAbortSignals(
+          input.stopSignal,
+          AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
+        );
         const init: RequestInit = {
           method: "POST",
-          signal: AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
+          signal,
           headers: {
             "Content-Type": "application/json",
             "x-goog-api-key": env.GEMINI_API_KEY,
           },
           body: requestBody,
         };
-        if (!onStreamEvent) {
-          return fetchJson<GeminiGenerateResponse>(url, init, "gemini");
-        }
-        bufferedCandidates = [];
-        bufferedChars = 0;
-        bufferOverflowed = false;
-        const extractor = createStreamingJsonExtractor();
-        const pushCandidates = (candidatesToHandle: StreamingJsonCandidate[]) => {
-          if (candidatesToHandle.length === 0) return;
-          if (canStreamFinalJson) {
-            for (const event of candidatesToHandle) emitCandidate(event);
-            return;
+        try {
+          if (!onStreamEvent) {
+            return await fetchJson<GeminiGenerateResponse>(url, init, "gemini");
           }
-          if (bufferOverflowed) return;
-          for (const event of candidatesToHandle) {
-            bufferedChars += event.data.text.length;
-            if (bufferedChars > MAX_BUFFERED_ANSWER_CHARS) {
-              bufferOverflowed = true;
-              bufferedCandidates = [];
+          bufferedCandidates = [];
+          bufferedChars = 0;
+          bufferOverflowed = false;
+          const extractor = createStreamingJsonExtractor();
+          const pushCandidates = (candidatesToHandle: StreamingJsonCandidate[]) => {
+            if (candidatesToHandle.length === 0 || signal.aborted) return;
+            if (canStreamFinalJson) {
+              for (const event of candidatesToHandle) emitCandidate(event);
               return;
             }
-            bufferedCandidates.push(event);
-          }
-        };
-        const streamed = await streamGeminiGenerateContent(url, init, {
-          onTextDelta: (delta) => {
-            if (extractor.failed || (!canStreamFinalJson && bufferOverflowed)) return;
-            const emitted = extractor.push(delta);
+            if (bufferOverflowed) return;
+            for (const event of candidatesToHandle) {
+              bufferedChars += event.data.text.length;
+              if (bufferedChars > MAX_BUFFERED_ANSWER_CHARS) {
+                bufferOverflowed = true;
+                bufferedCandidates = [];
+                return;
+              }
+              bufferedCandidates.push(event);
+            }
+          };
+          const streamed = await streamGeminiGenerateContent(url, init, {
+            onTextDelta: (delta) => {
+              if (signal.aborted || extractor.failed || (!canStreamFinalJson && bufferOverflowed)) return;
+              const emitted = extractor.push(delta);
+              if (extractor.failed) {
+                if (!canStreamFinalJson) bufferedCandidates = [];
+                return;
+              }
+              pushCandidates(emitted);
+            },
+          });
+          if (signal.aborted) throw new CaptureStoppedError();
+          if (!extractor.failed) {
+            const tail = extractor.finish();
             if (extractor.failed) {
               if (!canStreamFinalJson) bufferedCandidates = [];
-              return;
+            } else {
+              pushCandidates(tail);
             }
-            pushCandidates(emitted);
-          },
-        });
-        if (!extractor.failed) {
-          const tail = extractor.finish();
-          if (extractor.failed) {
-            if (!canStreamFinalJson) bufferedCandidates = [];
-          } else {
-            pushCandidates(tail);
           }
+          return streamed;
+        } finally {
+          cleanup();
         }
-        return streamed;
       };
       const generateWithRetry = async () => {
         try {
           return await generate();
         } catch (error) {
+          if (error instanceof CaptureStoppedError) throw error;
           if (
             !(error instanceof UpstreamError) ||
             ![500, 502, 503, 504].includes(error.status) ||
             (error.reason !== "http_error" && error.reason !== "network_failure") ||
             Date.now() + 2_000 >= deadlineMs
           ) throw error;
+          await ensureAdmitted();
           console.warn("[capture-agent] Retrying Gemini request", {
             captureId: fallbackCaptureId,
             turn,
@@ -518,11 +568,26 @@ export async function runCaptureAgent(
             status: error.status,
             reason: error.reason,
           });
-          await new Promise((resolve) => setTimeout(resolve, 500));
+          await new Promise<void>((resolve, reject) => {
+            if (input.stopSignal?.aborted) {
+              reject(new CaptureStoppedError());
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new CaptureStoppedError());
+            };
+            const timer = setTimeout(() => {
+              input.stopSignal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, 500);
+            input.stopSignal?.addEventListener("abort", onAbort, { once: true });
+          });
           return generate();
         }
       };
       const response = previous?.value ?? (await generateWithRetry().catch((error) => {
+        if (error instanceof CaptureStoppedError) throw error;
         console.error("[capture-agent] Gemini request failed", {
           captureId: fallbackCaptureId,
           turn,
@@ -535,6 +600,7 @@ export async function runCaptureAgent(
         });
         throw error;
       }));
+      await ensureAdmitted();
       const promptTokens = response?.usageMetadata?.promptTokenCount;
       if (!previous && typeof promptTokens === "number" && Number.isSafeInteger(promptTokens) && promptTokens >= 0) {
         await journal?.addPromptTokens?.(promptTokens);
@@ -569,7 +635,10 @@ export async function runCaptureAgent(
         logSearchAttributionUnavailable("search_disabled");
         throw new UpstreamError(502, "search_attribution_unavailable");
       }
-      const saveTurn = async (discovery?: GeminiToolDiscovery) => {
+      const saveTurn = async (discovery?: GeminiToolDiscovery, alreadyAdmitted = false) => {
+        if (!alreadyAdmitted) {
+          await ensureAdmitted();
+        }
         if (journal && !previous && !searched && candidate) {
           const { groundingMetadata: _ignored, ...sanitizedCandidate } = candidate;
           await journal.put(`gemini-${turn}`, {
@@ -636,6 +705,7 @@ export async function runCaptureAgent(
             grounding: summarizeGroundingForLog(candidates),
           });
           if (willRetry) {
+            await ensureAdmitted();
             mixedSearchCorrectionTurn = turn;
             lastCorrectionReason = "mixed";
             turn--;
@@ -746,6 +816,9 @@ export async function runCaptureAgent(
         }
         const summary = final();
         await saveTurn();
+        if (journal && !previous && !searched && candidate) {
+          await ensureAdmitted();
+        }
         if (!canStreamFinalJson && !bufferOverflowed) {
           for (const event of bufferedCandidates) emitCandidate(event);
         }
@@ -767,6 +840,7 @@ export async function runCaptureAgent(
             callCount: calls.length,
           });
           if (!previous && !searched && discoveryCorrectionTurn !== turn && Date.now() + 2_000 < deadlineMs) {
+            await ensureAdmitted();
             discoveryCorrectionTurn = turn;
             lastCorrectionReason = "discovery";
             turn--;
@@ -774,6 +848,7 @@ export async function runCaptureAgent(
           }
           throw new UpstreamError(502, "gemini", "invalid_tool_discovery");
         }
+        await ensureAdmitted();
         discoveryTurns++;
         emitTranscript(firstUsableTranscript);
         // Restore the original discovery result on retry, including tools that
@@ -841,14 +916,16 @@ export async function runCaptureAgent(
         }
       }
       if (executionTurns >= MAX_AGENT_TURNS) throw new UpstreamError(502, "answer_unavailable");
+      await ensureAdmitted();
       executionTurns++;
       emitTranscript(firstUsableTranscript);
       if (previous && !previous.lazyLoading) {
         for (const call of calls) loadedTools.add(call.name);
       }
-      await saveTurn();
+      await saveTurn(undefined, true);
       const values: unknown[] = [];
       for (const [index, command] of calls.entries()) {
+        await ensureAdmitted();
         if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
         const stepKey = `tool-${executionTurns - 1}-${index}`;
         emitStage(
@@ -856,7 +933,17 @@ export async function runCaptureAgent(
           toolStageLabel(command.name, dynamicCatalog.byFunctionName.get(command.name)),
         );
         if (isAssistantMemoryTool(command.name)) {
-          const dispatched = await dispatchAssistantMemory(env, userId, fallbackCaptureId, stepKey, command.name, command.args);
+          const dispatched = await dispatchAssistantMemory(
+            env,
+            userId,
+            fallbackCaptureId,
+            stepKey,
+            command.name,
+            command.args,
+            checkAdmissionFn || effectiveLeaseToken !== undefined
+              ? { checkAdmission: checkAdmissionFn, leaseToken: effectiveLeaseToken }
+              : undefined,
+          );
           if (command.name === "recall" && Array.isArray(dispatched.response.memories)) {
             for (const memory of dispatched.response.memories) {
               if (
@@ -875,7 +962,18 @@ export async function runCaptureAgent(
           continue;
         }
         if (isNoteTool(command.name)) {
-          const dispatched = await dispatchMemory(env, userId, fallbackCaptureId, stepKey, input.recordedAt, command.name, command.args);
+          const dispatched = await dispatchMemory(
+            env,
+            userId,
+            fallbackCaptureId,
+            stepKey,
+            input.recordedAt,
+            command.name,
+            command.args,
+            checkAdmissionFn || effectiveLeaseToken !== undefined
+              ? { checkAdmission: checkAdmissionFn, leaseToken: effectiveLeaseToken }
+              : undefined,
+          );
           if (dispatched.action) actions.push(dispatched.action);
           values.push(dispatched.response);
           continue;
@@ -887,6 +985,9 @@ export async function runCaptureAgent(
             userId,
             fallbackCaptureId,
             stepKey,
+            checkAdmissionFn || effectiveLeaseToken !== undefined
+              ? { checkAdmission: checkAdmissionFn, leaseToken: effectiveLeaseToken }
+              : undefined,
           );
           if (replayed) {
             mcpActions.push(replayed.summary);
@@ -912,6 +1013,8 @@ export async function runCaptureAgent(
           options: {
             ...input.mcpDispatchOptions,
             timeoutMs: Math.min(configuredTimeout, remainingMs),
+            ...(checkAdmissionFn ? { checkAdmission: checkAdmissionFn } : {}),
+            ...(effectiveLeaseToken !== undefined ? { leaseToken: effectiveLeaseToken } : {}),
           },
         });
         mcpActions.push(dispatched.summary);
@@ -938,6 +1041,7 @@ export async function runCaptureAgent(
       )
         throw new UpstreamError(502, "answer_unavailable");
       if (executionTurns === MAX_AGENT_TURNS) {
+        await ensureAdmitted();
         if (sawServerSearch) {
           logSearchAttributionUnavailable("max_turns_after_search", {
             callsCount: calls.length,
@@ -947,6 +1051,7 @@ export async function runCaptureAgent(
         return synthesize();
       }
     }
+    await ensureAdmitted();
     return synthesize();
   };
 
@@ -954,10 +1059,25 @@ export async function runCaptureAgent(
   try {
     outcome = await run();
   } catch (error) {
+    if (error instanceof CaptureStoppedError) {
+      return stoppedResult();
+    }
+    const stoppedNow =
+      Boolean(input.stopSignal?.aborted) ||
+      (checkAdmissionFn ? !(await checkAdmissionFn().catch(() => true)) : false);
+    if (stoppedNow) {
+      if (error instanceof McpApprovalRequired) {
+        if (input.clientCaptureId) {
+          await invalidatePendingApprovalsForCapture(env.DB, userId, input.clientCaptureId).catch(() => {});
+        }
+        return stoppedResult();
+      }
+      return stoppedResult(error);
+    }
     if (!mcpActions.length && !actions.length) throw error;
     return { ...result("ok", "Some changes completed"), failure: error };
   }
-  if (outcome.status !== "ok" && (mcpActions.length || actions.length))
+  if (outcome.status !== "ok" && outcome.status !== "stopped" && (mcpActions.length || actions.length))
     return { ...result("ok", "Some changes completed"), failure: new UpstreamError(502, "gemini") };
   return outcome;
 }

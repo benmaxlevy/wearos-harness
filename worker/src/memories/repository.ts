@@ -1,5 +1,6 @@
 import { prepareOutboxInsert } from '../outbox';
-import { primaryD1 } from "../db";
+import { admitCaptureWork, primaryD1 } from "../db";
+import { CaptureStoppedError } from "../utils/http";
 import type { Memory, MemoryInput, MemoryMutationIdentity, MemoryMutationResult } from "../types/memories";
 
 type Row = {
@@ -139,12 +140,16 @@ async function mutate(
        AND NOT EXISTS(SELECT 1 FROM memory_mutation_replay WHERE user_id=? AND memory_id=?)`
     : "EXISTS(SELECT 1 FROM memories WHERE user_id=? AND memory_id=? AND version=?)";
 
+  const captureGuard = identity.captureLeaseToken !== undefined
+    ? `AND EXISTS(SELECT 1 FROM capture_state cs WHERE cs.user_id=? AND cs.client_capture_id=? AND cs.lease_token=? AND cs.stop_requested_at IS NULL AND cs.response_json IS NULL)`
+    : "";
   const statements: D1PreparedStatement[] = [
     db.prepare(`INSERT OR IGNORE INTO memory_mutation_replay
       (user_id,client_capture_id,step_key,operation,fingerprint,memory_id,version,claim_token)
-      SELECT ?,?,?,?,?,?,?,? WHERE ${condition}`).bind(
+      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${captureGuard}`).bind(
       userId, identity.clientCaptureId, identity.stepKey, operation, identity.fingerprint, id,
       version, token, userId, id, ...(operation === "create" ? [userId, id] : [expected]),
+      ...(identity.captureLeaseToken !== undefined ? [userId, identity.clientCaptureId, identity.captureLeaseToken] : []),
     ),
   ];
 
@@ -188,7 +193,15 @@ async function mutate(
   }
   await db.batch(statements);
   const row = await getReplay(db, userId, identity);
-  if (!row) throw new Error("Memory not found or version conflict");
+  if (!row) {
+    if (
+      identity.captureLeaseToken !== undefined &&
+      !(await admitCaptureWork(db, userId, identity.clientCaptureId, identity.captureLeaseToken))
+    ) {
+      throw new CaptureStoppedError();
+    }
+    throw new Error("Memory not found or version conflict");
+  }
   return verifyReplay(row, identity, operation, id, expected, token);
 }
 

@@ -17,7 +17,10 @@ import type {
 } from "../types/integrations";
 import type { ApprovalDecision } from "../types/mcp";
 import type { McpToolCallContinuation } from "../types/mcpClient";
+import { admitCaptureWork } from "../db";
+import { CaptureStoppedError } from "../utils/http";
 import {
+  cancelClaimedUnsentInvocation,
   cancelPendingInvocation,
   claimApprovedInvocation,
   claimDirectInvocation,
@@ -26,6 +29,7 @@ import {
   denyPendingInvocation,
   failInvocation,
   getInvocationByStep,
+  invalidatePendingApprovalsForCapture,
   markInvocationUnknownOutcome,
   saveElicitationChallenge,
 } from "./journal";
@@ -246,6 +250,23 @@ function extractSecretValues(headers: Record<string, string>): string[] {
   return secrets;
 }
 
+async function ensureDispatchAdmitted(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  options: DynamicMcpDispatchOptions,
+): Promise<void> {
+  if (options.checkAdmission) {
+    if (!(await options.checkAdmission())) {
+      throw new CaptureStoppedError();
+    }
+  } else if (options.leaseToken !== undefined) {
+    if (!(await admitCaptureWork(db, userId, clientCaptureId, options.leaseToken))) {
+      throw new CaptureStoppedError();
+    }
+  }
+}
+
 async function resolveAuthHeaders(
   db: D1Database,
   env: Env,
@@ -285,6 +306,7 @@ async function executeClaimedInvocation(input: {
   grantId: string | null;
   continuation?: McpToolCallContinuation;
   nextRound: number;
+  skipInitialAdmissionCheck?: boolean;
   options: DynamicMcpDispatchOptions;
 }): Promise<DynamicMcpDispatchResult> {
   const { db, env, userId, invocation, options } = input;
@@ -307,6 +329,9 @@ async function executeClaimedInvocation(input: {
   let sentToolCall = false;
 
   try {
+    if (!input.skipInitialAdmissionCheck) {
+      await ensureDispatchAdmitted(db, userId, invocation.client_capture_id, options);
+    }
     session = await connectFn({
       url: input.endpointUrl,
       protocolMode: "auto",
@@ -320,6 +345,7 @@ async function executeClaimedInvocation(input: {
       },
     });
 
+    await ensureDispatchAdmitted(db, userId, invocation.client_capture_id, options);
     sentToolCall = true;
     const outcome = await session.callTool(invocation.tool_name, exactArgs, input.continuation);
 
@@ -445,6 +471,19 @@ async function executeClaimedInvocation(input: {
 
     return dispatchResult;
   } catch (error) {
+    if (error instanceof CaptureStoppedError) {
+      if (!sentToolCall) {
+        await cancelClaimedUnsentInvocation(
+          db,
+          userId,
+          invocation.invocation_id,
+          "approval_invalidated",
+          "Capture was stopped",
+          options.nowIso,
+        ).catch(() => {});
+      }
+      throw error;
+    }
     if (error instanceof McpApprovalRequired || error instanceof McpExecutionError) {
       throw error;
     }
@@ -537,7 +576,11 @@ export async function replayExistingMcpInvocation(
   userId: string,
   clientCaptureId: string,
   stepKey: string,
+  options?: Pick<DynamicMcpDispatchOptions, "checkAdmission" | "leaseToken">,
 ): Promise<DynamicMcpDispatchResult | null> {
+  if (options) {
+    await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+  }
   const existing = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
   if (!existing) return null;
   if (existing.status === "completed" && existing.result_json) {
@@ -600,10 +643,26 @@ export async function dispatchDynamicMcpTool(input: {
     }
 
     if (!decision || decision.id !== existing.approval_id) {
+      try {
+        await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+      } catch (error) {
+        if (error instanceof CaptureStoppedError) {
+          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+        }
+        throw error;
+      }
       throw new McpApprovalRequired(buildPromptForPendingRow(existing));
     }
 
     if (decision.choice === "deny") {
+      try {
+        await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+      } catch (error) {
+        if (error instanceof CaptureStoppedError) {
+          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+        }
+        throw error;
+      }
       const denied = await denyPendingInvocation(
         db,
         userId,
@@ -624,6 +683,15 @@ export async function dispatchDynamicMcpTool(input: {
       const latest = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
       if (latest) return throwForTerminalRow(latest);
       throw new McpExecutionError("approval_invalidated", "Pending approval is no longer available", metaFromRow(existing));
+    }
+
+    try {
+      await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+    } catch (error) {
+      if (error instanceof CaptureStoppedError) {
+        await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+      }
+      throw error;
     }
 
     const elicitation = parseElicitationState(existing.elicitation_json);
@@ -647,10 +715,18 @@ export async function dispatchDynamicMcpTool(input: {
       userId,
       invocationId: existing.invocation_id,
       approvalId: decision.id,
+      leaseToken: options.leaseToken,
       nowIso: options.nowIso,
     });
     if (!claim.claimed) {
       if (claim.reason === "state_changed" && claim.existing) {
+        if (
+          options.leaseToken !== undefined &&
+          !(await admitCaptureWork(db, userId, clientCaptureId, options.leaseToken))
+        ) {
+          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+          throw new CaptureStoppedError();
+        }
         const refreshedLive = await getToolExecutionState(
           db,
           userId,
@@ -678,6 +754,22 @@ export async function dispatchDynamicMcpTool(input: {
         return throwForTerminalRow(claim.existing);
       }
       throw new McpExecutionError("approval_invalidated", "Pending approval was removed", metaFromRow(existing));
+    }
+
+    try {
+      await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+    } catch (error) {
+      if (error instanceof CaptureStoppedError) {
+        await cancelClaimedUnsentInvocation(
+          db,
+          userId,
+          claim.invocation.invocation_id,
+          "approval_invalidated",
+          "Capture was stopped",
+          options.nowIso,
+        ).catch(() => {});
+      }
+      throw error;
     }
 
     const auth = await resolveAuthHeaders(
@@ -792,6 +884,7 @@ export async function dispatchDynamicMcpTool(input: {
 
   // 4. Ask: persist exact pending invocation bound to current grant/revision/hash/args and prompt user.
   if (liveState.permission === "ask") {
+    await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
     const pendingRow = await createPendingApprovalInvocation(db, {
       invocationId: crypto.randomUUID(),
       userId,
@@ -805,15 +898,25 @@ export async function dispatchDynamicMcpTool(input: {
       materialHash: liveState.materialHash,
       argumentsJson,
       isReadOnly: readOnly,
+      leaseToken: options.leaseToken,
       nowIso: options.nowIso,
     });
     if (pendingRow.status !== "pending_approval") {
       return throwForTerminalRow(pendingRow);
     }
+    try {
+      await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
+    } catch (error) {
+      if (error instanceof CaptureStoppedError) {
+        await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+      }
+      throw error;
+    }
     throw new McpApprovalRequired(buildPromptForPendingRow(pendingRow));
   }
 
   // 5. Allow: resolve credentials first, then atomically claim before sending tools/call.
+  await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
   const auth = await resolveAuthHeaders(
     db,
     env,
@@ -831,6 +934,7 @@ export async function dispatchDynamicMcpTool(input: {
     );
   }
 
+  await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
   const grantId = auth.kind === "headers" ? auth.grantId : null;
   const claim = await claimDirectInvocation(db, {
     invocationId: crypto.randomUUID(),
@@ -845,6 +949,7 @@ export async function dispatchDynamicMcpTool(input: {
     materialHash: liveState.materialHash,
     argumentsJson,
     isReadOnly: readOnly,
+    leaseToken: options.leaseToken,
     nowIso: options.nowIso,
   });
 
@@ -854,6 +959,15 @@ export async function dispatchDynamicMcpTool(input: {
         throw new McpApprovalRequired(buildPromptForPendingRow(claim.existing));
       }
       return throwForTerminalRow(claim.existing);
+    }
+    if (
+      options.leaseToken !== undefined &&
+      !(await admitCaptureWork(db, userId, clientCaptureId, options.leaseToken))
+    ) {
+      throw new CaptureStoppedError();
+    }
+    if (options.checkAdmission && !(await options.checkAdmission())) {
+      throw new CaptureStoppedError();
     }
     const refreshedLive = await getToolExecutionState(db, userId, binding.connectionId, binding.toolName);
     const failure = diagnoseBindingFailure(refreshedLive, {
@@ -880,6 +994,7 @@ export async function dispatchDynamicMcpTool(input: {
     authHeaders: auth.headers,
     grantId,
     nextRound: 1,
+    skipInitialAdmissionCheck: options.leaseToken !== undefined,
     options,
   });
 }

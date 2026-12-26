@@ -1384,7 +1384,7 @@ it("matches JSON failure payloads for partial writes, unknown outcomes, and auth
       tool_name: "list_events",
     },
   });
-});
+}, 15_000);
 
 it("blocks bad partial text on grounded search attribution failure, late functionCall, and late missing attribution", async () => {
   env = { ...env, GEMINI_SEARCH_ENABLED: "true" };

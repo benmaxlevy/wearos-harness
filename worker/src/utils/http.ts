@@ -16,6 +16,62 @@ export function formatSseEvent(event: CaptureStreamEvent): string {
   return `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
 }
 
+export class CaptureStoppedError extends Error {
+  constructor(message = "Capture stopped") {
+    super(message);
+    this.name = "CaptureStoppedError";
+  }
+}
+
+export function isAbortStopped(signal?: AbortSignal | null): boolean {
+  return Boolean(signal?.aborted && signal.reason instanceof CaptureStoppedError);
+}
+
+/**
+ * Combines a caller stop signal with a timeout signal, tagging stop aborts with
+ * `CaptureStoppedError` so callers never confuse Stop with an upstream timeout.
+ */
+export function combineAbortSignals(
+  stopSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!stopSignal) {
+    return { signal: timeoutSignal, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const abortFromStop = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(
+        stopSignal.reason instanceof CaptureStoppedError
+          ? stopSignal.reason
+          : new CaptureStoppedError(),
+      );
+    }
+  };
+  const abortFromTimeout = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(timeoutSignal.reason);
+    }
+  };
+  if (stopSignal.aborted) {
+    abortFromStop();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  if (timeoutSignal.aborted) {
+    abortFromTimeout();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  stopSignal.addEventListener("abort", abortFromStop, { once: true });
+  timeoutSignal.addEventListener("abort", abortFromTimeout, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      stopSignal.removeEventListener("abort", abortFromStop);
+      timeoutSignal.removeEventListener("abort", abortFromTimeout);
+    },
+  };
+}
+
 export class UpstreamError extends Error {
   constructor(
     public readonly status: number,
@@ -32,10 +88,16 @@ export async function checkedFetch(
   init: RequestInit | undefined,
   service: string,
 ): Promise<Response> {
+  if (isAbortStopped(init?.signal)) {
+    throw new CaptureStoppedError();
+  }
   let response: Response;
   try {
     response = await fetch(url, init);
-  } catch {
+  } catch (error) {
+    if (isAbortStopped(init?.signal) || error instanceof CaptureStoppedError) {
+      throw new CaptureStoppedError();
+    }
     throw new UpstreamError(502, service, init?.signal?.reason?.name === "TimeoutError" ? "timeout" : "network_failure");
   }
   if (!response.ok) {
@@ -160,6 +222,7 @@ function mergeGeminiChunk(
   promptTokenCount: { value?: number },
   chunk: GeminiGenerateResponse,
   onTextDelta?: (text: string) => void,
+  signal?: AbortSignal | null,
 ): void {
   const incomingTokens = chunk.usageMetadata?.promptTokenCount;
   if (typeof incomingTokens === "number" && Number.isFinite(incomingTokens)) {
@@ -171,6 +234,7 @@ function mergeGeminiChunk(
   if (!Array.isArray(chunk.candidates)) return;
 
   for (let i = 0; i < chunk.candidates.length; i++) {
+    if (isAbortStopped(signal)) throw new CaptureStoppedError();
     const incoming = chunk.candidates[i];
     if (!incoming || typeof incoming !== "object") continue;
 
@@ -195,9 +259,11 @@ function mergeGeminiChunk(
     if (!Array.isArray(parts)) continue;
 
     for (const part of parts) {
+      if (isAbortStopped(signal)) throw new CaptureStoppedError();
       if (!part || typeof part !== "object") continue;
       if (isTextPart(part)) {
         if (i === 0 && part.thought !== true && part.text.length > 0) {
+          if (isAbortStopped(signal)) throw new CaptureStoppedError();
           onTextDelta?.(part.text);
         }
         const prev = target.content.parts[target.content.parts.length - 1];
@@ -226,9 +292,17 @@ export async function streamGeminiGenerateContent(
   init?: RequestInit,
   options: StreamGeminiOptions = {},
 ): Promise<GeminiGenerateResponse> {
+  const signal = init?.signal;
+  if (isAbortStopped(signal)) {
+    throw new CaptureStoppedError();
+  }
   const maxStreamBytes = options.maxStreamBytes ?? DEFAULT_MAX_GEMINI_STREAM_BYTES;
   const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_GEMINI_FRAME_BYTES;
   const response = await checkedFetch(toGeminiStreamUrl(url), init, "gemini");
+  if (isAbortStopped(signal)) {
+    await response.body?.cancel().catch(() => {});
+    throw new CaptureStoppedError();
+  }
   if (!response.body) {
     throw new UpstreamError(502, "gemini", "missing_body");
   }
@@ -249,6 +323,7 @@ export async function streamGeminiGenerateContent(
   let streamEnded = false;
 
   const dispatchFrame = () => {
+    if (isAbortStopped(signal)) throw new CaptureStoppedError();
     if (dataLines.length === 0) return;
     const payload = dataLines.join("\n");
     dataLines = [];
@@ -271,6 +346,7 @@ export async function streamGeminiGenerateContent(
       promptTokenCount,
       chunk as GeminiGenerateResponse,
       options.onTextDelta,
+      signal,
     );
   };
 
@@ -348,18 +424,61 @@ export async function streamGeminiGenerateContent(
     }
   };
 
+  const readWithAbort = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (isAbortStopped(signal)) throw new CaptureStoppedError();
+    if (!signal) return reader.read();
+    return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+      const onAbort = () => {
+        if (isAbortStopped(signal)) {
+          reject(new CaptureStoppedError());
+        } else {
+          reject(
+            new UpstreamError(
+              502,
+              "gemini",
+              signal.reason?.name === "TimeoutError" ? "timeout" : "network_failure",
+            ),
+          );
+        }
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      reader.read().then(
+        (result) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(result);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
   try {
     while (!doneSentinel) {
+      if (isAbortStopped(signal)) throw new CaptureStoppedError();
       let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
-        readResult = await reader.read();
-      } catch {
+        readResult = await readWithAbort();
+      } catch (error) {
+        if (error instanceof CaptureStoppedError || isAbortStopped(signal)) {
+          throw new CaptureStoppedError();
+        }
+        if (error instanceof UpstreamError) {
+          throw error;
+        }
         throw new UpstreamError(
           502,
           "gemini",
-          init?.signal?.reason?.name === "TimeoutError" ? "timeout" : "network_failure",
+          signal?.reason?.name === "TimeoutError" ? "timeout" : "network_failure",
         );
       }
+      if (isAbortStopped(signal)) throw new CaptureStoppedError();
       if (readResult.done) {
         streamEnded = true;
         break;
@@ -371,6 +490,7 @@ export async function streamGeminiGenerateContent(
       feedText(decoder.decode(readResult.value, { stream: true }));
     }
 
+    if (isAbortStopped(signal)) throw new CaptureStoppedError();
     if (!doneSentinel) {
       const tail = decoder.decode();
       if (tail.length > 0) feedText(tail);

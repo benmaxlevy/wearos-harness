@@ -3,6 +3,7 @@ import type { ApiErrorResponse, Env, AppVariables } from "./types/env";
 import type { AgentInput } from "./types/gemini";
 import {
   STOPPED_DISPLAY_SUMMARY,
+  type CaptureAction,
   type CaptureAgentJournal,
   type CaptureApprovalRequiredPayload,
   type CaptureResponse,
@@ -10,8 +11,10 @@ import {
   type CaptureStopPendingResponse,
   type CaptureStreamEvent,
 } from "./types/capture";
+import type { DynamicMcpExecutionSummary } from "./types/integrations";
 import { sha256Hex } from "./auth";
 import {
+  admitCaptureWork,
   claimCaptureState,
   claimStopFinalizationLease,
   addCapturePromptTokens,
@@ -32,13 +35,13 @@ import {
   saveHistoryTurn,
 } from "./history";
 import { McpApprovalRequired } from "./integrations/dispatcher";
-import { hasApprovalForCapture } from "./integrations/journal";
+import { hasApprovalForCapture, invalidatePendingApprovalsForCapture } from "./integrations/journal";
 import { runCaptureAgent } from "./agent";
 import type { ApprovalDecision } from "./types/mcp";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 import { publishOutbox } from "./outbox";
 import { errorResponse, failureStatus } from "./capture-errors";
-import { formatSseEvent, UpstreamError } from "./utils/http";
+import { CaptureStoppedError, formatSseEvent, UpstreamError } from "./utils/http";
 import { parseCaptureRequest } from "./capture-request";
 
 const CAPTURE_STATE_TTL_MS = 86_400_000;
@@ -56,6 +59,7 @@ const SSE_MAX_PENDING_WRITES = 32;
 const SSE_MAX_PENDING_BYTES = 256 * 1024;
 const SSE_WRITE_TIMEOUT_MS = 5_000;
 const inFlight = new Set<string>();
+const inFlightControllers = new Map<string, AbortController>();
 type App = { Bindings: Env; Variables: AppVariables };
 type CaptureHttpStatus = 200 | 201 | 400 | 403 | 404 | 409 | 410 | 429 | 502;
 type CaptureOutcomeResult =
@@ -383,6 +387,12 @@ export async function finalizeStoppedCapture(
     clientCaptureId: string;
     row: CaptureStateRow;
     leaseToken: string;
+    actions?: CaptureAction[];
+    mcpActions?: DynamicMcpExecutionSummary[];
+    transcript?: string;
+    failure?: unknown;
+    searchUsed?: boolean;
+    searchSourceCount?: number;
     nowIso?: string;
     expiresAt?: string;
   },
@@ -392,11 +402,26 @@ export async function finalizeStoppedCapture(
   const settled = await readSettledOutcome(db, input.userId, input.clientCaptureId, nowIso);
   if (settled) return settled;
 
+  await invalidatePendingApprovalsForCapture(db, input.userId, input.clientCaptureId, nowIso).catch(
+    () => 0,
+  );
+
   const durable = input.row.previous_client_capture_id
     ? await getHistoryContext(db, input.userId, input.row.previous_client_capture_id, 1)
     : null;
-  const transcript = input.row.stopped_transcript ?? "";
-  const shouldSaveHistory = Boolean(durable || transcript.trim().length > 0);
+  const transcript = input.transcript?.trim()
+    ? input.transcript
+    : (input.row.stopped_transcript ?? "");
+  const actions = input.actions ?? [];
+  const mcpActions = input.mcpActions ?? [];
+  const failure = input.failure === undefined ? undefined : errorResponse(input.failure);
+  const confirmedActionCount =
+    mcpActions.filter((action) => !action.isReadOnly && !action.isError).length + actions.length;
+  const searchUsed = input.searchUsed === true || input.row.search_nonreplayable === 1;
+  const searchSourceCount = input.searchSourceCount ?? input.row.search_source_count ?? undefined;
+  const shouldSaveHistory = Boolean(
+    durable || transcript.trim().length > 0 || actions.length > 0 || mcpActions.length > 0,
+  );
   const conversationId = shouldSaveHistory
     ? (durable?.conversation_id ?? input.clientCaptureId)
     : undefined;
@@ -405,20 +430,26 @@ export async function finalizeStoppedCapture(
     client_capture_id: input.clientCaptureId,
     ...(conversationId ? { conversation_id: conversationId } : {}),
     transcript,
-    actions: [],
+    actions,
+    ...(mcpActions.length ? { mcp_actions: mcpActions } : {}),
     undo_available: "unavailable",
-    confirmed_action_count: 0,
+    confirmed_action_count: confirmedActionCount,
     outcome: "stopped",
-    ...(input.row.search_nonreplayable === 1
+    ...(searchUsed
       ? {
           search_used: true,
-          ...(input.row.search_source_count
-            ? { search_source_count: input.row.search_source_count }
-            : {}),
+          ...(searchSourceCount ? { search_source_count: searchSourceCount } : {}),
         }
       : {}),
+    ...(failure && {
+      error: failure.error,
+      ...(failure.message ? { message: failure.message } : {}),
+      ...(failure.connection_id ? { connection_id: failure.connection_id } : {}),
+      ...(failure.connection_name ? { connection_name: failure.connection_name } : {}),
+      ...(failure.tool_name ? { tool_name: failure.tool_name } : {}),
+    }),
     display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
-    display_subtitle: "",
+    display_subtitle: failure ? formatDisplaySubtitle(failure.display_summary) : "",
   };
 
   let fallbackToCaptureState = !shouldSaveHistory;
@@ -431,9 +462,9 @@ export async function finalizeStoppedCapture(
         : {}),
       question: transcript,
       createdAt: nowIso,
-      actions: [],
-      searchUsed: input.row.search_nonreplayable === 1 ? true : undefined,
-      searchSourceCount: input.row.search_source_count ?? undefined,
+      actions,
+      searchUsed: searchUsed ? true : undefined,
+      searchSourceCount,
       fingerprint: input.row.fingerprint || undefined,
       responseJson: JSON.stringify(persistedResponse),
       responseStatus: 200,
@@ -464,7 +495,7 @@ export async function finalizeStoppedCapture(
       responseJson: JSON.stringify(persistedResponse),
       responseStatus: 200,
       expiresAt,
-      searchSourceCount: input.row.search_source_count ?? null,
+      searchSourceCount: searchSourceCount ?? null,
       leaseToken: input.leaseToken,
       requireNotStopped: false,
     });
@@ -525,6 +556,11 @@ captureRoutes.post("/capture/stop", async (c) => {
     nowIso,
     expiresAt,
   });
+
+  if (row?.stop_requested_at) {
+    inFlightControllers.get(`${userId}:${clientCaptureId}`)?.abort(new CaptureStoppedError());
+    await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, nowIso).catch(() => 0);
+  }
 
   const postStopSettled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
   if (postStopSettled) return c.json(postStopSettled.body, postStopSettled.status);
@@ -766,6 +802,8 @@ captureRoutes.post("/capture", async (c) => {
       return conflictResponse(c, wantsSse);
     }
     leaseAcquired = true;
+    const stopController = new AbortController();
+    inFlightControllers.set(lockKey, stopController);
     if (saved.search_nonreplayable === 1) {
       return respondWithOutcome(c, wantsSse, searchReplayOutcome(saved));
     }
@@ -774,8 +812,33 @@ captureRoutes.post("/capture", async (c) => {
     const executeCaptureAttempt = async (
       onStreamEvent?: (event: CaptureStreamEvent) => void,
     ): Promise<CaptureOutcomeResult> => {
+      let savedEarlyTranscript = false;
+      let pendingTranscriptSave: Promise<boolean> | null = null;
+      const wrappedStreamEvent = onStreamEvent
+        ? (event: CaptureStreamEvent) => {
+            if (stopController.signal.aborted || captureStopped) return;
+            if (
+              event.type === "transcript" &&
+              !savedEarlyTranscript &&
+              event.data.text.trim().length > 0
+            ) {
+              savedEarlyTranscript = true;
+              pendingTranscriptSave = saveCaptureStoppedTranscript(
+                db,
+                userId,
+                client_capture_id,
+                event.data.text,
+                leaseToken,
+              ).catch(() => false);
+            }
+            onStreamEvent(event);
+          }
+        : undefined;
+      const checkAdmission = () => admitCaptureWork(db, userId, client_capture_id, leaseToken);
       const journal: CaptureAgentJournal = {
         decision,
+        leaseToken,
+        checkAdmission,
         get: async <T>(stepKey: string) => {
           if (stepKey === "search-nonreplayable") {
             const row = await getCaptureState(db, userId, client_capture_id, new Date().toISOString());
@@ -804,36 +867,40 @@ captureRoutes.post("/capture", async (c) => {
         ...resolvedInput,
         context,
         clientCaptureId: client_capture_id,
-        ...(onStreamEvent ? { onStreamEvent } : {}),
+        stopSignal: stopController.signal,
+        checkAdmission,
+        ...(wrappedStreamEvent ? { onStreamEvent: wrappedStreamEvent } : {}),
       };
-      let result;
-      try {
-        result = await runCaptureAgent(env, userId, agentInput, journal);
-      } catch (error) {
-        if (error instanceof McpApprovalRequired) {
-          return { kind: "approval", status: 409, body: approvalResponse(error) };
-        }
-        throw error;
-      }
-      const resolveContestedOutcome = async (
-        transcriptToSave?: string,
-      ): Promise<CaptureOutcomeResult> => {
+      const resolveContestedOutcome = async (stoppedData?: {
+        transcript?: string;
+        actions?: CaptureAction[];
+        mcpActions?: DynamicMcpExecutionSummary[];
+        failure?: unknown;
+        searchUsed?: boolean;
+        searchSourceCount?: number;
+      }): Promise<CaptureOutcomeResult> => {
         captureStopped = true;
+        if (pendingTranscriptSave) {
+          await pendingTranscriptSave;
+        }
         const checkIso = new Date().toISOString();
         const checkExpiresAt = nextExpiry();
+        await invalidatePendingApprovalsForCapture(db, userId, client_capture_id, checkIso).catch(
+          () => 0,
+        );
         const current = await getCaptureState(db, userId, client_capture_id, checkIso);
         if (current?.stop_requested_at && current.lease_token === leaseToken && !current.response_json) {
           let stopRow = current;
-          if (transcriptToSave?.trim()) {
+          if (stoppedData?.transcript?.trim()) {
             const savedTranscript = await saveCaptureStoppedTranscript(
               db,
               userId,
               client_capture_id,
-              transcriptToSave,
+              stoppedData.transcript,
               leaseToken,
             );
             if (savedTranscript) {
-              stopRow = { ...current, stopped_transcript: transcriptToSave };
+              stopRow = { ...current, stopped_transcript: stoppedData.transcript };
             }
           }
           const finalized = await finalizeStoppedCapture(db, {
@@ -841,6 +908,12 @@ captureRoutes.post("/capture", async (c) => {
             clientCaptureId: client_capture_id,
             row: stopRow,
             leaseToken,
+            actions: stoppedData?.actions,
+            mcpActions: stoppedData?.mcpActions,
+            transcript: stoppedData?.transcript,
+            failure: stoppedData?.failure,
+            searchUsed: stoppedData?.searchUsed,
+            searchSourceCount: stoppedData?.searchSourceCount,
             nowIso: checkIso,
             expiresAt: checkExpiresAt,
           });
@@ -857,8 +930,46 @@ captureRoutes.post("/capture", async (c) => {
         };
       };
 
-      if (await isCaptureStopRequested(db, userId, client_capture_id)) {
-        return await resolveContestedOutcome(result.transcript);
+      let result;
+      try {
+        result = await runCaptureAgent(env, userId, agentInput, journal);
+      } catch (error) {
+        if (error instanceof CaptureStoppedError) {
+          return await resolveContestedOutcome();
+        }
+        if (error instanceof McpApprovalRequired) {
+          if (
+            stopController.signal.aborted ||
+            (await isCaptureStopRequested(db, userId, client_capture_id))
+          ) {
+            return await resolveContestedOutcome();
+          }
+          return { kind: "approval", status: 409, body: approvalResponse(error) };
+        }
+        if (
+          stopController.signal.aborted ||
+          (await isCaptureStopRequested(db, userId, client_capture_id))
+        ) {
+          return await resolveContestedOutcome({ failure: error });
+        }
+        throw error;
+      }
+
+      if (
+        result.status === "stopped" ||
+        stopController.signal.aborted ||
+        (await isCaptureStopRequested(db, userId, client_capture_id))
+      ) {
+        const failure =
+          result.failure instanceof McpApprovalRequired ? undefined : result.failure;
+        return await resolveContestedOutcome({
+          transcript: result.transcript,
+          actions: result.actions,
+          mcpActions: result.mcpActions,
+          failure,
+          searchUsed: result.search_used,
+          searchSourceCount: result.search_source_count,
+        });
       }
       if (result.status === "empty_transcript")
         return {
@@ -1010,7 +1121,14 @@ captureRoutes.post("/capture", async (c) => {
         if (!storedId) {
           const current = await getCaptureState(db, userId, client_capture_id, new Date().toISOString());
           if (!current || current.lease_token !== leaseToken || current.stop_requested_at !== null) {
-            return await resolveContestedOutcome(result.transcript);
+            return await resolveContestedOutcome({
+              transcript: result.transcript,
+              actions: result.actions,
+              mcpActions: result.mcpActions,
+              failure: result.failure,
+              searchUsed: result.search_used,
+              searchSourceCount: result.search_source_count,
+            });
           }
           if (durable) {
             if (!result.mcpActions?.length && !result.actions.length) {
@@ -1040,7 +1158,14 @@ captureRoutes.post("/capture", async (c) => {
           requireNotStopped: true,
         });
         if (!savedOk) {
-          return await resolveContestedOutcome(result.transcript);
+          return await resolveContestedOutcome({
+            transcript: result.transcript,
+            actions: result.actions,
+            mcpActions: result.mcpActions,
+            failure: result.failure,
+            searchUsed: result.search_used,
+            searchSourceCount: result.search_source_count,
+          });
         }
       }
       return {
@@ -1093,6 +1218,7 @@ captureRoutes.post("/capture", async (c) => {
         sse.close();
       })
       .finally(() => {
+        inFlightControllers.delete(lockKey);
         inFlight.delete(lockKey);
       });
 
@@ -1105,6 +1231,7 @@ captureRoutes.post("/capture", async (c) => {
   } finally {
     if (!handedOff) {
       await finalizeCaptureLease();
+      inFlightControllers.delete(lockKey);
       inFlight.delete(lockKey);
     }
   }
