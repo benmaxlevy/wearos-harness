@@ -1884,7 +1884,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WEAR-024` — Shared answer layout and scrolling transcript
 
-- **Status:** `TODO`
+- **Status:** `DONE` (emulator verified; physical watch pending)
 - **Depends on:** `WEAR-023`
 - **Files:** `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`, `WearTheme.kt` and shared answer UI in the same package.
 - **Design references:** [First text](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-148), [Streaming](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-158), [Final](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-168), [Short reply](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-122), [Long web answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-177), [Memory only](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=48-84), [Short web answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=9-40), [Memory and web](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=48-102), [Answer with action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-209), [Saved thread](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=4-162) and [Thread with badges](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=48-121).
@@ -1898,7 +1898,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WEAR-025` — Preserve the reading position during generation and completion
 
-- **Status:** `TODO`
+- **Status:** `DONE` (emulator verified; physical watch pending)
 - **Depends on:** `WEAR-024`
 - **Files:** `CaptureActivity.kt`, shared answer UI and reading state in `wear-app/src/main/java/com/wearosharness/ui/`.
 - Keep the scroll position and follow state for the same `clientCaptureId` across `StreamingAnswer` → `Answer`. Start a new capture at the beginning with automatic following enabled. When a saved thread opens, start at its newest turn. Reset state on a different capture or thread and cancel pending scroll work on exit.
@@ -1909,7 +1909,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WEAR-026` — Text-only scrolling for finished answers
 
-- **Status:** `TODO`
+- **Status:** `DONE` (emulator verified; physical watch pending)
 - **Depends on:** `WEAR-025`
 - **Files:** Shared answer UI and reading state in `wear-app/src/main/java/com/wearosharness/ui/`.
 - **Design references:** [Before scrolling](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=75-133), [Text only](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=78-146), [Controls restored](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=75-159).
@@ -1922,10 +1922,11 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WEAR-027` — Verify watch reading and scroll transitions
 
-- **Status:** `TODO`
+- **Status:** `DONE` (emulator verified; physical watch pending)
 - **Depends on:** `WEAR-026`
 - **Files:** Wear tests under `wear-app/src/test/` and `wear-app/src/androidTest/`, plus the watch verification checklist in `docs/design-doc.md`.
 - Add deterministic tests for measured overflow, auto-follow, manual scroll ownership, transcript replacement, position restoration and cancellation of stale timers. Use a controlled clock to check that controls stay hidden at 499 ms of idle time, begin returning at 500 ms and finish at 650 ms. Cover a second movement at 499 ms, interruption during the fade, a tap to restore and navigation away.
 - Compare the rendered layouts to the linked frames. Measure the center line before, during and after the return at the same scroll offset. Assert unchanged wrapping and at most one physical pixel of vertical drift. Check the first and last lines, long paragraphs, large text, mixed results, multi-turn history and the combined badge header.
 - Exercise touch, fling and rotary input on a round emulator or watch. Verify that a live response always offers Stop, a finished response offers Reply after the fade and a tap to restore cannot begin recording. Check TalkBack focus, reduced motion and the transition from a live answer to a completed answer while reading earlier text.
 - **Acceptance:** Run `cd wear-app && ./gradlew testDebugUnitTest assembleDebug` and the applicable UI tests. Record the tested screen sizes, font scales and input methods. Report emulator and physical-watch results separately. Use local fixtures for repeatable checks.
+- **Verification:** `testDebugUnitTest` (143 tests, including 11 in `AnswerReadingStateTest`), `AnswerReadingScreenTest` (`OK (8 tests)` on `Wear_OS_Large_Round` Android 17 at 240×240 dp / 480×480 px 320 dpi and 192×192 dp at 1.4× font scale, touch + rotary + controlled `mainClock`), and clean `armeabi-v7a` `assembleDebug` passed. Visually inspected screenshots for calendar opening, short reply, live streaming, coffee rest/text-only (7 lines)/restored (middle 5 lines), mixed history/badges, and 192 dp large font. Round-3 Pro review: `PASS`. Physical-watch verification (real crown/rotary feel, TalkBack focus, reduced motion, hardware round bezel) remains separate and pending.

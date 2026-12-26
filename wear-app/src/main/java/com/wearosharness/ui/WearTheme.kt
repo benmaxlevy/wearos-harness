@@ -270,6 +270,7 @@ fun WearCircleButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
+    touchTargetSize: Dp = size,
     iconSize: Dp = 22.dp,
     backgroundColor: Color = WearPalette.SurfaceAlt,
     tint: Color = WearPalette.TextPrimary,
@@ -279,28 +280,35 @@ fun WearCircleButton(
 ) {
     Box(
         modifier = modifier
-            .size(size)
+            .size(maxOf(size, touchTargetSize))
             .clip(CircleShape)
-            .background(backgroundColor)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = tint,
-            modifier = Modifier.size(iconSize),
-        )
-        if (showUnreadDot) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(8.dp)
-                    .background(WearPalette.UnreadDot, CircleShape)
-                    .semantics { this.contentDescription = "Unread answer" },
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(backgroundColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(iconSize),
             )
+            if (showUnreadDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(8.dp)
+                        .background(WearPalette.UnreadDot, CircleShape)
+                        .semantics { this.contentDescription = "Unread answer" },
+                )
+            }
+            overlay?.invoke(this)
         }
-        overlay?.invoke(this)
     }
 }
