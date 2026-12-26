@@ -683,7 +683,7 @@ describe("runCaptureAgent streaming events", () => {
     ]);
   });
 
-  it("emits searching_web and suppresses buffered answer_delta on grounded search attribution failure", async () => {
+  it("emits searching_web and returns answer with search_used when attribution is missing", async () => {
     env.GEMINI_SEARCH_ENABLED = "true";
     const events: CaptureStreamEvent[] = [];
     createRoutingFetch([
@@ -695,30 +695,35 @@ describe("runCaptureAgent streaming events", () => {
             groundingMetadata: {
               webSearchQueries: ["weather today"],
               groundingChunks: [{ web: { uri: "https://example.com/weather" } }],
-              // searchEntryPoint intentionally missing -> search_attribution_unavailable
+              // searchEntryPoint intentionally missing -> return answer without source count/suggestions
             },
           },
         ),
       ]),
     ]);
 
-    await expect(
-      runCaptureAgent(
-        env,
-        userId,
-        audioInput({
-          clientCaptureId: `grounding-fail-${seq}`,
-          onStreamEvent: (e) => events.push(e),
-        }),
-      ),
-    ).rejects.toMatchObject({ status: 502, service: "search_attribution_unavailable" });
+    const res = await runCaptureAgent(
+      env,
+      userId,
+      audioInput({
+        clientCaptureId: `grounding-fail-${seq}`,
+        onStreamEvent: (e) => events.push(e),
+      }),
+    );
 
+    expect(res).toMatchObject({
+      status: "ok",
+      answer: "Sunny 72F.",
+      search_used: true,
+    });
+    expect(res.search_source_count).toBeUndefined();
+    expect(res.search_suggestions_html).toBeUndefined();
     expect(events).toEqual([
       { type: "stage", data: { stage: "analyzing", label: "Thinking..." } },
       { type: "stage", data: { stage: "searching_web", label: "Searching the web..." } },
+      { type: "transcript", data: { text: "Weather?" } },
+      { type: "answer_delta", data: { text: "Sunny 72F." } },
     ]);
-    expect(events.some((e) => e.type === "answer_delta")).toBe(false);
-    expect(events.some((e) => e.type === "transcript")).toBe(false);
   });
 
   it("falls back silently without throwing when JSON key order is unexpected or extractor overflows", async () => {

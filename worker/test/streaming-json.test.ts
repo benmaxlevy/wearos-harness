@@ -409,7 +409,7 @@ describe("streamGeminiGenerateContent", () => {
           sseStreamFromChunks([
             'data: {"candidates":[{"content":{"parts":[{"text":"A"}]},"groundingMetadata":{"webSearchQueries":["weather sf","sf rain"],"groundingChunks":[{"web":{"uri":"https://a.example"}}],"groundingSupports":[{"segment":{"text":"A"}}]}}]}\n\n',
             'data: {"candidates":[{"content":{"parts":[{"text":"B"}]},"groundingMetadata":{"webSearchQueries":["sf rain","tomorrow"],"searchEntryPoint":{"renderedContent":"<div>search</div>"},"groundingChunks":[{"web":{"uri":"https://b.example"}}],"groundingSupports":[{"segment":{"text":"B"}}]}}]}\n\n',
-            'data: {"candidates":[{"content":{"parts":[{"text":"C"}]},"groundingMetadata":{"searchEntryPoint":{}},"finishReason":"STOP"}]}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"C"}]},"groundingMetadata":{"searchEntryPoint":{"renderedContent":"   "}},"finishReason":"STOP"}]}\n\n',
           ]),
         ),
       ),

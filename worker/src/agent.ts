@@ -197,15 +197,87 @@ function hasGroundingActivity(entry: NonNullable<GeminiGenerateResponse["candida
   return false;
 }
 
+function isUpperCode(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value);
+}
+
+function sanitizeKeyList(value: unknown, max = 16): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  return Object.keys(value).slice(0, max).map((key) => key.slice(0, 64));
+}
+
+function summarizeNestedServerPayload(value: unknown) {
+  if (value === undefined) return undefined;
+  if (value === null) return { type: "null" as const };
+  if (Array.isArray(value)) return { type: "array" as const, length: value.length };
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = sanitizeKeyList(record);
+    const arrayLengths: Record<string, number> = {};
+    for (const key of keys) {
+      if (Array.isArray(record[key])) arrayLengths[key] = (record[key] as unknown[]).length;
+    }
+    const statusCode = isUpperCode(record.status) ? record.status : undefined;
+    const outcomeCode = isUpperCode(record.outcome) ? record.outcome : undefined;
+    const errorCode = isUpperCode(record.error)
+      ? record.error
+      : record.error && typeof record.error === "object" && !Array.isArray(record.error)
+        ? (() => {
+            const err = record.error as Record<string, unknown>;
+            return isUpperCode(err.code) ? err.code : isUpperCode(err.status) ? err.status : undefined;
+          })()
+        : undefined;
+    return {
+      type: "object" as const,
+      keys,
+      ...(Object.keys(arrayLengths).length ? { arrayLengths } : {}),
+      ...(statusCode ? { statusCode } : {}),
+      ...(outcomeCode ? { outcomeCode } : {}),
+      ...(record.error !== undefined ? { hasError: true } : {}),
+      ...(errorCode ? { errorCode } : {}),
+    };
+  }
+  if (typeof value === "string") return { type: "string" as const, length: value.length };
+  return { type: typeof value };
+}
+
+function summarizeServerToolPayload(payload: unknown) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const toolType = typeof record.toolType === "string" ? record.toolType.slice(0, 64) : undefined;
+  const statusCode = isUpperCode(record.status) ? record.status : undefined;
+  const outcomeCode = isUpperCode(record.outcome) ? record.outcome : undefined;
+  const argsSummary = summarizeNestedServerPayload(record.args);
+  const responseSummary = summarizeNestedServerPayload(record.response ?? record.result);
+  return {
+    ...(toolType ? { toolType } : {}),
+    keys: sanitizeKeyList(record),
+    ...(statusCode ? { statusCode } : {}),
+    ...(outcomeCode ? { outcomeCode } : {}),
+    ...(record.error !== undefined ? { hasError: true } : {}),
+    ...(argsSummary ? { args: argsSummary } : {}),
+    ...(responseSummary ? { response: responseSummary } : {}),
+  };
+}
+
 function summarizeGroundingForLog(candidates: NonNullable<GeminiGenerateResponse["candidates"]>) {
   return candidates.map((entry, index) => {
     const meta = entry?.groundingMetadata;
     const isMetaObject = !!meta && typeof meta === "object" && !Array.isArray(meta);
     const parts = Array.isArray(entry?.content?.parts) ? entry.content.parts : [];
     const serverParts = parts.filter(isServerToolPart);
+    const serverToolCalls = serverParts
+      .filter((part): part is Extract<GeminiPart, { toolCall: unknown }> => "toolCall" in part)
+      .map((part) => summarizeServerToolPayload(part.toolCall))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    const serverToolResponses = serverParts
+      .filter((part): part is Extract<GeminiPart, { toolResponse: unknown }> => "toolResponse" in part)
+      .map((part) => summarizeServerToolPayload(part.toolResponse))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
     return {
       index,
       finishReason: entry?.finishReason,
+      hasGroundingMetadata: isMetaObject,
       metadataKeys: isMetaObject ? Object.keys(meta) : [],
       webSearchQueryCount: Array.isArray(meta?.webSearchQueries) ? meta.webSearchQueries.length : 0,
       nonEmptyQueryCount: Array.isArray(meta?.webSearchQueries)
@@ -230,6 +302,8 @@ function summarizeGroundingForLog(candidates: NonNullable<GeminiGenerateResponse
             .filter((t): t is string => Boolean(t)),
         ),
       ],
+      ...(serverToolCalls.length ? { serverToolCalls } : {}),
+      ...(serverToolResponses.length ? { serverToolResponses } : {}),
     };
   });
 }
@@ -716,6 +790,13 @@ export async function runCaptureAgent(
           if (!searched && journal) await journal.put("search-nonreplayable", true);
           throw new UpstreamError(409, "search_mixed_unavailable");
         }
+        const candidateSuggestions =
+          Array.isArray(metadata?.webSearchQueries) &&
+          metadata.webSearchQueries.some((q) => typeof q === "string" && q.trim()) &&
+          typeof metadata.searchEntryPoint?.renderedContent === "string" &&
+          metadata.searchEntryPoint.renderedContent.trim()
+            ? metadata.searchEntryPoint.renderedContent
+            : undefined;
         emitStage("searching_web", "Searching the web...");
         if (!searched && journal) await journal.put("search-nonreplayable", true);
         for (const chunk of Array.isArray(metadata?.groundingChunks) ? metadata.groundingChunks : []) {
@@ -725,13 +806,8 @@ export async function runCaptureAgent(
         }
         sawServerSearch = true;
         searched = true;
-        if (
-          Array.isArray(metadata?.webSearchQueries) &&
-          metadata.webSearchQueries.some((q) => typeof q === "string" && q.trim()) &&
-          typeof metadata.searchEntryPoint?.renderedContent === "string" &&
-          metadata.searchEntryPoint.renderedContent.trim()
-        ) {
-          suggestions = metadata.searchEntryPoint.renderedContent;
+        if (candidateSuggestions) {
+          suggestions = candidateSuggestions;
         }
       }
       const text = cleanContent.parts
@@ -743,8 +819,8 @@ export async function runCaptureAgent(
           logSearchAttributionUnavailable("missing_suggestions", {
             callsCount: calls.length,
             textLength: text.length,
+            returningWithoutAttribution: true,
           });
-          throw new UpstreamError(502, "search_attribution_unavailable");
         }
         let parsed: Record<string, unknown>;
         try {
@@ -799,23 +875,20 @@ export async function runCaptureAgent(
           ...(typeof parsed.answer === "string" && parsed.answer.trim()
             ? { answer: parsed.answer }
             : {}),
-          ...(searched && suggestions
+          ...(searched
             ? {
                 search_used: true,
-                search_suggestions_html: suggestions,
-                ...(sources.size ? { search_source_count: sources.size } : {}),
+                ...(suggestions
+                  ? {
+                      search_suggestions_html: suggestions,
+                      ...(sources.size ? { search_source_count: sources.size } : {}),
+                    }
+                  : {}),
               }
             : {}),
         };
       };
       if (!calls.length) {
-        if (sawServerSearch && !suggestions) {
-          logSearchAttributionUnavailable("missing_suggestions", {
-            callsCount: 0,
-            textLength: text.length,
-          });
-          throw new UpstreamError(502, "search_attribution_unavailable");
-        }
         const summary = final();
         await saveTurn();
         if (journal && !previous && !searched && candidate) {

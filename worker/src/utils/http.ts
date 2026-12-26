@@ -201,9 +201,11 @@ function mergeGroundingMetadata(
     target.webSearchQueries || incoming.webSearchQueries
       ? [...new Set([...(target.webSearchQueries ?? []), ...(incoming.webSearchQueries ?? [])])]
       : undefined;
-  const searchEntryPoint = incoming.searchEntryPoint?.renderedContent
+  const searchEntryPoint = incoming.searchEntryPoint?.renderedContent?.trim()
     ? incoming.searchEntryPoint
-    : (target.searchEntryPoint ?? incoming.searchEntryPoint);
+    : (target.searchEntryPoint?.renderedContent?.trim()
+        ? target.searchEntryPoint
+        : (target.searchEntryPoint ?? incoming.searchEntryPoint));
   const groundingChunks =
     target.groundingChunks || incoming.groundingChunks
       ? [...(target.groundingChunks ?? []), ...(incoming.groundingChunks ?? [])]

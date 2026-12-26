@@ -924,26 +924,137 @@ describe("capture agent (pure dynamic MCP)", () => {
     expect(mcpCalls).toHaveLength(1);
   });
 
-  it("fails closed and logs structural grounding metadata when grounding lacks associated suggestions", async () => {
-    createRoutingFetch([new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "{}" }] }, groundingMetadata: { webSearchQueries: ["private query"] } }] }))]);
+  it("returns grounded answer with search_used and omits source count when grounding lacks associated suggestions", async () => {
+    const finalJson = JSON.stringify({ status: "ok", transcript: "q", display_summary: "Done", display_subtitle: "", answer: "It rained." });
+    createRoutingFetch([new Response(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: finalJson }] }, groundingMetadata: { webSearchQueries: ["private query"], groundingChunks: [{ web: { uri: "https://example.com/1" } }] } }] }))]);
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await expect(runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input)).rejects.toMatchObject({ service: "search_attribution_unavailable" });
+      const result = await runCaptureAgent({ ...env, GEMINI_SEARCH_ENABLED: "true" }, userId, input);
+      expect(result).toMatchObject({
+        status: "ok",
+        answer: "It rained.",
+        search_used: true,
+      });
+      expect(result.search_source_count).toBeUndefined();
+      expect(result.search_suggestions_html).toBeUndefined();
       expect(errorSpy).toHaveBeenCalledWith(
         "[capture-agent] Search attribution unavailable",
         expect.objectContaining({
           turn: 0,
           reason: "missing_suggestions",
+          returningWithoutAttribution: true,
           searchEnabled: true,
           sawServerSearch: true,
           hasSuggestions: false,
           callsCount: 0,
-          textLength: 2,
+          textLength: finalJson.length,
           partKeys: ["text"],
           grounding: [expect.objectContaining({ nonEmptyQueryCount: 1, hasSearchEntryPoint: false })],
         }),
       );
       expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("private query");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("logs safe server tool structure and returns answer without source count when GOOGLE_SEARCH_WEB parts lack groundingMetadata", async () => {
+    const finalJson = JSON.stringify({ status: "ok", transcript: "hours", display_summary: "Hours", display_subtitle: "", answer: "Open until 9 PM." });
+    const { journal, store } = makeMemoryJournal();
+    const { geminiBodies } = createRoutingFetch([
+      new Response(JSON.stringify({
+        candidates: [{
+          finishReason: "STOP",
+          content: {
+            role: "model",
+            parts: [
+              {
+                toolCall: {
+                  toolType: "GOOGLE_SEARCH_WEB",
+                  args: { queries: ["secret query text"] },
+                },
+                thoughtSignature: "sig-secret",
+              },
+              {
+                toolResponse: {
+                  toolType: "GOOGLE_SEARCH_WEB",
+                  outcome: "OUTCOME_OK",
+                  response: {
+                    results: [{ url: "https://secret.example", snippet: "private snippet" }],
+                    error: { code: "NO_RESULTS", message: "private error message" },
+                  },
+                },
+              },
+              { text: finalJson },
+            ],
+          },
+        }],
+      })),
+    ]);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await runCaptureAgent(
+        { ...env, GEMINI_SEARCH_ENABLED: "true" },
+        userId,
+        { ...input, clientCaptureId: `cap-no-attr-${seq}` },
+        journal,
+      );
+      expect(geminiBodies).toHaveLength(1);
+      expect(result).toMatchObject({
+        status: "ok",
+        answer: "Open until 9 PM.",
+        search_used: true,
+      });
+      expect(result.search_source_count).toBeUndefined();
+      expect(result.search_suggestions_html).toBeUndefined();
+      expect(store.get("search-nonreplayable")).toBe(true);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[capture-agent] Search attribution unavailable",
+        expect.objectContaining({
+          turn: 0,
+          reason: "missing_suggestions",
+          returningWithoutAttribution: true,
+          grounding: [
+            expect.objectContaining({
+              hasGroundingMetadata: false,
+              metadataKeys: [],
+              serverPartCount: 2,
+              serverToolTypes: ["GOOGLE_SEARCH_WEB"],
+              serverToolCalls: [
+                {
+                  toolType: "GOOGLE_SEARCH_WEB",
+                  keys: ["toolType", "args"],
+                  args: {
+                    type: "object",
+                    keys: ["queries"],
+                    arrayLengths: { queries: 1 },
+                  },
+                },
+              ],
+              serverToolResponses: [
+                {
+                  toolType: "GOOGLE_SEARCH_WEB",
+                  keys: ["toolType", "outcome", "response"],
+                  outcomeCode: "OUTCOME_OK",
+                  response: {
+                    type: "object",
+                    keys: ["results", "error"],
+                    arrayLengths: { results: 1 },
+                    hasError: true,
+                    errorCode: "NO_RESULTS",
+                  },
+                },
+              ],
+            }),
+          ],
+        }),
+      );
+      const logged = JSON.stringify(errorSpy.mock.calls);
+      expect(logged).not.toContain("secret query text");
+      expect(logged).not.toContain("sig-secret");
+      expect(logged).not.toContain("https://secret.example");
+      expect(logged).not.toContain("private snippet");
+      expect(logged).not.toContain("private error message");
     } finally {
       errorSpy.mockRestore();
     }

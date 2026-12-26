@@ -1396,10 +1396,10 @@ it("matches JSON failure payloads for partial writes, unknown outcomes, and auth
   });
 }, 15_000);
 
-it("blocks bad partial text on grounded search attribution failure, late functionCall, and late missing attribution", async () => {
+it("returns search_used without source count when attribution is missing, and blocks bad partial text on late functionCall", async () => {
   env = { ...env, GEMINI_SEARCH_ENABLED: "true" };
 
-  // 1. Grounded search attribution failure (missing searchEntryPoint)
+  // 1. Grounded search missing searchEntryPoint returns answer with search_used and no source count/suggestions
   installFetchRouter({
     gemini: () =>
       geminiSseResponse([
@@ -1409,7 +1409,7 @@ it("blocks bad partial text on grounded search attribution failure, late functio
               text: finalJsonText({
                 transcript: "Latest news?",
                 display_summary: "News",
-                answer: "UNATTRIBUTED_LEAK_TEXT_1",
+                answer: "HEADLINES_WITHOUT_SUGGESTIONS",
               }),
             },
           ],
@@ -1427,15 +1427,16 @@ it("blocks bad partial text on grounded search attribution failure, late functio
     const res = await sendAudio(nextCaptureId(), { accept: "text/event-stream", ctx });
     const events = await createIncrementalSseReader(res).readAll();
     await flush();
-    expect(events.filter((e) => e.event === "answer_delta")).toHaveLength(0);
-    expect(JSON.stringify(events)).not.toContain("UNATTRIBUTED_LEAK_TEXT_1");
     expect(events.at(-1)).toMatchObject({
-      event: "error",
+      event: "result",
       data: {
-        status: 502,
-        body: { error: "search_attribution_unavailable" },
+        answer: "HEADLINES_WITHOUT_SUGGESTIONS",
+        search_used: true,
       },
     });
+    const body = events.at(-1)?.data as Record<string, unknown>;
+    expect(body.search_source_count).toBeUndefined();
+    expect(body.search_suggestions_html).toBeUndefined();
   }
 
   // 2. Late functionCall after plausible answer-looking JSON prefix
@@ -1517,15 +1518,16 @@ it("blocks bad partial text on grounded search attribution failure, late functio
     const res = await sendAudio(nextCaptureId(), { accept: "text/event-stream", ctx });
     const events = await createIncrementalSseReader(res).readAll();
     await flush();
-    expect(events.filter((e) => e.event === "answer_delta")).toHaveLength(0);
-    expect(JSON.stringify(events)).not.toContain("LATE_UNATTRIBUTED_ANSWER");
     expect(events.at(-1)).toMatchObject({
-      event: "error",
+      event: "result",
       data: {
-        status: 502,
-        body: { error: "search_attribution_unavailable" },
+        answer: "LATE_UNATTRIBUTED_ANSWER",
+        search_used: true,
       },
     });
+    const body = events.at(-1)?.data as Record<string, unknown>;
+    expect(body.search_source_count).toBeUndefined();
+    expect(body.search_suggestions_html).toBeUndefined();
   }
 });
 
