@@ -328,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0018 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0019 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -351,6 +351,7 @@ it("applies migrations 0001 through 0018 in order with expected tables, indexes,
     "0016_push_devices.sql",
     "0017_push_outbox.sql",
     "0018_notification_targets.sql",
+    "0019_capture_stop.sql",
   ]);
 
   const tableRows = await db
@@ -391,6 +392,13 @@ it("applies migrations 0001 through 0018 in order with expected tables, indexes,
     const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string; type: string; notnull: number }>();
     expect(columns.results).toContainEqual(expect.objectContaining({ name: "prompt_tokens", type: "INTEGER", notnull: 0 }));
   }
+  const captureStopColumns = await db.prepare("PRAGMA table_info(capture_state)").all<{ name: string; type: string; notnull: number }>();
+  expect(captureStopColumns.results).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: "stop_requested_at", type: "TEXT", notnull: 0 }),
+    expect.objectContaining({ name: "previous_client_capture_id", type: "TEXT", notnull: 0 }),
+    expect.objectContaining({ name: "stopped_transcript", type: "TEXT", notnull: 0 }),
+    expect.objectContaining({ name: "search_source_count", type: "INTEGER", notnull: 0 }),
+  ]));
 
   const indexRows = await db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name")

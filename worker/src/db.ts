@@ -390,6 +390,11 @@ export async function revokeDeviceForUser(
   return (result.meta.changes ?? 0) > 0;
 }
 
+const OUTBOX_RETAINED_CAPTURE_STATE = "EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_state.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_state.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))";
+const OUTBOX_RETAINED_JOURNAL_STEP = "EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_journal_steps.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_journal_steps.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))";
+const ACTIVE_HISTORY_TURN_EXISTS = "EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations c ON c.user_id=t.user_id AND c.conversation_id=t.conversation_id WHERE t.user_id=capture_state.user_id AND t.client_capture_id=capture_state.client_capture_id AND c.deleted_at IS NULL)";
+const GROUNDED_COMPLETED_EXPR = "(capture_state.search_nonreplayable = 1 AND capture_state.search_block_json IS NOT NULL)";
+
 /** Atomically claims a capture row and lease (or takes over an expired lease) after pruning expired entries. */
 export async function claimCaptureState(
   db: D1Database,
@@ -398,6 +403,7 @@ export async function claimCaptureState(
     clientCaptureId: string;
     captureId: string;
     fingerprint: string;
+    previousClientCaptureId?: string | null;
     leaseToken: string;
     leaseUntil: string;
     nowIso: string;
@@ -405,22 +411,25 @@ export async function claimCaptureState(
   },
 ): Promise<{ row: CaptureStateRow; claimed: boolean }> {
   await db.batch([
-    db.prepare("DELETE FROM capture_journal_steps WHERE expires_at <= ? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_journal_steps.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_journal_steps.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))").bind(input.nowIso),
-    db.prepare("DELETE FROM capture_state WHERE expires_at <= ? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_state.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_state.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))").bind(input.nowIso),
+    db.prepare(`DELETE FROM capture_journal_steps WHERE expires_at <= ? AND NOT ${OUTBOX_RETAINED_JOURNAL_STEP}`).bind(input.nowIso),
+    db.prepare(`DELETE FROM capture_state WHERE expires_at <= ? AND NOT ${OUTBOX_RETAINED_CAPTURE_STATE}`).bind(input.nowIso),
     db
       .prepare(
         `INSERT INTO capture_state (
            user_id, client_capture_id, capture_id, fingerprint,
            search_nonreplayable, search_block_json, response_json, response_status,
-           in_flight_until, lease_token, created_at, expires_at
+           in_flight_until, lease_token, created_at, expires_at,
+           stop_requested_at, previous_client_capture_id, stopped_transcript, search_source_count
          )
-         VALUES (?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL)
          ON CONFLICT(user_id, client_capture_id) DO UPDATE SET
            in_flight_until = excluded.in_flight_until,
            lease_token = excluded.lease_token,
+           previous_client_capture_id = COALESCE(capture_state.previous_client_capture_id, excluded.previous_client_capture_id),
            expires_at = MAX(capture_state.expires_at, excluded.expires_at)
          WHERE capture_state.fingerprint = excluded.fingerprint
            AND capture_state.response_json IS NULL
+           AND capture_state.stop_requested_at IS NULL
            AND (capture_state.in_flight_until IS NULL OR capture_state.in_flight_until <= ?)`,
       )
       .bind(
@@ -432,6 +441,7 @@ export async function claimCaptureState(
         input.leaseToken,
         input.nowIso,
         input.expiresAt,
+        input.previousClientCaptureId ?? null,
         input.nowIso,
       ),
   ]);
@@ -441,6 +451,163 @@ export async function claimCaptureState(
     throw new Error("Failed to claim capture state");
   }
   return { row, claimed: row.lease_token === input.leaseToken };
+}
+
+/**
+ * Atomically records a durable stop request for an unsettled capture (or inserts an early-stop
+ * tombstone when no capture row exists yet). Never overwrites a completed capture.
+ */
+export async function requestCaptureStop(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    captureId: string;
+    nowIso: string;
+    expiresAt: string;
+  },
+): Promise<CaptureStateRow | null> {
+  await db.batch([
+    db.prepare(`DELETE FROM capture_journal_steps WHERE expires_at <= ? AND NOT ${OUTBOX_RETAINED_JOURNAL_STEP}`).bind(input.nowIso),
+    db.prepare(`DELETE FROM capture_state WHERE expires_at <= ? AND NOT ${OUTBOX_RETAINED_CAPTURE_STATE}`).bind(input.nowIso),
+    db
+      .prepare(
+        `INSERT INTO capture_state (
+           user_id, client_capture_id, capture_id, fingerprint,
+           search_nonreplayable, search_block_json, response_json, response_status,
+           in_flight_until, lease_token, created_at, expires_at,
+           stop_requested_at, previous_client_capture_id, stopped_transcript, search_source_count
+         )
+         SELECT ?, ?, ?, '', 0, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL
+         WHERE NOT EXISTS (
+           SELECT 1 FROM conversation_turns t
+           JOIN conversations c ON c.user_id = t.user_id AND c.conversation_id = t.conversation_id
+           WHERE t.user_id = ? AND t.client_capture_id = ? AND c.deleted_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM deleted_conversation_captures
+           WHERE user_id = ? AND client_capture_id = ?
+         )
+         ON CONFLICT(user_id, client_capture_id) DO UPDATE SET
+           stop_requested_at = COALESCE(capture_state.stop_requested_at, excluded.stop_requested_at),
+           expires_at = MAX(capture_state.expires_at, excluded.expires_at)
+         WHERE capture_state.response_json IS NULL
+           AND NOT ${GROUNDED_COMPLETED_EXPR}
+           AND NOT ${ACTIVE_HISTORY_TURN_EXISTS}`,
+      )
+      .bind(
+        input.userId,
+        input.clientCaptureId,
+        input.captureId,
+        input.nowIso,
+        input.expiresAt,
+        input.nowIso,
+        input.userId,
+        input.clientCaptureId,
+        input.userId,
+        input.clientCaptureId,
+      ),
+  ]);
+
+  return getCaptureState(db, input.userId, input.clientCaptureId, input.nowIso);
+}
+
+/** Atomically claims a finalization lease for a stop-requested capture whose prior lease is absent or expired. */
+export async function claimStopFinalizationLease(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    leaseToken: string;
+    leaseUntil: string;
+    nowIso: string;
+    expiresAt: string;
+  },
+): Promise<CaptureStateRow | null> {
+  const result = await db
+    .prepare(
+      `UPDATE capture_state
+       SET in_flight_until = ?,
+           lease_token = ?,
+           expires_at = MAX(expires_at, ?)
+       WHERE user_id = ? AND client_capture_id = ?
+         AND stop_requested_at IS NOT NULL
+         AND response_json IS NULL
+         AND NOT ${GROUNDED_COMPLETED_EXPR}
+         AND NOT ${ACTIVE_HISTORY_TURN_EXISTS}
+         AND (in_flight_until IS NULL OR in_flight_until <= ?)
+       RETURNING *`,
+    )
+    .bind(
+      input.leaseUntil,
+      input.leaseToken,
+      input.expiresAt,
+      input.userId,
+      input.clientCaptureId,
+      input.nowIso,
+    )
+    .first<CaptureStateRow>();
+  return result ?? null;
+}
+
+/** Returns true iff the given lease token currently owns an unstopped, unsettled capture row. */
+export async function admitCaptureWork(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  leaseToken: string,
+): Promise<boolean> {
+  const row = await primaryD1(db)
+    .prepare(
+      `SELECT 1 AS ok FROM capture_state
+       WHERE user_id = ? AND client_capture_id = ?
+         AND lease_token = ?
+         AND stop_requested_at IS NULL
+         AND response_json IS NULL`,
+    )
+    .bind(userId, clientCaptureId, leaseToken)
+    .first<{ ok: number }>();
+  return row !== null;
+}
+
+/** Primary-pinned check for whether stop has been requested for a capture. */
+export async function isCaptureStopRequested(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+): Promise<boolean> {
+  const row = await primaryD1(db)
+    .prepare(
+      `SELECT 1 AS stopped FROM capture_state
+       WHERE user_id = ? AND client_capture_id = ?
+         AND stop_requested_at IS NOT NULL`,
+    )
+    .bind(userId, clientCaptureId)
+    .first<{ stopped: number }>();
+  return row !== null;
+}
+
+/** Records the first non-blank transcript on an unsettled capture owned by the given lease token. */
+export async function saveCaptureStoppedTranscript(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  transcript: string,
+  leaseToken: string,
+): Promise<boolean> {
+  if (!transcript.trim()) return false;
+  const result = await db
+    .prepare(
+      `UPDATE capture_state
+       SET stopped_transcript = ?
+       WHERE user_id = ? AND client_capture_id = ?
+         AND lease_token = ?
+         AND response_json IS NULL
+         AND (stopped_transcript IS NULL OR TRIM(stopped_transcript) = '')`,
+    )
+    .bind(transcript, userId, clientCaptureId, leaseToken)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
 }
 
 /** Releases an active capture lease only when owned by the matching lease token. */
@@ -501,21 +668,34 @@ export async function markCaptureSearchNonreplayable(
     clientCaptureId: string;
     blockJson?: string | null;
     expiresAt: string;
+    leaseToken?: string;
   },
-): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE capture_state
-       SET search_nonreplayable = 1,
-           search_block_json = COALESCE(?, search_block_json),
-           expires_at = MAX(expires_at, ?)
-       WHERE user_id = ? AND client_capture_id = ?`,
-    )
-    .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId)
-    .run();
+): Promise<boolean> {
+  const result = input.leaseToken
+    ? await db
+        .prepare(
+          `UPDATE capture_state
+           SET search_nonreplayable = 1,
+               search_block_json = COALESCE(?, search_block_json),
+               expires_at = MAX(expires_at, ?)
+           WHERE user_id = ? AND client_capture_id = ? AND lease_token = ?`,
+        )
+        .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId, input.leaseToken)
+        .run()
+    : await db
+        .prepare(
+          `UPDATE capture_state
+           SET search_nonreplayable = 1,
+               search_block_json = COALESCE(?, search_block_json),
+               expires_at = MAX(expires_at, ?)
+           WHERE user_id = ? AND client_capture_id = ?`,
+        )
+        .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId)
+        .run();
+  return (result.meta.changes ?? 0) > 0;
 }
 
-/** Persists a non-history capture completion response for idempotent replay. */
+/** Persists a capture completion response for idempotent replay, optionally guarded by lease and stop state. */
 export async function saveCaptureResponse(
   db: D1Database,
   input: {
@@ -526,33 +706,93 @@ export async function saveCaptureResponse(
     expiresAt: string;
     extractionTranscript?: string;
     searchBlockJson?: string;
+    searchSourceCount?: number | null;
+    leaseToken?: string;
+    requireNotStopped?: boolean;
   },
-): Promise<void> {
-  const statement = db
-    .prepare(
-      `UPDATE capture_state
-       SET extraction_transcript = COALESCE(?, extraction_transcript),
-           search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
-           search_block_json = COALESCE(?, search_block_json),
-           response_json = ?,
-           response_status = ?,
-           expires_at = MAX(expires_at, ?)
-       WHERE user_id = ? AND client_capture_id = ?`,
-    )
-    .bind(
-      input.extractionTranscript ?? null,
-      input.searchBlockJson ?? null,
-      input.searchBlockJson ?? null,
-      input.responseJson,
-      input.responseStatus,
-      input.expiresAt,
-      input.userId,
-      input.clientCaptureId,
-    )
-    ;
-  if (!input.extractionTranscript) { await statement.run(); return; }
+): Promise<boolean> {
+  const requireNotStopped = input.requireNotStopped ? 1 : 0;
+  const statement = input.leaseToken !== undefined
+    ? db
+        .prepare(
+          `UPDATE capture_state
+           SET extraction_transcript = COALESCE(?, extraction_transcript),
+               search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
+               search_block_json = COALESCE(?, search_block_json),
+               search_source_count = COALESCE(?, search_source_count),
+               response_json = ?,
+               response_status = ?,
+               expires_at = MAX(expires_at, ?)
+           WHERE user_id = ? AND client_capture_id = ?
+             AND lease_token = ?
+             AND response_json IS NULL
+             AND NOT ${GROUNDED_COMPLETED_EXPR}
+             AND (? = 0 OR stop_requested_at IS NULL)`,
+        )
+        .bind(
+          input.extractionTranscript ?? null,
+          input.searchBlockJson ?? null,
+          input.searchBlockJson ?? null,
+          input.searchSourceCount ?? null,
+          input.responseJson,
+          input.responseStatus,
+          input.expiresAt,
+          input.userId,
+          input.clientCaptureId,
+          input.leaseToken,
+          requireNotStopped,
+        )
+    : db
+        .prepare(
+          `UPDATE capture_state
+           SET extraction_transcript = COALESCE(?, extraction_transcript),
+               search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
+               search_block_json = COALESCE(?, search_block_json),
+               search_source_count = COALESCE(?, search_source_count),
+               response_json = ?,
+               response_status = ?,
+               expires_at = MAX(expires_at, ?)
+           WHERE user_id = ? AND client_capture_id = ?`,
+        )
+        .bind(
+          input.extractionTranscript ?? null,
+          input.searchBlockJson ?? null,
+          input.searchBlockJson ?? null,
+          input.searchSourceCount ?? null,
+          input.responseJson,
+          input.responseStatus,
+          input.expiresAt,
+          input.userId,
+          input.clientCaptureId,
+        );
+  if (!input.extractionTranscript) {
+    const result = await statement.run();
+    return (result.meta.changes ?? 0) > 0;
+  }
   const { prepareOutboxInsert } = await import('./outbox');
-  await db.batch([statement, prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId: input.userId, jobType: 'memory.extract', dedupeKey: input.clientCaptureId, payload: { captureId: input.clientCaptureId }, now: Date.now() }, `EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`, [input.userId, input.clientCaptureId, input.userId, input.clientCaptureId])]);
+  const outboxCondition = input.leaseToken !== undefined
+    ? `EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=? AND lease_token=? AND (?=0 OR stop_requested_at IS NULL)) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`
+    : `EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`;
+  const outboxBinds = input.leaseToken !== undefined
+    ? [input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped, input.userId, input.clientCaptureId]
+    : [input.userId, input.clientCaptureId, input.userId, input.clientCaptureId];
+  const results = await db.batch([
+    statement,
+    prepareOutboxInsert(
+      db,
+      {
+        jobId: crypto.randomUUID(),
+        userId: input.userId,
+        jobType: 'memory.extract',
+        dedupeKey: input.clientCaptureId,
+        payload: { captureId: input.clientCaptureId },
+        now: Date.now(),
+      },
+      outboxCondition,
+      outboxBinds,
+    ),
+  ]);
+  return (results[0]?.meta.changes ?? 0) > 0;
 }
 
 /** Reads an unexpired capture journal step memo from primary D1. */

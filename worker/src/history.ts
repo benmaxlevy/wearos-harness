@@ -41,7 +41,7 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
     ...(mcpActions ? { mcp_actions: mcpActions } : {}),
     ...(typeof response.capture_id === "string" ? { capture_id: response.capture_id } : {}),
     ...(typeof response.error === "string" ? { error: response.error } : {}),
-    ...(["answer", "completed", "partial", "failed", "unknown", "no_changes"].includes(String(response.outcome)) ? { outcome: response.outcome as HistoryTurn["outcome"] } : {}),
+    ...(["answer", "completed", "partial", "failed", "unknown", "no_changes", "stopped"].includes(String(response.outcome)) ? { outcome: response.outcome as HistoryTurn["outcome"] } : {}),
     ...(undoAvailable ? { undo_available: undoAvailable } : {}),
     ...(typeof response.irreversible_count === "number" && Number.isFinite(response.irreversible_count) ? { irreversible_count: response.irreversible_count } : {}),
     ...(typeof response.confirmed_action_count === "number" && Number.isFinite(response.confirmed_action_count) ? { confirmed_action_count: response.confirmed_action_count } : {}),
@@ -55,31 +55,105 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
 async function resolve(db:D1Database,userId:string,id:string) { return primaryD1(db).prepare(`SELECT c.conversation_id FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.user_id=? AND c.deleted_at IS NULL`).bind(userId,id,userId).first<{conversation_id:string}>(); }
 /** Tombstones prevent retries from resurrecting deleted conversations. */
 export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<string | null> {
-  const existing = await resolve(db,input.userId,input.clientCaptureId);
-  if (existing) return existing.conversation_id;
+  const hasLeaseGuard = input.leaseToken !== undefined;
+  if (!hasLeaseGuard) {
+    const existing = await resolve(db,input.userId,input.clientCaptureId);
+    if (existing) return existing.conversation_id;
+  }
   const id = input.previousClientCaptureId ? (await resolve(db,input.userId,input.previousClientCaptureId))?.conversation_id : input.clientCaptureId;
   if (!id) return null;
+  const requireNotStopped = input.requireNotStopped ? 1 : 0;
+  const leaseGuardSql = `EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=? AND lease_token=? AND response_json IS NULL AND (?=0 OR stop_requested_at IS NULL))`;
+  const leaseGuardBinds = [input.userId, input.clientCaptureId, input.leaseToken ?? null, requireNotStopped];
   const statements = [];
-  if (!input.previousClientCaptureId) statements.push(db.prepare(`INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)`).bind(id,input.userId,input.question.trim().replace(/\s+/g,' ').slice(0,80),input.createdAt,input.createdAt));
-  statements.push(db.prepare(
-    `INSERT OR IGNORE INTO conversation_turns(
-       user_id, client_capture_id, conversation_id, question, answer, created_at,
-       actions_json, search_used, search_source_count, fingerprint, response_json, prompt_tokens
-     )
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-       (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
-     WHERE EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ? AND deleted_at IS NULL)`,
-  ).bind(
-    input.userId, input.clientCaptureId, id, input.question, input.answer ?? null,
-    input.createdAt, JSON.stringify(input.actions),
-    input.searchUsed === undefined ? null : Number(input.searchUsed),
-    input.searchSourceCount ?? null, input.fingerprint ?? null, input.responseJson ?? null,
-    input.userId, input.clientCaptureId, id, input.userId,
-  ));
+  if (!input.previousClientCaptureId) {
+    if (hasLeaseGuard) {
+      statements.push(db.prepare(
+        `INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at)
+         SELECT ?,?,?,?,?
+         WHERE ${leaseGuardSql}
+           AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`,
+      ).bind(id, input.userId, input.question.trim().replace(/\s+/g, ' ').slice(0, 80), input.createdAt, input.createdAt, ...leaseGuardBinds, input.userId, input.clientCaptureId));
+    } else {
+      statements.push(db.prepare(`INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)`).bind(id,input.userId,input.question.trim().replace(/\s+/g,' ').slice(0,80),input.createdAt,input.createdAt));
+    }
+  }
+  const turnStmtIndex = statements.length;
+  if (hasLeaseGuard) {
+    statements.push(db.prepare(
+      `INSERT OR IGNORE INTO conversation_turns(
+         user_id, client_capture_id, conversation_id, question, answer, created_at,
+         actions_json, search_used, search_source_count, fingerprint, response_json, prompt_tokens
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
+       WHERE EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ? AND deleted_at IS NULL)
+         AND ${leaseGuardSql}
+         AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id = ? AND client_capture_id = ?)`,
+    ).bind(
+      input.userId, input.clientCaptureId, id, input.question, input.answer ?? null,
+      input.createdAt, JSON.stringify(input.actions),
+      input.searchUsed === undefined ? null : Number(input.searchUsed),
+      input.searchSourceCount ?? null, input.fingerprint ?? null, input.responseJson ?? null,
+      input.userId, input.clientCaptureId, id, input.userId,
+      ...leaseGuardBinds,
+      input.userId, input.clientCaptureId,
+    ));
+  } else {
+    statements.push(db.prepare(
+      `INSERT OR IGNORE INTO conversation_turns(
+         user_id, client_capture_id, conversation_id, question, answer, created_at,
+         actions_json, search_used, search_source_count, fingerprint, response_json, prompt_tokens
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
+       WHERE EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ? AND deleted_at IS NULL)`,
+    ).bind(
+      input.userId, input.clientCaptureId, id, input.question, input.answer ?? null,
+      input.createdAt, JSON.stringify(input.actions),
+      input.searchUsed === undefined ? null : Number(input.searchUsed),
+      input.searchSourceCount ?? null, input.fingerprint ?? null, input.responseJson ?? null,
+      input.userId, input.clientCaptureId, id, input.userId,
+    ));
+  }
   statements.push(db.prepare(`UPDATE conversations SET updated_at=MAX(updated_at,?) WHERE conversation_id=? AND user_id=? AND deleted_at IS NULL AND EXISTS(SELECT 1 FROM conversation_turns WHERE user_id=? AND client_capture_id=? AND conversation_id=?)`).bind(input.createdAt,id,input.userId,input.userId,input.clientCaptureId,id));
-  if (input.searchBlockJson) statements.push(db.prepare(`UPDATE capture_state SET search_nonreplayable=1, search_block_json=? WHERE user_id=? AND client_capture_id=?`).bind(input.searchBlockJson,input.userId,input.clientCaptureId));
-  if (input.extract) statements.push(prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId: input.userId, jobType: 'memory.extract', dedupeKey: input.clientCaptureId, payload: { captureId: input.clientCaptureId, threadId: id }, now: Date.now() }, `EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`, [input.userId, input.clientCaptureId]));
-  await db.batch(statements);
+  if (input.searchBlockJson) {
+    if (hasLeaseGuard) {
+      statements.push(db.prepare(
+        `UPDATE capture_state SET search_nonreplayable=1, search_block_json=?, search_source_count=COALESCE(?, search_source_count)
+         WHERE user_id=? AND client_capture_id=? AND lease_token=? AND response_json IS NULL AND (?=0 OR stop_requested_at IS NULL)
+           AND EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`,
+      ).bind(input.searchBlockJson, input.searchSourceCount ?? null, input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped, input.userId, input.clientCaptureId));
+    } else {
+      statements.push(db.prepare(`UPDATE capture_state SET search_nonreplayable=1, search_block_json=? WHERE user_id=? AND client_capture_id=?`).bind(input.searchBlockJson,input.userId,input.clientCaptureId));
+    }
+  }
+  if (input.persistCaptureStateResponse && input.responseJson && hasLeaseGuard) {
+    statements.push(db.prepare(
+      `UPDATE capture_state
+       SET response_json=?,
+           response_status=?,
+           expires_at=MAX(expires_at, ?)
+       WHERE user_id=? AND client_capture_id=?
+         AND lease_token=?
+         AND response_json IS NULL
+         AND (?=0 OR stop_requested_at IS NULL)
+         AND EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`,
+    ).bind(input.responseJson, input.responseStatus ?? 200, input.expiresAt ?? input.createdAt, input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped, input.userId, input.clientCaptureId));
+  }
+  if (input.extract) {
+    const outboxCondition = hasLeaseGuard
+      ? `EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL) AND EXISTS(SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=? AND lease_token=? AND (?=0 OR stop_requested_at IS NULL))`
+      : `EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`;
+    const outboxBinds = hasLeaseGuard
+      ? [input.userId, input.clientCaptureId, input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped]
+      : [input.userId, input.clientCaptureId];
+    statements.push(prepareOutboxInsert(db, { jobId: crypto.randomUUID(), userId: input.userId, jobType: 'memory.extract', dedupeKey: input.clientCaptureId, payload: { captureId: input.clientCaptureId, threadId: id }, now: Date.now() }, outboxCondition, outboxBinds));
+  }
+  const results = await db.batch(statements);
+  if (hasLeaseGuard && (results[turnStmtIndex]?.meta.changes ?? 0) === 0) {
+    return null;
+  }
   return (await resolve(db,input.userId,input.clientCaptureId))?.conversation_id ?? null;
 }
 export async function listConversations(db: D1Database, userId: string, limit: number, cursor?: {updated_at:string; conversation_id:string}) {

@@ -1,22 +1,29 @@
 import { Hono, type Context } from "hono";
 import type { ApiErrorResponse, Env, AppVariables } from "./types/env";
 import type { AgentInput } from "./types/gemini";
-import type {
-  CaptureAgentJournal,
-  CaptureApprovalRequiredPayload,
-  CaptureResponse,
-  CaptureStreamEvent,
+import {
+  STOPPED_DISPLAY_SUMMARY,
+  type CaptureAgentJournal,
+  type CaptureApprovalRequiredPayload,
+  type CaptureResponse,
+  type CaptureStateRow,
+  type CaptureStopPendingResponse,
+  type CaptureStreamEvent,
 } from "./types/capture";
 import { sha256Hex } from "./auth";
 import {
   claimCaptureState,
+  claimStopFinalizationLease,
   addCapturePromptTokens,
   getCaptureJournalStep,
   getCaptureState,
+  isCaptureStopRequested,
   markCaptureSearchNonreplayable,
   putCaptureJournalStep,
   releaseCaptureLease,
+  requestCaptureStop,
   saveCaptureResponse,
+  saveCaptureStoppedTranscript,
 } from "./db";
 import {
   getHistoryContext,
@@ -36,6 +43,7 @@ import { parseCaptureRequest } from "./capture-request";
 
 const CAPTURE_STATE_TTL_MS = 86_400_000;
 const CAPTURE_LEASE_MS = 60_000;
+const STOP_BODY_MAX_BYTES = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const QVALUE_PATTERN = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 const SSE_HEADERS = {
@@ -333,6 +341,232 @@ function approvalNotFound(c: Context<App>) {
   return c.json({ error: "not_found", display_summary: "Approval not found" }, 404);
 }
 
+function isGroundedCompletedRow(row: CaptureStateRow | null): row is CaptureStateRow {
+  return Boolean(row && row.search_nonreplayable === 1 && row.search_block_json);
+}
+
+async function readSettledOutcome(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  nowIso: string,
+): Promise<CaptureOutcomeResult | null> {
+  if (await isDeletedHistoryCapture(db, userId, clientCaptureId)) {
+    return {
+      kind: "json",
+      status: 404,
+      body: { error: "context_not_found", display_summary: "Conversation unavailable" },
+    };
+  }
+  const priorHistory = await getSavedHistoryResponse(db, userId, clientCaptureId);
+  if (priorHistory?.response_json) {
+    return savedCaptureOutcome({ response_json: priorHistory.response_json, response_status: null });
+  }
+  const row = await getCaptureState(db, userId, clientCaptureId, nowIso);
+  if (row?.response_json) {
+    return savedCaptureOutcome(row);
+  }
+  if (isGroundedCompletedRow(row)) {
+    return searchReplayOutcome(row);
+  }
+  return null;
+}
+
+/**
+ * Finalizes a stop-requested capture while holding `leaseToken`.
+ * Preserves any known conversation link and guards against deleted conversations and lost races.
+ */
+export async function finalizeStoppedCapture(
+  db: D1Database,
+  input: {
+    userId: string;
+    clientCaptureId: string;
+    row: CaptureStateRow;
+    leaseToken: string;
+    nowIso?: string;
+    expiresAt?: string;
+  },
+): Promise<CaptureOutcomeResult | null> {
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const expiresAt = input.expiresAt ?? nextExpiry();
+  const settled = await readSettledOutcome(db, input.userId, input.clientCaptureId, nowIso);
+  if (settled) return settled;
+
+  const durable = input.row.previous_client_capture_id
+    ? await getHistoryContext(db, input.userId, input.row.previous_client_capture_id, 1)
+    : null;
+  const transcript = input.row.stopped_transcript ?? "";
+  const shouldSaveHistory = Boolean(durable || transcript.trim().length > 0);
+  const conversationId = shouldSaveHistory
+    ? (durable?.conversation_id ?? input.clientCaptureId)
+    : undefined;
+  const persistedResponse: CaptureResponse = {
+    capture_id: input.row.capture_id,
+    client_capture_id: input.clientCaptureId,
+    ...(conversationId ? { conversation_id: conversationId } : {}),
+    transcript,
+    actions: [],
+    undo_available: "unavailable",
+    confirmed_action_count: 0,
+    outcome: "stopped",
+    ...(input.row.search_nonreplayable === 1
+      ? {
+          search_used: true,
+          ...(input.row.search_source_count
+            ? { search_source_count: input.row.search_source_count }
+            : {}),
+        }
+      : {}),
+    display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
+    display_subtitle: "",
+  };
+
+  let fallbackToCaptureState = !shouldSaveHistory;
+  if (shouldSaveHistory) {
+    const storedId = await saveHistoryTurn(db, {
+      userId: input.userId,
+      clientCaptureId: input.clientCaptureId,
+      ...(durable && input.row.previous_client_capture_id
+        ? { previousClientCaptureId: input.row.previous_client_capture_id }
+        : {}),
+      question: transcript,
+      createdAt: nowIso,
+      actions: [],
+      searchUsed: input.row.search_nonreplayable === 1 ? true : undefined,
+      searchSourceCount: input.row.search_source_count ?? undefined,
+      fingerprint: input.row.fingerprint || undefined,
+      responseJson: JSON.stringify(persistedResponse),
+      responseStatus: 200,
+      extract: false,
+      leaseToken: input.leaseToken,
+      requireNotStopped: false,
+      persistCaptureStateResponse: true,
+      expiresAt,
+    });
+    if (storedId) {
+      return { kind: "json", status: 200, body: persistedResponse };
+    }
+    const afterFailure = await readSettledOutcome(db, input.userId, input.clientCaptureId, nowIso);
+    if (afterFailure) return afterFailure;
+    const current = await getCaptureState(db, input.userId, input.clientCaptureId, nowIso);
+    if (!current || current.lease_token !== input.leaseToken) {
+      return null;
+    }
+    // Our lease is still active, so the parent conversation was deleted concurrently.
+    delete persistedResponse.conversation_id;
+    fallbackToCaptureState = true;
+  }
+
+  if (fallbackToCaptureState) {
+    const saved = await saveCaptureResponse(db, {
+      userId: input.userId,
+      clientCaptureId: input.clientCaptureId,
+      responseJson: JSON.stringify(persistedResponse),
+      responseStatus: 200,
+      expiresAt,
+      searchSourceCount: input.row.search_source_count ?? null,
+      leaseToken: input.leaseToken,
+      requireNotStopped: false,
+    });
+    if (saved) {
+      return { kind: "json", status: 200, body: persistedResponse };
+    }
+    return readSettledOutcome(db, input.userId, input.clientCaptureId, nowIso);
+  }
+  return null;
+}
+
+captureRoutes.post("/capture/stop", async (c) => {
+  const invalid = () =>
+    c.json({ error: "invalid_request", display_summary: "Invalid request" }, 400);
+  const contentType = (c.req.header("Content-Type") ?? "")
+    .split(";", 1)[0]!
+    .trim()
+    .toLowerCase();
+  if (contentType !== "application/json") return invalid();
+
+  let rawBody: string;
+  try {
+    rawBody = await c.req.text();
+  } catch {
+    return invalid();
+  }
+  if (!rawBody || rawBody.length > STOP_BODY_MAX_BYTES) return invalid();
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawBody);
+  } catch {
+    return invalid();
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return invalid();
+  const clientCaptureId = (data as Record<string, unknown>).client_capture_id;
+  if (typeof clientCaptureId !== "string" || !UUID_PATTERN.test(clientCaptureId)) {
+    return invalid();
+  }
+
+  const userId = c.get("userId");
+  const db = c.env.DB;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + CAPTURE_STATE_TTL_MS).toISOString();
+  const pendingBody: CaptureStopPendingResponse = {
+    status: "stopping",
+    client_capture_id: clientCaptureId,
+  };
+
+  const preSettled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
+  if (preSettled) return c.json(preSettled.body, preSettled.status);
+
+  const row = await requestCaptureStop(db, {
+    userId,
+    clientCaptureId,
+    captureId: `cap_${crypto.randomUUID()}`,
+    nowIso,
+    expiresAt,
+  });
+
+  const postStopSettled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
+  if (postStopSettled) return c.json(postStopSettled.body, postStopSettled.status);
+
+  if (!row || (row.in_flight_until && row.in_flight_until > nowIso)) {
+    return c.json(pendingBody, 202);
+  }
+
+  const stopLeaseToken = crypto.randomUUID();
+  const leaseUntil = new Date(Date.now() + CAPTURE_LEASE_MS).toISOString();
+  const claimed = await claimStopFinalizationLease(db, {
+    userId,
+    clientCaptureId,
+    leaseToken: stopLeaseToken,
+    leaseUntil,
+    nowIso,
+    expiresAt,
+  });
+  if (!claimed) {
+    const settled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
+    if (settled) return c.json(settled.body, settled.status);
+    return c.json(pendingBody, 202);
+  }
+
+  try {
+    const finalized = await finalizeStoppedCapture(db, {
+      userId,
+      clientCaptureId,
+      row: claimed,
+      leaseToken: stopLeaseToken,
+      nowIso,
+      expiresAt,
+    });
+    if (finalized) return c.json(finalized.body, finalized.status);
+    const settled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
+    if (settled) return c.json(settled.body, settled.status);
+    return c.json(pendingBody, 202);
+  } finally {
+    await releaseCaptureLease(db, userId, clientCaptureId, stopLeaseToken).catch(() => {});
+  }
+});
+
 captureRoutes.post("/capture", async (c) => {
   const wantsSse = wantsEventStream(c.req.header("Accept"));
   const invalid = () =>
@@ -357,18 +591,20 @@ captureRoutes.post("/capture", async (c) => {
   const executionCtx = getExecutionCtx(c);
   const leaseToken = crypto.randomUUID();
   let leaseAcquired = false;
+  let captureStopped = false;
   let groundedDuringRun = false;
   let canRetryGroundedCompletion = false;
   let handedOff = false;
 
   const finalizeCaptureLease = async () => {
     if (!leaseAcquired) return;
-    if (groundedDuringRun && !canRetryGroundedCompletion) {
+    if (!captureStopped && groundedDuringRun && !canRetryGroundedCompletion) {
       await markCaptureSearchNonreplayable(db, {
         userId,
         clientCaptureId: client_capture_id,
         blockJson: null,
         expiresAt: nextExpiry(),
+        leaseToken,
       }).catch(() => {});
     }
     if (env.MEMORY_INDEX_QUEUE || env.MEMORY_EXTRACT_QUEUE) {
@@ -379,6 +615,49 @@ captureRoutes.post("/capture", async (c) => {
       }
     }
     await releaseCaptureLease(db, userId, client_capture_id, leaseToken).catch(() => {});
+  };
+
+  const resolveStoppedCapture = async (
+    stoppedRow: CaptureStateRow,
+    requestFingerprint: string,
+    nowIso: string,
+    expiresAt: string,
+    leaseUntil: string,
+  ): Promise<Response> => {
+    if (stoppedRow.fingerprint !== "" && stoppedRow.fingerprint !== requestFingerprint) {
+      return invalid();
+    }
+    if (stoppedRow.response_json) {
+      return respondWithOutcome(c, wantsSse, savedCaptureOutcome(stoppedRow));
+    }
+    if (stoppedRow.in_flight_until && stoppedRow.in_flight_until > nowIso) {
+      return conflictResponse(c, wantsSse);
+    }
+    const claimedStop = await claimStopFinalizationLease(db, {
+      userId,
+      clientCaptureId: client_capture_id,
+      leaseToken,
+      leaseUntil,
+      nowIso,
+      expiresAt,
+    });
+    if (!claimedStop) {
+      const settled = await readSettledOutcome(db, userId, client_capture_id, nowIso);
+      if (settled) return respondWithOutcome(c, wantsSse, settled);
+      return conflictResponse(c, wantsSse);
+    }
+    leaseAcquired = true;
+    captureStopped = true;
+    const finalized = await finalizeStoppedCapture(db, {
+      userId,
+      clientCaptureId: client_capture_id,
+      row: claimedStop,
+      leaseToken,
+      nowIso,
+      expiresAt,
+    });
+    if (finalized) return respondWithOutcome(c, wantsSse, finalized);
+    return conflictResponse(c, wantsSse);
   };
 
   try {
@@ -419,6 +698,9 @@ captureRoutes.post("/capture", async (c) => {
     const expiresAt = new Date(nowMs + CAPTURE_STATE_TTL_MS).toISOString();
     const leaseUntil = new Date(nowMs + CAPTURE_LEASE_MS).toISOString();
     const existingState = await getCaptureState(db, userId, client_capture_id, nowIso);
+    if (existingState?.stop_requested_at) {
+      return await resolveStoppedCapture(existingState, fingerprint, nowIso, expiresAt, leaseUntil);
+    }
     if (existingState?.response_json) {
       if (existingState.fingerprint !== fingerprint) return invalid();
       return respondWithOutcome(c, wantsSse, savedCaptureOutcome(existingState));
@@ -467,11 +749,15 @@ captureRoutes.post("/capture", async (c) => {
       clientCaptureId: client_capture_id,
       captureId: `cap_${crypto.randomUUID()}`,
       fingerprint,
+      previousClientCaptureId: previous_client_capture_id ?? null,
       leaseToken,
       leaseUntil,
       nowIso,
       expiresAt,
     });
+    if (saved.stop_requested_at) {
+      return await resolveStoppedCapture(saved, fingerprint, nowIso, expiresAt, leaseUntil);
+    }
     if (saved.fingerprint !== fingerprint) return invalid();
     if (saved.response_json) {
       return respondWithOutcome(c, wantsSse, savedCaptureOutcome(saved));
@@ -528,6 +814,51 @@ captureRoutes.post("/capture", async (c) => {
           return { kind: "approval", status: 409, body: approvalResponse(error) };
         }
         throw error;
+      }
+      const resolveContestedOutcome = async (
+        transcriptToSave?: string,
+      ): Promise<CaptureOutcomeResult> => {
+        captureStopped = true;
+        const checkIso = new Date().toISOString();
+        const checkExpiresAt = nextExpiry();
+        const current = await getCaptureState(db, userId, client_capture_id, checkIso);
+        if (current?.stop_requested_at && current.lease_token === leaseToken && !current.response_json) {
+          let stopRow = current;
+          if (transcriptToSave?.trim()) {
+            const savedTranscript = await saveCaptureStoppedTranscript(
+              db,
+              userId,
+              client_capture_id,
+              transcriptToSave,
+              leaseToken,
+            );
+            if (savedTranscript) {
+              stopRow = { ...current, stopped_transcript: transcriptToSave };
+            }
+          }
+          const finalized = await finalizeStoppedCapture(db, {
+            userId,
+            clientCaptureId: client_capture_id,
+            row: stopRow,
+            leaseToken,
+            nowIso: checkIso,
+            expiresAt: checkExpiresAt,
+          });
+          if (finalized) return finalized;
+        }
+        const settled = await readSettledOutcome(db, userId, client_capture_id, checkIso);
+        if (settled) return settled;
+        return {
+          kind: "json",
+          status: wantsSse ? 409 : 502,
+          body: wantsSse
+            ? { error: "capture_in_progress", display_summary: "Still working..." }
+            : { error: "upstream_error", display_summary: "Upstream error" },
+        };
+      };
+
+      if (await isCaptureStopRequested(db, userId, client_capture_id)) {
+        return await resolveContestedOutcome(result.transcript);
       }
       if (result.status === "empty_transcript")
         return {
@@ -673,30 +1004,44 @@ captureRoutes.post("/capture", async (c) => {
           responseJson: JSON.stringify(persistedResponse),
           extract,
           searchBlockJson,
+          leaseToken,
+          requireNotStopped: true,
         });
-        if (durable && !storedId) {
-          if (!result.mcpActions?.length && !result.actions.length) {
-            return {
-              kind: "json",
-              status: 404,
-              body: { error: "context_not_found", display_summary: "Conversation unavailable" },
-            };
+        if (!storedId) {
+          const current = await getCaptureState(db, userId, client_capture_id, new Date().toISOString());
+          if (!current || current.lease_token !== leaseToken || current.stop_requested_at !== null) {
+            return await resolveContestedOutcome(result.transcript);
           }
-          delete response.conversation_id;
-          delete persistedResponse.conversation_id;
-          threadDeleted = true;
+          if (durable) {
+            if (!result.mcpActions?.length && !result.actions.length) {
+              return {
+                kind: "json",
+                status: 404,
+                body: { error: "context_not_found", display_summary: "Conversation unavailable" },
+              };
+            }
+            delete response.conversation_id;
+            delete persistedResponse.conversation_id;
+            threadDeleted = true;
+          }
         }
       }
       if (!shouldSave || threadDeleted) {
-        await saveCaptureResponse(db, {
+        const savedOk = await saveCaptureResponse(db, {
           userId,
           clientCaptureId: client_capture_id,
           responseJson: result.search_used ? null : JSON.stringify(persistedResponse),
           responseStatus: result.search_used ? null : failure ? failureStatus(failure.error) : 200,
           expiresAt: nextExpiry(),
           searchBlockJson,
+          searchSourceCount: result.search_source_count ?? null,
           ...(extract && !threadDeleted ? { extractionTranscript: result.transcript } : {}),
+          leaseToken,
+          requireNotStopped: true,
         });
+        if (!savedOk) {
+          return await resolveContestedOutcome(result.transcript);
+        }
       }
       return {
         kind: "json",
