@@ -589,3 +589,11 @@ One tap stops an active foreground capture. The watch immediately freezes incomi
 - [ ] **Offline Stop & restart reconciliation:** Tap Stop while Wi-Fi/Bluetooth is disconnected, confirm `"Stop pending"` persists across app kill/relaunch, reconnect, and verify only `POST /v1/capture/stop` runs with no duplicate audio upload or approval retry.
 - [ ] **In-flight write & completion-first race:** Trigger Stop during a real MCP write and confirm the watch displays the settled actual outcome (or `write_outcome_unknown` warning) separately alongside `"You stopped this response."`, or displays the completed answer if it won first.
 
+## 12. Wave 24 — Reading answers on Wear OS
+
+Use local fixtures for each check. Record the device, viewport in dp, font scale and input method for each run. Run the checklist separately on the round emulator and the physical watch.
+
+- [ ] Compare the [opening answer](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-168) at 240 × 240 dp and default font scale. Check the two-line question above three complete lines, then scroll to five complete lines. Repeat with a blank question, a short reply and a saved thread with both badges and mixed outcomes.
+- [ ] At a smaller size and larger font scale, reach the last line and action by touch and rotary. Scroll back during generation, check Stop, then append text and correct the question on completion. Measure the same answer line before and after completion within one physical pixel. Repeat at the bottom and with a history follow-up.
+- [ ] Compare the [text-only frame](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=78-146) and [restored controls](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=75-159). Check seven lines during movement and five at rest. Track the center line through the fade at a fractional offset and both ends. Verify identical wrapping and at most one physical pixel of drift.
+- [ ] Try a fling, repeated rotary input and a tap during the hidden interval. Confirm the first tap restores controls and the next can start Reply. Check TalkBack focus, system Back and reduced motion.
