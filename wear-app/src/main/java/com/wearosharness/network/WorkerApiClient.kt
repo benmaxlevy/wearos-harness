@@ -159,6 +159,15 @@ sealed interface CaptureApiOutcome {
     data class RetryableError(val message: String) : CaptureApiOutcome
 }
 
+sealed interface StopCaptureOutcome {
+    data class Pending(val clientCaptureId: String) : StopCaptureOutcome
+    data class Settled(val outcome: CaptureApiOutcome) : StopCaptureOutcome
+    data class RetryableError(val message: String) : StopCaptureOutcome
+    data object Unauthorized : StopCaptureOutcome
+    data object NotFound : StopCaptureOutcome
+    data class PermanentError(val message: String, val errorCode: String? = null) : StopCaptureOutcome
+}
+
 sealed interface CaptureStreamEventDto {
     data class Stage(val stage: String, val label: String) : CaptureStreamEventDto
     data class Transcript(val text: String) : CaptureStreamEventDto
@@ -258,7 +267,7 @@ class WorkerApiClient(
             val turns = json.getJSONArray("turns")
             ConversationDetail(json.getString("conversation_id"), json.getString("title"), (0 until turns.length()).map { i ->
                 val turn = turns.getJSONObject(i)
-                ConversationTurn(turn.getString("client_capture_id"), turn.getString("question"),
+                ConversationTurn(turn.getString("client_capture_id"), if (turn.isNull("question")) "" else turn.optString("question", ""),
                     if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
                     parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn),
                     parseMcpActions(turn.optJSONArray("mcp_actions")), optionalString(turn, "capture_id"), optionalString(turn, "error"),
@@ -396,6 +405,65 @@ class WorkerApiClient(
         )
     }
 
+    suspend fun stopCapture(
+        deviceToken: String,
+        clientCaptureId: String,
+    ): StopCaptureOutcome = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("client_capture_id", clientCaptureId).toString()
+        val request = Request.Builder()
+            .url("$normalizedBaseUrl/v1/capture/stop")
+            .header("Authorization", "Bearer $deviceToken")
+            .header("Accept", ACCEPT_JSON)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                val json = parseJsonOrNull(raw)
+                when (response.code) {
+                    202 -> StopCaptureOutcome.Pending(
+                        clientCaptureId = json?.optString("client_capture_id").nonBlankOr(clientCaptureId),
+                    )
+                    200 -> when (val mapped = mapCaptureJsonOutcome(200, json, clientCaptureId)) {
+                        is CaptureApiOutcome.RetryableError -> StopCaptureOutcome.RetryableError(mapped.message)
+                        else -> StopCaptureOutcome.Settled(mapped)
+                    }
+                    401 -> StopCaptureOutcome.Unauthorized
+                    404 -> StopCaptureOutcome.NotFound
+                    409 -> when (val mapped = mapCaptureJsonOutcome(409, json, clientCaptureId)) {
+                        is CaptureApiOutcome.RetryableError -> StopCaptureOutcome.RetryableError(mapped.message)
+                        else -> StopCaptureOutcome.Settled(mapped)
+                    }
+                    400 -> StopCaptureOutcome.PermanentError(
+                        message = json?.optString("display_summary").nonBlankOr("Invalid stop request"),
+                        errorCode = optionalString(json, "error"),
+                    )
+                    429, in 500..599 -> StopCaptureOutcome.RetryableError(
+                        json?.optString("display_summary").nonBlankOr(
+                            if (response.code == 429) "Rate limit reached" else "Server error (${response.code})",
+                        ),
+                    )
+                    else -> {
+                        val errorCode = optionalString(json, "error")
+                        if (errorCode in PERMANENT_CAPTURE_ERRORS) {
+                            StopCaptureOutcome.PermanentError(
+                                message = json?.optString("display_summary").nonBlankOr("Request failed (${response.code})"),
+                                errorCode = errorCode,
+                            )
+                        } else {
+                            StopCaptureOutcome.RetryableError(
+                                json?.optString("display_summary").nonBlankOr("Server error (${response.code})"),
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            StopCaptureOutcome.RetryableError(e.message ?: "Network error")
+        }
+    }
+
     suspend fun uploadCaptureStreaming(
         deviceToken: String,
         audioFile: File,
@@ -405,6 +473,7 @@ class WorkerApiClient(
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader? = null,
         previousClientCaptureId: String? = null,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
         onEvent: (CaptureStreamEventDto) -> Unit = {},
     ): CaptureApiOutcome {
         val fileBody = audioFile.asRequestBody(mimeType.toMediaType())
@@ -417,6 +486,7 @@ class WorkerApiClient(
             approvalDecision = approvalDecision,
             previousClientCaptureId = previousClientCaptureId,
             acceptHeader = ACCEPT_EVENT_STREAM,
+            onCallCreated = onCallCreated,
             onStreamEvent = onEvent,
         )
     }
@@ -430,6 +500,7 @@ class WorkerApiClient(
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader? = null,
         previousClientCaptureId: String? = null,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
         onEvent: (CaptureStreamEventDto) -> Unit = {},
     ): CaptureApiOutcome {
         val byteBody = audioBytes.toRequestBody(mimeType.toMediaType())
@@ -442,6 +513,7 @@ class WorkerApiClient(
             approvalDecision = approvalDecision,
             previousClientCaptureId = previousClientCaptureId,
             acceptHeader = ACCEPT_EVENT_STREAM,
+            onCallCreated = onCallCreated,
             onStreamEvent = onEvent,
         )
     }
@@ -488,6 +560,7 @@ class WorkerApiClient(
         approvalDecision: ApprovalDecisionHeader?,
         previousClientCaptureId: String?,
         acceptHeader: String,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
         onStreamEvent: ((CaptureStreamEventDto) -> Unit)? = null,
     ): CaptureApiOutcome = withContext(Dispatchers.IO) {
         val request = buildCaptureRequest(
@@ -501,8 +574,10 @@ class WorkerApiClient(
             acceptHeader = acceptHeader,
         )
 
+        val call = httpClient.newCall(request)
+        onCallCreated?.invoke(call)
         try {
-            httpClient.newCall(request).execute().use { response ->
+            call.execute().use { response ->
                 if (onStreamEvent != null && response.isSuccessful && isEventStream(response.header("Content-Type"))) {
                     val source = response.body?.source()
                         ?: return@withContext CaptureApiOutcome.RetryableError("Stream ended before completion")

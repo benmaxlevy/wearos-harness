@@ -155,6 +155,7 @@ fun WearPillButton(
     showUnreadDot: Boolean = false,
     contentDescriptionOverride: String? = null,
     minHeight: Dp = 40.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.sp,
     contentColor: Color? = null,
     borderColor: Color? = null,
     leadingContent: (@Composable () -> Unit)? = null,
@@ -213,7 +214,7 @@ fun WearPillButton(
                 Text(
                     text = text,
                     color = if (enabled) fg else WearPalette.TextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = fontSize,
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
                 )

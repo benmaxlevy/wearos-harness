@@ -3,6 +3,7 @@ package com.wearosharness
 import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.CaptureStreamEventDto
+import com.wearosharness.network.StopCaptureOutcome
 import com.wearosharness.network.WorkerApiClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -471,6 +472,76 @@ class WorkerApiClientStreamingTest {
         )
         assertTrue(ioOutcome is CaptureApiOutcome.RetryableError)
         assertNull((ioOutcome as? CaptureApiOutcome.Success)?.response)
+    }
+
+    @Test
+    fun stopCaptureMaps202StoppedCompletedErrorsAndConflicts() = runBlocking {
+        // 202 Accepted
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(202)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"status":"stopping","client_capture_id":"c-stop-1"}"""),
+        )
+        val pending = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.Pending
+        assertEquals("c-stop-1", pending.clientCaptureId)
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/v1/capture/stop", req.path)
+        assertEquals("Bearer tok-1", req.getHeader("Authorization"))
+        assertTrue(req.body.readUtf8().contains(""""client_capture_id":"c-stop-1""""))
+
+        // 200 stopped with actions and write_outcome_unknown
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"capture_id":"srv-s","client_capture_id":"c-stop-1","outcome":"stopped","display_summary":"You stopped this response.","transcript":"Add milk","conversation_id":"conv-1","error":"write_outcome_unknown","confirmed_action_count":1,"actions":[{"domain":"tasks","op":"create","title":"Milk","external_id":"t1","detail":"Tasks"}]}"""),
+        )
+        val stopped = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.Settled
+        val stoppedResp = (stopped.outcome as CaptureApiOutcome.Success).response
+        assertEquals("stopped", stoppedResp.outcome)
+        assertEquals("You stopped this response.", stoppedResp.displaySummary)
+        assertEquals("Add milk", stoppedResp.transcript)
+        assertNull(stoppedResp.answer)
+        assertEquals("conv-1", stoppedResp.conversationId)
+        assertEquals("write_outcome_unknown", stoppedResp.errorCode)
+        assertEquals(1, stoppedResp.confirmedActionCount)
+        assertEquals(1, stoppedResp.actions.size)
+
+        // 200 completed capture won race
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"capture_id":"srv-win","client_capture_id":"c-stop-1","transcript":"Hi","answer":"Done!","actions":[],"display_summary":"Done","display_subtitle":""}"""),
+        )
+        val won = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.Settled
+        assertEquals("Done!", (won.outcome as CaptureApiOutcome.Success).response.answer)
+
+        // 401 unauthorized
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"unauthorized"}"""))
+        assertEquals(StopCaptureOutcome.Unauthorized, client.stopCapture("tok-1", "c-stop-1"))
+
+        // 404 context_not_found
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"context_not_found"}"""))
+        assertEquals(StopCaptureOutcome.NotFound, client.stopCapture("tok-1", "c-stop-1"))
+
+        // 400 invalid_request
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"invalid_request","display_summary":"Bad id"}"""))
+        val bad = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.PermanentError
+        assertEquals("invalid_request", bad.errorCode)
+        assertEquals("Bad id", bad.message)
+
+        // 409 saved error
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"search_replay_unavailable","display_summary":"Search replay unavailable"}"""))
+        val conflict = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.Settled
+        assertEquals("search_replay_unavailable", (conflict.outcome as CaptureApiOutcome.PermanentError).errorCode)
+
+        // 503 retryable
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"upstream_error","display_summary":"Busy"}"""))
+        val retry = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.RetryableError
+        assertEquals("Busy", retry.message)
     }
 
     private fun sseResponse(body: String): MockResponse =

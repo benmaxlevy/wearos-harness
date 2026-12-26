@@ -6,6 +6,7 @@ import androidx.room.PrimaryKey
 
 enum class CaptureSyncStatus {
     QUEUED,
+    STOP_PENDING,
     PAUSED_AUTH,
     PAUSED_GOOGLE_AUTH,
     APPROVAL_REQUIRED,
@@ -33,4 +34,5 @@ data class PendingCaptureEntity(
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val connectionId: String? = null,
     val connectionName: String? = null,
+    val transcript: String? = null,
 )

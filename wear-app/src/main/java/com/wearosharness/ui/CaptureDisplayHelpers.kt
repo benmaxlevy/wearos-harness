@@ -33,6 +33,28 @@ fun analyzeConfirmedActions(
     mcpActions = mcpActions.filter { !it.isReadOnly && !it.isError },
 )
 
+const val STOPPED_DISPLAY_SUMMARY = "You stopped this response."
+
+fun formatStoppedActionSummary(
+    actions: List<CaptureActionDto>,
+    mcpActions: List<McpActionDto>,
+    confirmedActionCount: Int? = null,
+): String? {
+    val breakdown = analyzeConfirmedActions(actions, mcpActions)
+    if (breakdown.totalConfirmedCount == 0 && (confirmedActionCount ?: 0) == 0) return null
+    return when {
+        breakdown.totalConfirmedCount == 1 ->
+            breakdown.actions.firstOrNull()?.let(::formatActionLine)
+                ?: breakdown.mcpActions.firstOrNull()?.let(::formatActionLine)
+        breakdown.totalConfirmedCount > 1 ->
+            "${confirmedActionCount ?: breakdown.totalConfirmedCount} actions completed"
+        else -> {
+            val count = confirmedActionCount ?: 0
+            if (count == 1) "1 action completed" else "$count actions completed"
+        }
+    }
+}
+
 fun formatPartialCompletedSummary(
     actions: List<CaptureActionDto>,
     mcpActions: List<McpActionDto>,

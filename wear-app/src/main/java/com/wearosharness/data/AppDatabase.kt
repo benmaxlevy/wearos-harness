@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PendingCaptureEntity::class, UnreadAnswerEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -37,6 +37,10 @@ abstract class AppDatabase : RoomDatabase() {
                     override fun migrate(db: SupportSQLiteDatabase) {
                         db.execSQL("ALTER TABLE pending_captures ADD COLUMN connectionId TEXT")
                         db.execSQL("ALTER TABLE pending_captures ADD COLUMN connectionName TEXT")
+                    }
+                }, object : Migration(4, 5) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE pending_captures ADD COLUMN transcript TEXT")
                     }
                 }).build().also { instances[dbName] = it }
         }

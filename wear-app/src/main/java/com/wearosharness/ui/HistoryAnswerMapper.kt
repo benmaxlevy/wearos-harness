@@ -12,10 +12,11 @@ internal fun historyAnswer(detail: ConversationDetail): CaptureState.Answer? {
         mcpWrites.isNotEmpty() -> mcpWrites.joinToString { formatActionLine(it) }
         else -> null
     }
+    val isStopped = latest.outcome == "stopped"
     return CaptureState.Answer(
         clientCaptureId = latest.clientCaptureId,
         captureId = latest.captureId.orEmpty(),
-        text = latest.answer ?: "",
+        text = if (isStopped) STOPPED_DISPLAY_SUMMARY else latest.answer ?: "",
         searchUsed = latest.searchUsed,
         actionSummary = summary,
         fromHistory = true,
@@ -27,5 +28,7 @@ internal fun historyAnswer(detail: ConversationDetail): CaptureState.Answer? {
         confirmedActionCount = latest.confirmedActionCount,
         mcpActions = latest.mcpActions,
         actions = latest.actions,
+        transcript = latest.question.takeIf { it.isNotBlank() },
+        errorCode = latest.errorCode,
     )
 }

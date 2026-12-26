@@ -10,8 +10,10 @@ import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.ApprovalPromptDto
 import com.wearosharness.network.CaptureApiOutcome
 import com.wearosharness.network.CaptureStreamEventDto
+import com.wearosharness.network.StopCaptureOutcome
 import com.wearosharness.network.WorkerApiClient
 import com.wearosharness.network.ConversationTurn
+import okhttp3.Call
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,6 +52,7 @@ class CaptureController(
     private val delayProvider: suspend (Long) -> Unit = { millis -> delay(millis) },
     private val autoStartPairingOnUnauthorized: Boolean = false,
     private val monotonicMillisProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val stopPollDelaysMs: List<Long> = DEFAULT_STOP_POLL_DELAYS_MS,
 ) {
     private val _state = MutableStateFlow<CaptureState>(
         CaptureState.LinkRequired(setupUrl = apiClient.setupPageUrl),
@@ -75,9 +78,20 @@ class CaptureController(
     private var interactiveResumeGeneration = 0
     private var queueSyncGeneration = 0
     private val streamGeneration = AtomicLong(0L)
+    private val activeCallLock = Any()
+    private var activeStreamingCall: Call? = null
+    private var activeStreamingCaptureId: String? = null
+    private var activeStreamingGeneration: Long? = null
+    private var activeStreamingAudioPath: String? = null
+    private var activeStreamingMimeType: String? = null
+    private var activeStreamingRecordedAtIso: String? = null
+    private var activeStreamingTimezone: String? = null
+    private var activeStopCaptureId: String? = null
+    private var activeStopGeneration: Long? = null
     private var activeManualSyncGeneration: Int? = null
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
+    private var lastStopPendingCount = 0
     private var lastPausedAuthCount = 0
     private val history = CaptureHistory(
         apiClient, credentialStore, queueManager, _state,
@@ -99,8 +113,10 @@ class CaptureController(
         }
 
         val pendingCount = queueManager.pendingCountForActiveUser()
+        val stopPending = queueManager.stopPendingForUser(credential.userId)
         val pausedAuth = validPausedAuthForUser(credential.userId)
         lastPendingCount = pendingCount
+        lastStopPendingCount = stopPending.size
         lastPausedAuthCount = pausedAuth.size
         unreadAnswers = queueManager.unreadForUser(credential.userId)
         _state.value = CaptureState.Ready(
@@ -111,7 +127,7 @@ class CaptureController(
             pausedAuthCount = lastPausedAuthCount,
         )
         // WorkManager waits for connectivity; schedule even when launch is offline.
-        if (pendingCount > 0) enqueueBackgroundSync()
+        if (pendingCount > 0 || stopPending.isNotEmpty()) enqueueBackgroundSync()
         if (resumeInteractive) {
             val blockedByApproval = resumeInteractiveQueue(credential)
             if (!blockedByApproval && _state.value is CaptureState.Ready && pausedAuth.isNotEmpty()) {
@@ -158,7 +174,10 @@ class CaptureController(
     }
 
     fun dismissReconnect() {
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         reconnectCapture = null
@@ -180,7 +199,10 @@ class CaptureController(
     }
 
     suspend fun openNextPausedReconnect(): CaptureState {
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         val credential = credentialStore.getCredential()
@@ -233,7 +255,10 @@ class CaptureController(
         }
 
         history.invalidate()
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         if (fresh) {
@@ -271,6 +296,7 @@ class CaptureController(
         is CaptureState.Recording,
         is CaptureState.Uploading,
         is CaptureState.StreamingAnswer,
+        is CaptureState.Stopping,
         -> false
         else -> true
     }
@@ -306,7 +332,10 @@ class CaptureController(
     }
 
     fun cancelRecording(audioFilePath: String? = null) {
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         recordingStartedAtMs = null
         if (audioFilePath != null) {
             deleteAudioFile(audioFilePath)
@@ -328,7 +357,10 @@ class CaptureController(
     }
 
     fun cancelStreamingCapture() {
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         previousAnswer = null
         previousConfirmed = null
         val credential = credentialStore.getCredential()
@@ -343,6 +375,337 @@ class CaptureController(
                 pausedAuthCount = lastPausedAuthCount,
             )
         }
+    }
+
+    fun dismissStop() {
+        cancelStreamingCapture()
+    }
+
+    suspend fun stopActiveCapture(): CaptureState {
+        val current = _state.value
+        val (clientCaptureId, transcript) = when (current) {
+            is CaptureState.Uploading -> current.clientCaptureId to current.transcript
+            is CaptureState.StreamingAnswer -> current.clientCaptureId to current.transcript
+            else -> return current
+        }
+        if (activeStopCaptureId == clientCaptureId) {
+            return current
+        }
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            cancelActiveStreamingCall()
+            transitionToLinkRequired(errorMessage = "Link watch to continue")
+            return _state.value
+        }
+
+        val stopGen = streamGeneration.incrementAndGet()
+        activeStopCaptureId = clientCaptureId
+        activeStopGeneration = stopGen
+        val callToCancel: Call?
+        val audioPath: String?
+        val mimeType: String
+        val recordedAtIso: String
+        val timezone: String
+        synchronized(activeCallLock) {
+            callToCancel = activeStreamingCall
+            activeStreamingCall = null
+            audioPath = activeStreamingAudioPath
+            mimeType = activeStreamingMimeType ?: "audio/mp4"
+            recordedAtIso = activeStreamingRecordedAtIso ?: nowIsoProvider()
+            timezone = activeStreamingTimezone ?: timezoneProvider()
+            activeStreamingCaptureId = null
+            activeStreamingGeneration = null
+            activeStreamingAudioPath = null
+            activeStreamingMimeType = null
+            activeStreamingRecordedAtIso = null
+            activeStreamingTimezone = null
+        }
+
+        val cleanTranscript = transcript?.takeIf { it.isNotBlank() }
+        // Immediately freeze late SSE events and show Stopping…
+        _state.value = CaptureState.Stopping(
+            clientCaptureId = clientCaptureId,
+            transcript = cleanTranscript,
+        )
+        callToCancel?.cancel()
+
+        // Persist stop intent BEFORE calling /v1/capture/stop and suppress audio/approval retries.
+        queueManager.markStopPending(
+            clientCaptureId = clientCaptureId,
+            ownerUserId = credential.userId,
+            audioFilePath = audioPath,
+            mimeType = mimeType,
+            recordedAtIso = recordedAtIso,
+            timezone = timezone,
+            transcript = cleanTranscript,
+            lastError = "Stop pending",
+        )
+        if (isSameUser(credential)) {
+            lastPendingCount = queueManager.pendingCountForActiveUser()
+            lastStopPendingCount = queueManager.stopPendingForUser(credential.userId).size
+        }
+
+        if (!isOnlineProvider()) {
+            enqueueBackgroundSync()
+            if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                activeStopCaptureId = null
+                activeStopGeneration = null
+                _state.value = CaptureState.StopPending(
+                    clientCaptureId = clientCaptureId,
+                    transcript = cleanTranscript,
+                )
+            }
+            return _state.value
+        }
+
+        var attempt = 0
+        while (true) {
+            val outcome = apiClient.stopCapture(credential.deviceToken, clientCaptureId)
+            when (outcome) {
+                is StopCaptureOutcome.Pending -> {
+                    if (attempt < stopPollDelaysMs.size && isActiveStop(stopGen, clientCaptureId, credential)) {
+                        delayProvider(stopPollDelaysMs[attempt++])
+                        if (!isActiveStop(stopGen, clientCaptureId, credential)) {
+                            return _state.value
+                        }
+                        continue
+                    }
+                    enqueueBackgroundSync()
+                    if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                        activeStopCaptureId = null
+                        activeStopGeneration = null
+                        _state.value = CaptureState.StopPending(
+                            clientCaptureId = clientCaptureId,
+                            transcript = cleanTranscript,
+                        )
+                    }
+                    return _state.value
+                }
+
+                is StopCaptureOutcome.RetryableError -> {
+                    enqueueBackgroundSync()
+                    if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                        activeStopCaptureId = null
+                        activeStopGeneration = null
+                        _state.value = CaptureState.StopPending(
+                            clientCaptureId = clientCaptureId,
+                            transcript = cleanTranscript,
+                        )
+                    }
+                    return _state.value
+                }
+
+                is StopCaptureOutcome.Unauthorized -> {
+                    queueManager.handleAuthFailureForUser(credential.userId)
+                    if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                        activeStopCaptureId = null
+                        activeStopGeneration = null
+                        val msg = "Watch link revoked. Link again."
+                        if (autoStartPairingOnUnauthorized) startPairingInBackground(errorMessage = msg)
+                        else transitionToLinkRequired(errorMessage = msg)
+                    }
+                    return _state.value
+                }
+
+                is StopCaptureOutcome.NotFound -> {
+                    queueManager.markUploaded(clientCaptureId, audioPath.orEmpty())
+                    if (isSameUser(credential)) {
+                        lastPendingCount = queueManager.pendingCountForActiveUser()
+                        lastStopPendingCount = queueManager.stopPendingForUser(credential.userId).size
+                    }
+                    if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                        activeStopCaptureId = null
+                        activeStopGeneration = null
+                        _state.value = CaptureState.Stopped(
+                            clientCaptureId = clientCaptureId,
+                            transcript = cleanTranscript,
+                        )
+                    }
+                    return _state.value
+                }
+
+                is StopCaptureOutcome.PermanentError -> {
+                    queueManager.markPermanentFailure(clientCaptureId, audioPath.orEmpty(), outcome.message)
+                    if (isSameUser(credential)) {
+                        lastPendingCount = queueManager.pendingCountForActiveUser()
+                        lastStopPendingCount = queueManager.stopPendingForUser(credential.userId).size
+                    }
+                    if (isActiveStop(stopGen, clientCaptureId, credential)) {
+                        activeStopCaptureId = null
+                        activeStopGeneration = null
+                        _state.value = CaptureState.Error(
+                            outcome.message,
+                            detail = outcome.errorCode?.let { captureErrorDetail(it, null) },
+                        )
+                    }
+                    return _state.value
+                }
+
+                is StopCaptureOutcome.Settled -> {
+                    return handleSettledStopOutcome(
+                        stopGen = stopGen,
+                        clientCaptureId = clientCaptureId,
+                        fallbackTranscript = cleanTranscript,
+                        audioPath = audioPath.orEmpty(),
+                        mimeType = mimeType,
+                        recordedAtIso = recordedAtIso,
+                        timezone = timezone,
+                        credential = credential,
+                        outcome = outcome.outcome,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun handleSettledStopOutcome(
+        stopGen: Long,
+        clientCaptureId: String,
+        fallbackTranscript: String?,
+        audioPath: String,
+        mimeType: String,
+        recordedAtIso: String,
+        timezone: String,
+        credential: StoredDeviceCredential,
+        outcome: CaptureApiOutcome,
+    ): CaptureState {
+        if (outcome is CaptureApiOutcome.Success && outcome.response.outcome == "stopped") {
+            val response = outcome.response
+            queueManager.markUploaded(clientCaptureId, audioPath)
+            if (isSameUser(credential)) {
+                lastPendingCount = queueManager.pendingCountForActiveUser()
+                lastStopPendingCount = queueManager.stopPendingForUser(credential.userId).size
+            }
+            if (!isActiveStop(stopGen, clientCaptureId, credential)) {
+                return _state.value
+            }
+            activeStopCaptureId = null
+            activeStopGeneration = null
+            val resolvedTranscript = response.transcript.takeIf { it.isNotBlank() } ?: fallbackTranscript
+            val actionSummary = formatStoppedActionSummary(
+                actions = response.actions,
+                mcpActions = response.mcpActions,
+                confirmedActionCount = response.confirmedActionCount,
+            )
+            _state.value = CaptureState.Stopped(
+                clientCaptureId = clientCaptureId,
+                transcript = resolvedTranscript,
+                conversationId = response.conversationId,
+                actionSummary = actionSummary,
+                confirmedActionCount = response.confirmedActionCount,
+                actions = response.actions,
+                mcpActions = response.mcpActions,
+                isOutcomeUnknown = response.errorCode == "write_outcome_unknown",
+                errorMessage = response.errorCode,
+            )
+            return _state.value
+        }
+
+        if (!isActiveStop(stopGen, clientCaptureId, credential)) {
+            if (outcome is CaptureApiOutcome.Success) {
+                val response = outcome.response
+                when {
+                    response.outcome == "unknown" || response.errorCode == "write_outcome_unknown" ->
+                        queueManager.markUnknownOutcome(clientCaptureId, response.displaySummary)
+                    response.outcome == "failed" ->
+                        queueManager.markPermanentFailure(clientCaptureId, audioPath, response.displaySummary.ifBlank { "Integration error" })
+                    else -> {
+                        val conversationId = response.conversationId.takeIf { !response.answer.isNullOrBlank() }
+                        queueManager.recordCompletedStopRace(credential.userId, clientCaptureId, conversationId, audioPath)
+                    }
+                }
+            }
+            return _state.value
+        }
+
+        activeStopCaptureId = null
+        activeStopGeneration = null
+        return handleCaptureOutcome(
+            outcome = outcome,
+            clientCaptureId = clientCaptureId,
+            audioFilePath = audioPath,
+            mimeType = mimeType,
+            recordedAtIso = recordedAtIso,
+            timezone = timezone,
+            userId = credential.userId,
+        ).also {
+            if (isSameUser(credential)) {
+                lastStopPendingCount = queueManager.stopPendingForUser(credential.userId).size
+            }
+        }
+    }
+
+    suspend fun openStoppedHistory() {
+        val conversationId = (_state.value as? CaptureState.Stopped)?.conversationId
+        if (!conversationId.isNullOrBlank()) {
+            openConversation(conversationId)
+        } else {
+            openHistory()
+        }
+    }
+
+    private fun isSameUser(credential: StoredDeviceCredential): Boolean {
+        val currentCredential = credentialStore.getCredential()
+        return !credentialStore.isAuthPaused() &&
+            currentCredential != null &&
+            currentCredential.userId == credential.userId
+    }
+
+    private fun isActiveStop(
+        stopGen: Long,
+        clientCaptureId: String,
+        credential: StoredDeviceCredential,
+    ): Boolean {
+        if (stopGen != streamGeneration.get()) return false
+        if (activeStopGeneration != stopGen || activeStopCaptureId != clientCaptureId) return false
+        val currentCredential = credentialStore.getCredential()
+        return !credentialStore.isAuthPaused() &&
+            currentCredential != null &&
+            currentCredential.userId == credential.userId &&
+            currentCredential.deviceToken == credential.deviceToken
+    }
+
+    private fun registerStreamingCall(generation: Long, call: Call) {
+        val shouldCancel = synchronized(activeCallLock) {
+            if (activeStreamingGeneration == generation && generation == streamGeneration.get()) {
+                activeStreamingCall = call
+                false
+            } else {
+                true
+            }
+        }
+        if (shouldCancel) {
+            call.cancel()
+        }
+    }
+
+    private fun clearActiveStreamingCall(generation: Long) {
+        synchronized(activeCallLock) {
+            if (activeStreamingGeneration == generation) {
+                activeStreamingCall = null
+                activeStreamingCaptureId = null
+                activeStreamingGeneration = null
+                activeStreamingAudioPath = null
+                activeStreamingMimeType = null
+                activeStreamingRecordedAtIso = null
+                activeStreamingTimezone = null
+            }
+        }
+    }
+
+    private fun cancelActiveStreamingCall() {
+        val callToCancel = synchronized(activeCallLock) {
+            val c = activeStreamingCall
+            activeStreamingCall = null
+            activeStreamingCaptureId = null
+            activeStreamingGeneration = null
+            activeStreamingAudioPath = null
+            activeStreamingMimeType = null
+            activeStreamingRecordedAtIso = null
+            activeStreamingTimezone = null
+            c
+        }
+        callToCancel?.cancel()
     }
 
     private fun handleStreamEvent(
@@ -457,6 +820,17 @@ class CaptureController(
         }
 
         val generation = streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
+        synchronized(activeCallLock) {
+            activeStreamingCaptureId = clientCaptureId
+            activeStreamingGeneration = generation
+            activeStreamingAudioPath = audioFilePath
+            activeStreamingMimeType = mimeType
+            activeStreamingRecordedAtIso = resolvedRecordedAt
+            activeStreamingTimezone = resolvedTimezone
+            activeStreamingCall = null
+        }
         _state.value = CaptureState.Uploading(clientCaptureId)
         val outcome = apiClient.uploadCaptureStreaming(
             deviceToken = credential.deviceToken,
@@ -466,8 +840,10 @@ class CaptureController(
             timezone = resolvedTimezone,
             clientCaptureId = clientCaptureId,
             previousClientCaptureId = previousClientCaptureId,
+            onCallCreated = { call -> registerStreamingCall(generation, call) },
             onEvent = { event -> handleStreamEvent(generation, clientCaptureId, credential, event) },
         )
+        clearActiveStreamingCall(generation)
 
         if (!isActiveStream(generation, credential)) {
             return _state.value
@@ -508,6 +884,17 @@ class CaptureController(
         }
 
         val generation = streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
+        synchronized(activeCallLock) {
+            activeStreamingCaptureId = clientCaptureId
+            activeStreamingGeneration = generation
+            activeStreamingAudioPath = audioFilePath
+            activeStreamingMimeType = mimeType
+            activeStreamingRecordedAtIso = recordedAtIso
+            activeStreamingTimezone = timezone
+            activeStreamingCall = null
+        }
         _state.value = CaptureState.Uploading(clientCaptureId)
         val outcome = apiClient.uploadCaptureStreaming(
             deviceToken = credential.deviceToken,
@@ -518,8 +905,10 @@ class CaptureController(
             clientCaptureId = clientCaptureId,
             approvalDecision = decision,
             previousClientCaptureId = current.previousClientCaptureId ?: previousReplyClientCaptureId(),
+            onCallCreated = { call -> registerStreamingCall(generation, call) },
             onEvent = { event -> handleStreamEvent(generation, clientCaptureId, credential, event) },
         )
+        clearActiveStreamingCall(generation)
 
         if (!isActiveStream(generation, credential)) {
             return _state.value
@@ -806,7 +1195,10 @@ class CaptureController(
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
         val existing = if (loadMore) _state.value as? CaptureState.HistoryList else null
         if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         history.openHistory(credential, existing)
@@ -815,7 +1207,10 @@ class CaptureController(
     suspend fun openConversation(id: String) {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         queueSyncGeneration++
         history.openConversation(credential, id)
     }
@@ -828,7 +1223,10 @@ class CaptureController(
 
     fun dismissHistory() {
         history.invalidate()
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null
@@ -1092,9 +1490,13 @@ class CaptureController(
     private fun transitionToLinkRequired(errorMessage: String? = null) {
         unreadAnswers = emptyList()
         lastPendingCount = 0
+        lastStopPendingCount = 0
         lastPausedAuthCount = 0
         history.invalidate()
+        cancelActiveStreamingCall()
         streamGeneration.incrementAndGet()
+        activeStopCaptureId = null
+        activeStopGeneration = null
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null
@@ -1115,6 +1517,7 @@ class CaptureController(
 
     companion object {
         const val RELAUNCH_STOP_DEBOUNCE_MS = 700L
+        val DEFAULT_STOP_POLL_DELAYS_MS = listOf(400L, 800L, 1_600L)
     }
 }
 

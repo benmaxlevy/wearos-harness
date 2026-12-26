@@ -55,6 +55,28 @@ sealed interface CaptureState {
         val stageLabel: String? = null,
     ) : CaptureState
 
+    data class Stopping(
+        val clientCaptureId: String,
+        val transcript: String? = null,
+    ) : CaptureState
+
+    data class StopPending(
+        val clientCaptureId: String,
+        val transcript: String? = null,
+    ) : CaptureState
+
+    data class Stopped(
+        val clientCaptureId: String,
+        val transcript: String? = null,
+        val conversationId: String? = null,
+        val actionSummary: String? = null,
+        val confirmedActionCount: Int? = null,
+        val actions: List<CaptureActionDto> = emptyList(),
+        val mcpActions: List<McpActionDto> = emptyList(),
+        val isOutcomeUnknown: Boolean = false,
+        val errorMessage: String? = null,
+    ) : CaptureState
+
     data class Answer(
         val clientCaptureId: String,
         val captureId: String,
@@ -71,6 +93,7 @@ sealed interface CaptureState {
         val mcpActions: List<McpActionDto> = emptyList(),
         val actions: List<CaptureActionDto> = emptyList(),
         val transcript: String? = null,
+        val errorCode: String? = null,
     ) : CaptureState
 
     data class Confirmed(
