@@ -500,11 +500,11 @@ Foreground watch captures request live progress updates and incremental answer d
   2. Active unexpired leases return conflict (`409 capture_in_progress` for SSE; `502 upstream_error` for JSON).
   3. After the 60-second lease expires, `claimCaptureState()` atomically reclaims the row. Journaled `capture_journal_steps` and `mcp_execution_invocations` prevent duplicate writes and preserve `write_outcome_unknown` safeguards.
   4. `releaseCaptureLease()` and conditional updates require matching `lease_token`, so a stale owner cannot overwrite or clear a newer claim.
-* **Grounded `!shouldSave` / `threadDeleted` edge case (`worker/src/capture-routes.ts`):** When a capture finishes without saving to history (`!shouldSave`, e.g., no answer/actions/durable context) or its conversation thread was deleted mid-flight (`threadDeleted`), `saveCaptureResponse()` persists:
+* **Grounded `!shouldSave` / `threadDeleted` edge case (`worker/src/capture-routes.ts`):** When a capture finishes without saving to history (`!shouldSave`, e.g., no answer/actions/durable context; `awaitingAuthorization` returns `403` early before `saveCaptureResponse()` and does not enter the `!shouldSave` save path) or its conversation thread was deleted mid-flight (`threadDeleted`), `saveCaptureResponse()` persists:
   * `responseJson: result.search_used ? null : JSON.stringify(persistedResponse)`
   * `responseStatus: result.search_used ? null : (failure ? failureStatus(failure.error) : 200)`
   * `searchBlockJson` (when `result.search_used`), containing only non-answer metadata (`capture_id`, `actions`, optional `mcp_actions`), plus `extractionTranscript` when `extract && !threadDeleted`.
-  * Grounded answer text is therefore never stored in `capture_state` for replay; retries return `409 search_replay_unavailable` merged with `search_block_json`. `canRetryGroundedCompletion = extract && Boolean(searchBlockJson)` preserves `search_block_json` on extractable grounded completions instead of overwriting it with `blockJson: null` in `finalizeCaptureLease()`.
+  * Grounded answer text is therefore never stored in `capture_state` for replay; retries return `409 search_replay_unavailable` merged with `search_block_json`. `markCaptureSearchNonreplayable()` uses `COALESCE(?, search_block_json)`, so `blockJson: null` never overwrites an existing value; `canRetryGroundedCompletion = extract && Boolean(searchBlockJson)` skips the redundant `UPDATE capture_state` call in `finalizeCaptureLease()`.
 
 ### 10.5 `409 capture_in_progress` (SSE) vs `502 upstream_error` (JSON)
 

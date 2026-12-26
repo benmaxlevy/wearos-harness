@@ -1,26 +1,15 @@
-export type StreamingJsonCandidate =
-  | { type: "transcript"; data: { text: string } }
-  | { type: "answer_delta"; data: { text: string } };
+import type {
+  StreamingJsonCandidate,
+  StreamingJsonExtractor,
+  StreamingJsonExtractorOptions,
+  StreamingJsonStatus,
+} from "../types/gemini";
 
-export type StreamingJsonStatus =
-  | "active"
-  | "done"
-  | "unsupported"
-  | "overflowed"
-  | "malformed";
-
-export type StreamingJsonExtractorOptions = {
-  maxBufferChars?: number;
-  maxTranscriptChars?: number;
-  maxTotalChars?: number;
-};
-
-export type StreamingJsonExtractor = {
-  push(chunk: string): StreamingJsonCandidate[];
-  finish(): StreamingJsonCandidate[];
-  readonly status: StreamingJsonStatus;
-  readonly failed: boolean;
-  readonly overflowed: boolean;
+export type {
+  StreamingJsonCandidate,
+  StreamingJsonExtractor,
+  StreamingJsonExtractorOptions,
+  StreamingJsonStatus,
 };
 
 type FieldKey =

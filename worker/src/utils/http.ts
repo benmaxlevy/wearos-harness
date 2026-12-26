@@ -4,16 +4,13 @@ import type {
   GeminiGenerateResponse,
   GeminiGroundingMetadata,
   GeminiPart,
+  StreamGeminiOptions,
 } from "../types/gemini";
+
+export type { StreamGeminiOptions };
 
 const DEFAULT_MAX_GEMINI_STREAM_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_GEMINI_FRAME_BYTES = 512 * 1024;
-
-export type StreamGeminiOptions = {
-  onTextDelta?: (text: string) => void;
-  maxStreamBytes?: number;
-  maxFrameBytes?: number;
-};
 
 export function formatSseEvent(event: CaptureStreamEvent): string {
   return `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
@@ -238,12 +235,14 @@ export async function streamGeminiGenerateContent(
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
+  const encoder = new TextEncoder();
   const candidates: MergedCandidate[] = [];
   const promptTokenCount: { value?: number } = {};
 
   let totalBytes = 0;
   let frameBytes = 0;
   let lineBuffer = "";
+  let lineBufferBytes = 0;
   let dataLines: string[] = [];
   let pendingCr = false;
   let doneSentinel = false;
@@ -275,7 +274,7 @@ export async function streamGeminiGenerateContent(
     );
   };
 
-  const handleLine = (line: string) => {
+  const handleLine = (line: string, lineBytes: number) => {
     if (doneSentinel) return;
     if (line === "") {
       dispatchFrame();
@@ -287,7 +286,9 @@ export async function streamGeminiGenerateContent(
     let value = colon === -1 ? "" : line.slice(colon + 1);
     if (value.startsWith(" ")) value = value.slice(1);
     if (field === "data") {
-      frameBytes += value.length + 1;
+      // Prefix before `value` is ASCII ("data", optional ":", optional " "), so code units equal UTF-8 bytes.
+      const valueBytes = lineBytes - (line.length - value.length);
+      frameBytes += valueBytes + 1;
       if (frameBytes > maxFrameBytes) {
         throw new UpstreamError(502, "gemini", "frame_too_large");
       }
@@ -313,18 +314,25 @@ export async function streamGeminiGenerateContent(
         }
       }
       if (breakIndex === -1) {
-        lineBuffer += text.slice(start);
-        if (lineBuffer.length + frameBytes > maxFrameBytes) {
+        const segment = text.slice(start);
+        lineBuffer += segment;
+        if (segment.length > 0) {
+          lineBufferBytes += encoder.encode(segment).byteLength;
+        }
+        if (lineBufferBytes + frameBytes > maxFrameBytes) {
           throw new UpstreamError(502, "gemini", "frame_too_large");
         }
         return;
       }
-      const line = lineBuffer + text.slice(start, breakIndex);
-      if (line.length + frameBytes > maxFrameBytes) {
+      const segment = text.slice(start, breakIndex);
+      const line = lineBuffer + segment;
+      const lineBytes = lineBufferBytes + (segment.length > 0 ? encoder.encode(segment).byteLength : 0);
+      if (lineBytes + frameBytes > maxFrameBytes) {
         throw new UpstreamError(502, "gemini", "frame_too_large");
       }
       lineBuffer = "";
-      handleLine(line);
+      lineBufferBytes = 0;
+      handleLine(line, lineBytes);
       if (text[breakIndex] === "\r") {
         if (breakIndex + 1 >= text.length) {
           pendingCr = true;
@@ -368,8 +376,10 @@ export async function streamGeminiGenerateContent(
       if (tail.length > 0) feedText(tail);
       if (!doneSentinel && lineBuffer.length > 0) {
         const line = lineBuffer;
+        const lineBytes = lineBufferBytes;
         lineBuffer = "";
-        handleLine(line);
+        lineBufferBytes = 0;
+        handleLine(line, lineBytes);
       }
       if (!doneSentinel) dispatchFrame();
     }

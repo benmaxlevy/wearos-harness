@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
@@ -1054,7 +1055,7 @@ private fun UploadingStageScreen(
 ) {
     BackHandler(onBack = onBack)
     val scale = rememberWatchScale()
-    val stageText = state.stageLabel?.takeIf { it.isNotBlank() } ?: "Thinking…"
+    val stageText = state.stageLabel?.takeIf { it.isNotBlank() } ?: "Thinking..."
     val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
     Box(
         modifier = Modifier
@@ -1079,16 +1080,25 @@ private fun UploadingStageScreen(
                 trackColor = Color.Transparent,
                 strokeWidth = 3.dp,
             )
-            Text(
-                text = stageText,
-                fontSize = (16 * scale).sp,
-                lineHeight = (24 * scale).sp,
-                color = WearPalette.TextPrimary,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Box(
+                modifier = if (transcriptText != null) {
+                    Modifier.fillMaxWidth().heightIn(min = (48 * scale).dp)
+                } else {
+                    Modifier.fillMaxWidth()
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stageText,
+                    fontSize = (16 * scale).sp,
+                    lineHeight = (24 * scale).sp,
+                    color = WearPalette.TextPrimary,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (transcriptText != null) {
                 Text(
                     text = "“$transcriptText”",
@@ -1132,32 +1142,81 @@ private fun StreamingAnswerScreen(
         }
     }
     Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
-        Column(
-            Modifier.fillMaxSize()
-                .padding(
-                    start = (32 * scale).dp,
-                    end = (32 * scale).dp,
-                    top = if (transcriptText != null) (88 * scale).dp else (56 * scale).dp,
-                    bottom = (64 * scale).dp,
-                )
-                .focusRequester(focus)
-                .onRotaryScrollEvent { event ->
-                    scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
-                    true
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = (10 * scale).dp, bottom = (2 * scale).dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    WearCircleButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                        size = (44 * scale).dp,
+                        backgroundColor = WearPalette.Surface,
+                    )
                 }
-                .focusable()
-                .verticalScroll(scroll),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                text = state.partialText,
-                color = WearPalette.TextPrimary,
-                fontSize = (17 * scale).sp,
-                lineHeight = (24 * scale).sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
-            )
+                if (transcriptText != null) {
+                    Spacer(Modifier.height((4 * scale).dp))
+                    Text(
+                        text = "“$transcriptText”",
+                        color = WearPalette.TextSecondary,
+                        fontSize = (11 * scale).sp,
+                        lineHeight = (14 * scale).sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = (34 * scale).dp),
+                    )
+                }
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .focusRequester(focus)
+                    .onRotaryScrollEvent { event ->
+                        scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
+                        true
+                    }
+                    .focusable()
+                    .verticalScroll(scroll)
+                    .padding(horizontal = (32 * scale).dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = state.partialText,
+                    color = WearPalette.TextPrimary,
+                    fontSize = (17 * scale).sp,
+                    lineHeight = (24 * scale).sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = (8 * scale).dp, bottom = (50 * scale).dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size((6 * scale).dp)
+                        .graphicsLayer { alpha = dotAlpha }
+                        .background(WearPalette.Primary, CircleShape)
+                        .semantics { contentDescription = "Streaming answer" },
+                )
+            }
         }
         if (scroll.maxValue > 0) {
             val trackHeight = (76 * scale)
@@ -1177,50 +1236,6 @@ private fun StreamingAnswerScreen(
                 )
             }
         }
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(top = (10 * scale).dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            WearCircleButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                size = (44 * scale).dp,
-                backgroundColor = WearPalette.Surface,
-            )
-        }
-        if (transcriptText != null) {
-            Text(
-                text = "“$transcriptText”",
-                color = WearPalette.TextSecondary,
-                fontSize = (11 * scale).sp,
-                lineHeight = (14 * scale).sp,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(
-                        top = (58 * scale).dp,
-                        start = (34 * scale).dp,
-                        end = (34 * scale).dp,
-                    ),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = (50 * scale).dp)
-                .size((6 * scale).dp)
-                .graphicsLayer { alpha = dotAlpha }
-                .background(WearPalette.Primary, CircleShape)
-                .semantics { contentDescription = "Streaming answer" },
-        )
     }
 }
 
@@ -1240,143 +1255,228 @@ private fun AnswerScreen(
     val transcriptText = if (!state.fromHistory) state.transcript?.takeIf { it.isNotBlank() } else null
     LaunchedEffect(state.clientCaptureId) { onVibrate(longArrayOf(0, 35)); focus.requestFocus() }
     Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
-        Column(
-            Modifier.fillMaxSize()
-                .padding(
-                    start = (32 * scale).dp,
-                    end = (32 * scale).dp,
-                    top = if (transcriptText != null) (88 * scale).dp else (56 * scale).dp,
-                    bottom = (64 * scale).dp,
-                )
-                .focusRequester(focus)
-                .onRotaryScrollEvent { event ->
-                    scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
-                    true
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = (10 * scale).dp, bottom = (2 * scale).dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = (16 * scale).dp, end = (6 * scale).dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        val memoryRecallCount = state.memoryRecallCount
+                        if (memoryRecallCount != null && memoryRecallCount > 0) {
+                            ProvenanceBadge(
+                                icon = WearIcons.Brain,
+                                contentDescription = "Memories used",
+                                count = memoryRecallCount,
+                                iconSize = (18 * scale).dp,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    WearCircleButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                        size = (44 * scale).dp,
+                        backgroundColor = WearPalette.Surface,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = (6 * scale).dp, end = (16 * scale).dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (state.searchUsed) {
+                            ProvenanceBadge(
+                                icon = WearIcons.Language,
+                                contentDescription = "Web search used",
+                                count = state.searchSourceCount,
+                                iconSize = (18 * scale).dp,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                 }
-                .focusable()
-                .verticalScroll(scroll),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = if (isMultiTurn) Arrangement.Top else Arrangement.Center,
-        ) {
-            if (state.fromHistory && state.historyTurns.isNotEmpty()) {
-                state.historyTurns.forEachIndexed { index, turn ->
+                if (transcriptText != null) {
+                    Spacer(Modifier.height((4 * scale).dp))
                     Text(
-                        text = turn.question,
-                        color = WearPalette.Primary,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "“$transcriptText”",
+                        color = WearPalette.TextSecondary,
+                        fontSize = (11 * scale).sp,
+                        lineHeight = (14 * scale).sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = (34 * scale).dp),
+                    )
+                }
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .focusRequester(focus)
+                    .onRotaryScrollEvent { event ->
+                        scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
+                        true
+                    }
+                    .focusable()
+                    .verticalScroll(scroll)
+                    .padding(horizontal = (32 * scale).dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = if (isMultiTurn) Arrangement.Top else Arrangement.Center,
+            ) {
+                if (state.fromHistory && state.historyTurns.isNotEmpty()) {
+                    state.historyTurns.forEachIndexed { index, turn ->
+                        Text(
+                            text = turn.question,
+                            color = WearPalette.Primary,
+                            fontSize = (13 * scale).sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (!turn.answer.isNullOrBlank()) {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = turn.answer,
+                                color = WearPalette.TextPrimary,
+                                fontSize = (16 * scale).sp,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (turn.actions.isNotEmpty()) {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "✓ " + turn.actions.joinToString { formatActionLine(it) },
+                                color = WearPalette.Success,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        val writeMcp = turn.mcpActions.filter { !it.isReadOnly && !it.isError }
+                        if (writeMcp.isNotEmpty()) {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "✓ " + writeMcp.joinToString { formatActionLine(it) },
+                                color = WearPalette.Success,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (turn.errorCode == "write_outcome_unknown" || turn.outcome == "unknown") {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "Outcome unknown",
+                                color = WearPalette.Warning,
+                                fontSize = (12 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        val turnMemoryCount = turn.memoryRecallCount
+                        if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (turnMemoryCount != null && turnMemoryCount > 0) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Brain,
+                                        contentDescription = "Memories used",
+                                        count = turnMemoryCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
+                                if (turn.searchUsed) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Language,
+                                        contentDescription = "Web search used",
+                                        count = turn.searchSourceCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
+                            }
+                        }
+                        if (index < state.historyTurns.lastIndex) {
+                            Spacer(Modifier.height((10 * scale).dp))
+                        }
+                    }
+                } else {
+                    val isMixed = state.actionSummary != null
+                    val isShort = state.text.length < 100
+                    Text(
+                        text = state.text,
+                        color = WearPalette.TextPrimary,
+                        fontSize = (16 * scale).sp,
+                        lineHeight = (24 * scale).sp,
+                        textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!turn.answer.isNullOrBlank()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = turn.answer,
-                            color = WearPalette.TextPrimary,
-                            fontSize = (16 * scale).sp,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (turn.actions.isNotEmpty()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = "✓ " + turn.actions.joinToString { formatActionLine(it) },
-                            color = WearPalette.Success,
-                            fontSize = (13 * scale).sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    val writeMcp = turn.mcpActions.filter { !it.isReadOnly && !it.isError }
-                    if (writeMcp.isNotEmpty()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = "✓ " + writeMcp.joinToString { formatActionLine(it) },
-                            color = WearPalette.Success,
-                            fontSize = (13 * scale).sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (turn.errorCode == "write_outcome_unknown" || turn.outcome == "unknown") {
-                        Spacer(Modifier.height((2 * scale).dp))
+                    if (state.outcome == "unknown") {
                         Text(
                             text = "Outcome unknown",
                             color = WearPalette.Warning,
-                            fontSize = (12 * scale).sp,
+                            fontSize = (13 * scale).sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = (4 * scale).dp),
+                        )
+                        Text(
+                            text = "Check the service before trying again.",
+                            color = WearPalette.TextSecondary,
+                            fontSize = (12 * scale).sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = (2 * scale).dp),
                         )
                     }
-                    val turnMemoryCount = turn.memoryRecallCount
-                    if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (turnMemoryCount != null && turnMemoryCount > 0) {
-                                ProvenanceBadge(
-                                    icon = WearIcons.Brain,
-                                    contentDescription = "Memories used",
-                                    count = turnMemoryCount,
-                                    iconSize = (14 * scale).dp,
-                                    fontSize = (12 * scale).sp,
-                                )
-                            }
-                            if (turn.searchUsed) {
-                                ProvenanceBadge(
-                                    icon = WearIcons.Language,
-                                    contentDescription = "Web search used",
-                                    count = turn.searchSourceCount,
-                                    iconSize = (14 * scale).dp,
-                                    fontSize = (12 * scale).sp,
-                                )
-                            }
-                        }
-                    }
-                    if (index < state.historyTurns.lastIndex) {
-                        Spacer(Modifier.height((10 * scale).dp))
+                    state.actionSummary?.let {
+                        Text(
+                            text = "✓  $it",
+                            color = WearPalette.Success,
+                            fontSize = (13 * scale).sp,
+                            lineHeight = (16 * scale).sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = (4 * scale).dp),
+                        )
                     }
                 }
-            } else {
-                val isMixed = state.actionSummary != null
-                val isShort = state.text.length < 100
-                Text(
-                    text = state.text,
-                    color = WearPalette.TextPrimary,
-                    fontSize = (16 * scale).sp,
-                    lineHeight = (24 * scale).sp,
-                    textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
-                    modifier = Modifier.fillMaxWidth(),
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = (2 * scale).dp, bottom = (8 * scale).dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                WearCircleButton(
+                    icon = WearIcons.Mic,
+                    contentDescription = "Reply",
+                    onClick = onMic,
+                    size = (54 * scale).dp,
+                    iconSize = (25 * scale).dp,
+                    backgroundColor = WearPalette.Primary,
+                    tint = WearPalette.OnPrimary,
                 )
-                if (state.outcome == "unknown") {
-                    Text(
-                        text = "Outcome unknown",
-                        color = WearPalette.Warning,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (4 * scale).dp),
-                    )
-                    Text(
-                        text = "Check the service before trying again.",
-                        color = WearPalette.TextSecondary,
-                        fontSize = (12 * scale).sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (2 * scale).dp),
-                    )
-                }
-                state.actionSummary?.let {
-                    Text(
-                        text = "✓  $it",
-                        color = WearPalette.Success,
-                        fontSize = (13 * scale).sp,
-                        lineHeight = (16 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (4 * scale).dp),
-                    )
-                }
             }
         }
         if (scroll.maxValue > 0) {
@@ -1397,85 +1497,6 @@ private fun AnswerScreen(
                 )
             }
         }
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(top = (10 * scale).dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = (16 * scale).dp, end = (6 * scale).dp),
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                val memoryRecallCount = state.memoryRecallCount
-                if (memoryRecallCount != null && memoryRecallCount > 0) {
-                    ProvenanceBadge(
-                        icon = WearIcons.Brain,
-                        contentDescription = "Memories used",
-                        count = memoryRecallCount,
-                        iconSize = (18 * scale).dp,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
-            WearCircleButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                size = (44 * scale).dp,
-                backgroundColor = WearPalette.Surface,
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = (6 * scale).dp, end = (16 * scale).dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (state.searchUsed) {
-                    ProvenanceBadge(
-                        icon = WearIcons.Language,
-                        contentDescription = "Web search used",
-                        count = state.searchSourceCount,
-                        iconSize = (18 * scale).dp,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
-        }
-        if (transcriptText != null) {
-            Text(
-                text = "“$transcriptText”",
-                color = WearPalette.TextSecondary,
-                fontSize = (11 * scale).sp,
-                lineHeight = (14 * scale).sp,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(
-                        top = (58 * scale).dp,
-                        start = (34 * scale).dp,
-                        end = (34 * scale).dp,
-                    ),
-            )
-        }
-        WearCircleButton(
-            icon = WearIcons.Mic,
-            contentDescription = "Reply",
-            onClick = onMic,
-            size = (54 * scale).dp,
-            iconSize = (25 * scale).dp,
-            backgroundColor = WearPalette.Primary,
-            tint = WearPalette.OnPrimary,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (8 * scale).dp),
-        )
     }
 }
 

@@ -76,3 +76,34 @@ export type AgentResult = AgentFinalSummary & {
   toolSchemaDiagnostics?: ToolSchemaDiagnostic[];
   failure?: unknown;
 };
+
+export type StreamGeminiOptions = {
+  onTextDelta?: (text: string) => void;
+  maxStreamBytes?: number;
+  maxFrameBytes?: number;
+};
+
+export type StreamingJsonCandidate =
+  | { type: "transcript"; data: { text: string } }
+  | { type: "answer_delta"; data: { text: string } };
+
+export type StreamingJsonStatus =
+  | "active"
+  | "done"
+  | "unsupported"
+  | "overflowed"
+  | "malformed";
+
+export type StreamingJsonExtractorOptions = {
+  maxBufferChars?: number;
+  maxTranscriptChars?: number;
+  maxTotalChars?: number;
+};
+
+export type StreamingJsonExtractor = {
+  push(chunk: string): StreamingJsonCandidate[];
+  finish(): StreamingJsonCandidate[];
+  readonly status: StreamingJsonStatus;
+  readonly failed: boolean;
+  readonly overflowed: boolean;
+};
