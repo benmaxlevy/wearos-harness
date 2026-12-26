@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -256,6 +257,7 @@ class CaptureActivity : ComponentActivity() {
                     },
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
+                    onCancelStreaming = { controller.cancelStreamingCapture() },
                     onAnswerBack = { controller.dismissAnswer() },
                     onHistory = { lifecycleScope.launch { controller.openHistory() } },
                     onHistoryBack = { controller.dismissHistory() },
@@ -648,6 +650,7 @@ private fun CaptureScreenContent(
     onRetryQueued: () -> Unit,
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
+    onCancelStreaming: () -> Unit,
     onAnswerBack: () -> Unit,
     onHistory: () -> Unit,
     onHistoryBack: () -> Unit,
@@ -715,7 +718,15 @@ private fun CaptureScreenContent(
             onCancel = onCancelRecording,
         )
 
-        is CaptureState.Uploading -> ProgressScreen(label = "Working…")
+        is CaptureState.Uploading -> UploadingStageScreen(
+            state = state,
+            onBack = onCancelStreaming,
+        )
+
+        is CaptureState.StreamingAnswer -> StreamingAnswerScreen(
+            state = state,
+            onBack = onCancelStreaming,
+        )
 
         is CaptureState.Answer -> AnswerScreen(state, onAnswerBack, onStartRecording, onVibrate)
 
@@ -801,6 +812,7 @@ private fun ReadyScreen(
                 enabled = !state.isSyncingQueued,
                 icon = if (state.isSyncingQueued) null else WearIcons.Sync,
                 contentColor = if (state.isSyncingQueued) null else WearPalette.Warning,
+                borderColor = if (state.isSyncingQueued) null else WearPalette.Warning,
                 leadingContent = if (state.isSyncingQueued) {
                     {
                         CircularProgressIndicator(
@@ -818,7 +830,8 @@ private fun ReadyScreen(
             if (state.queueSyncError != null && !state.isSyncingQueued) {
                 Text(
                     text = state.queueSyncError,
-                    style = MaterialTheme.typography.caption2,
+                    fontSize = (11 * scale).sp,
+                    fontWeight = FontWeight.Medium,
                     color = WearPalette.Warning,
                     textAlign = TextAlign.Center,
                 )
@@ -1035,6 +1048,183 @@ private fun RecordingScreen(
 }
 
 @Composable
+private fun UploadingStageScreen(
+    state: CaptureState.Uploading,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scale = rememberWatchScale()
+    val stageText = state.stageLabel?.takeIf { it.isNotBlank() } ?: "Thinking…"
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WearPalette.Background),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    top = (44 * scale).dp,
+                    start = (28 * scale).dp,
+                    end = (28 * scale).dp,
+                    bottom = (28 * scale).dp,
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy((12 * scale).dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size((38 * scale).dp),
+                indicatorColor = WearPalette.Primary,
+                trackColor = Color.Transparent,
+                strokeWidth = 3.dp,
+            )
+            Text(
+                text = stageText,
+                fontSize = (16 * scale).sp,
+                lineHeight = (24 * scale).sp,
+                color = WearPalette.TextPrimary,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (transcriptText != null) {
+                Text(
+                    text = "“$transcriptText”",
+                    fontSize = (13 * scale).sp,
+                    lineHeight = (18 * scale).sp,
+                    color = WearPalette.TextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingAnswerScreen(
+    state: CaptureState.StreamingAnswer,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scale = rememberWatchScale()
+    val scroll = androidx.compose.runtime.key(state.clientCaptureId) { rememberScrollState() }
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    val pulseTransition = rememberInfiniteTransition(label = "stream_live_dot")
+    val dotAlpha by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "stream_live_dot_alpha",
+    )
+    LaunchedEffect(state.clientCaptureId) { focus.requestFocus() }
+    LaunchedEffect(state.partialText) {
+        if (scroll.maxValue > 0) {
+            scroll.animateScrollTo(scroll.maxValue)
+        }
+    }
+    Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
+        Column(
+            Modifier.fillMaxSize()
+                .padding(
+                    start = (32 * scale).dp,
+                    end = (32 * scale).dp,
+                    top = if (transcriptText != null) (88 * scale).dp else (56 * scale).dp,
+                    bottom = (64 * scale).dp,
+                )
+                .focusRequester(focus)
+                .onRotaryScrollEvent { event ->
+                    scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
+                    true
+                }
+                .focusable()
+                .verticalScroll(scroll),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = state.partialText,
+                color = WearPalette.TextPrimary,
+                fontSize = (17 * scale).sp,
+                lineHeight = (24 * scale).sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (scroll.maxValue > 0) {
+            val trackHeight = (76 * scale)
+            val thumbHeight = (26 * scale)
+            val fraction = (scroll.value.toFloat() / scroll.maxValue).coerceIn(0f, 1f)
+            Box(
+                Modifier.align(Alignment.CenterEnd)
+                    .padding(end = (18 * scale).dp)
+                    .size(width = 3.dp, height = trackHeight.dp)
+                    .clip(CircleShape)
+                    .background(WearPalette.SurfaceTrack),
+            ) {
+                Box(
+                    Modifier.offset(y = (fraction * (trackHeight - thumbHeight)).dp)
+                        .size(width = 3.dp, height = thumbHeight.dp)
+                        .background(WearPalette.TextSecondary, CircleShape),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(top = (10 * scale).dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            WearCircleButton(
+                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back",
+                onClick = onBack,
+                size = (44 * scale).dp,
+                backgroundColor = WearPalette.Surface,
+            )
+        }
+        if (transcriptText != null) {
+            Text(
+                text = "“$transcriptText”",
+                color = WearPalette.TextSecondary,
+                fontSize = (11 * scale).sp,
+                lineHeight = (14 * scale).sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(
+                        top = (58 * scale).dp,
+                        start = (34 * scale).dp,
+                        end = (34 * scale).dp,
+                    ),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = (50 * scale).dp)
+                .size((6 * scale).dp)
+                .graphicsLayer { alpha = dotAlpha }
+                .background(WearPalette.Primary, CircleShape)
+                .semantics { contentDescription = "Streaming answer" },
+        )
+    }
+}
+
+@Composable
 private fun AnswerScreen(
     state: CaptureState.Answer,
     onBack: () -> Unit,
@@ -1047,6 +1237,7 @@ private fun AnswerScreen(
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     val isMultiTurn = state.fromHistory && state.historyTurns.size > 1
+    val transcriptText = if (!state.fromHistory) state.transcript?.takeIf { it.isNotBlank() } else null
     LaunchedEffect(state.clientCaptureId) { onVibrate(longArrayOf(0, 35)); focus.requestFocus() }
     Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
         Column(
@@ -1054,7 +1245,7 @@ private fun AnswerScreen(
                 .padding(
                     start = (32 * scale).dp,
                     end = (32 * scale).dp,
-                    top = (56 * scale).dp,
+                    top = if (transcriptText != null) (88 * scale).dp else (56 * scale).dp,
                     bottom = (64 * scale).dp,
                 )
                 .focusRequester(focus)
@@ -1153,8 +1344,8 @@ private fun AnswerScreen(
                 Text(
                     text = state.text,
                     color = WearPalette.TextPrimary,
-                    fontSize = ((if (isMixed) 17 else if (isShort) 19 else 16) * scale).sp,
-                    lineHeight = ((if (isMixed) 20 else if (isShort) 23 else 20) * scale).sp,
+                    fontSize = (16 * scale).sp,
+                    lineHeight = (24 * scale).sp,
                     textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1255,6 +1446,25 @@ private fun AnswerScreen(
                     )
                 }
             }
+        }
+        if (transcriptText != null) {
+            Text(
+                text = "“$transcriptText”",
+                color = WearPalette.TextSecondary,
+                fontSize = (11 * scale).sp,
+                lineHeight = (14 * scale).sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(
+                        top = (58 * scale).dp,
+                        start = (34 * scale).dp,
+                        end = (34 * scale).dp,
+                    ),
+            )
         }
         WearCircleButton(
             icon = WearIcons.Mic,

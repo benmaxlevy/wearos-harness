@@ -44,6 +44,15 @@ sealed interface CaptureState {
 
     data class Uploading(
         val clientCaptureId: String,
+        val transcript: String? = null,
+        val stageLabel: String? = null,
+    ) : CaptureState
+
+    data class StreamingAnswer(
+        val clientCaptureId: String,
+        val partialText: String,
+        val transcript: String? = null,
+        val stageLabel: String? = null,
     ) : CaptureState
 
     data class Answer(
@@ -61,6 +70,7 @@ sealed interface CaptureState {
         val confirmedActionCount: Int? = null,
         val mcpActions: List<McpActionDto> = emptyList(),
         val actions: List<CaptureActionDto> = emptyList(),
+        val transcript: String? = null,
     ) : CaptureState
 
     data class Confirmed(

@@ -1,6 +1,7 @@
 package com.wearosharness.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
@@ -155,6 +156,7 @@ fun WearPillButton(
     contentDescriptionOverride: String? = null,
     minHeight: Dp = 40.dp,
     contentColor: Color? = null,
+    borderColor: Color? = null,
     leadingContent: (@Composable () -> Unit)? = null,
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
@@ -183,6 +185,13 @@ fun WearPillButton(
                 )
                 .clip(RoundedCornerShape(999.dp))
                 .background(if (enabled) bg else WearPalette.SurfaceAlt)
+                .then(
+                    if (borderColor != null && enabled) {
+                        Modifier.border(1.dp, borderColor, RoundedCornerShape(999.dp))
+                    } else {
+                        Modifier
+                    },
+                )
                 .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {

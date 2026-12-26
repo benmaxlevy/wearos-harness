@@ -9,6 +9,7 @@ import com.wearosharness.data.UnreadAnswerEntity
 import com.wearosharness.network.ApprovalDecisionHeader
 import com.wearosharness.network.ApprovalPromptDto
 import com.wearosharness.network.CaptureApiOutcome
+import com.wearosharness.network.CaptureStreamEventDto
 import com.wearosharness.network.WorkerApiClient
 import com.wearosharness.network.ConversationTurn
 import kotlinx.coroutines.CoroutineScope
@@ -17,11 +18,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure coroutine state machine coordinating watch pairing, foreground capture,
@@ -71,6 +74,7 @@ class CaptureController(
     private var reconnectSyncClientCaptureId: String? = null
     private var interactiveResumeGeneration = 0
     private var queueSyncGeneration = 0
+    private val streamGeneration = AtomicLong(0L)
     private var activeManualSyncGeneration: Int? = null
     private var unreadAnswers: List<UnreadAnswerEntity> = emptyList()
     private var lastPendingCount = 0
@@ -154,6 +158,7 @@ class CaptureController(
     }
 
     fun dismissReconnect() {
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         reconnectCapture = null
@@ -175,6 +180,7 @@ class CaptureController(
     }
 
     suspend fun openNextPausedReconnect(): CaptureState {
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         val credential = credentialStore.getCredential()
@@ -227,6 +233,7 @@ class CaptureController(
         }
 
         history.invalidate()
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         if (fresh) {
@@ -263,6 +270,7 @@ class CaptureController(
         is CaptureState.LinkRequired,
         is CaptureState.Recording,
         is CaptureState.Uploading,
+        is CaptureState.StreamingAnswer,
         -> false
         else -> true
     }
@@ -298,6 +306,7 @@ class CaptureController(
     }
 
     fun cancelRecording(audioFilePath: String? = null) {
+        streamGeneration.incrementAndGet()
         recordingStartedAtMs = null
         if (audioFilePath != null) {
             deleteAudioFile(audioFilePath)
@@ -316,6 +325,83 @@ class CaptureController(
                 pausedAuthCount = lastPausedAuthCount,
             )
         }
+    }
+
+    fun cancelStreamingCapture() {
+        streamGeneration.incrementAndGet()
+        previousAnswer = null
+        previousConfirmed = null
+        val credential = credentialStore.getCredential()
+        if (credential == null || credentialStore.isAuthPaused()) {
+            transitionToLinkRequired()
+        } else {
+            _state.value = CaptureState.Ready(
+                deviceLabel = credential.label.ifBlank { deviceLabel },
+                userId = credential.userId,
+                pendingCount = lastPendingCount,
+                hasUnread = unreadAnswers.isNotEmpty(),
+                pausedAuthCount = lastPausedAuthCount,
+            )
+        }
+    }
+
+    private fun handleStreamEvent(
+        generation: Long,
+        clientCaptureId: String,
+        credential: StoredDeviceCredential,
+        event: CaptureStreamEventDto,
+    ) {
+        if (generation != streamGeneration.get()) return
+        val currentCredential = credentialStore.getCredential()
+        if (credentialStore.isAuthPaused() ||
+            currentCredential == null ||
+            currentCredential.userId != credential.userId ||
+            currentCredential.deviceToken != credential.deviceToken
+        ) {
+            return
+        }
+        _state.update { current ->
+            if (generation != streamGeneration.get()) return@update current
+            when (current) {
+                is CaptureState.Uploading -> if (current.clientCaptureId != clientCaptureId) {
+                    current
+                } else when (event) {
+                    is CaptureStreamEventDto.Stage -> current.copy(stageLabel = event.label)
+                    is CaptureStreamEventDto.Transcript -> current.copy(transcript = event.text)
+                    is CaptureStreamEventDto.AnswerDelta -> CaptureState.StreamingAnswer(
+                        clientCaptureId = clientCaptureId,
+                        partialText = event.text,
+                        transcript = current.transcript,
+                        stageLabel = current.stageLabel,
+                    )
+                    is CaptureStreamEventDto.Result,
+                    is CaptureStreamEventDto.ApprovalRequired,
+                    is CaptureStreamEventDto.Error -> current
+                }
+                is CaptureState.StreamingAnswer -> if (current.clientCaptureId != clientCaptureId) {
+                    current
+                } else when (event) {
+                    is CaptureStreamEventDto.Stage -> current.copy(stageLabel = event.label)
+                    is CaptureStreamEventDto.Transcript -> current.copy(transcript = event.text)
+                    is CaptureStreamEventDto.AnswerDelta -> current.copy(
+                        partialText = current.partialText + event.text,
+                    )
+                    is CaptureStreamEventDto.Result,
+                    is CaptureStreamEventDto.ApprovalRequired,
+                    is CaptureStreamEventDto.Error -> current
+                }
+                else -> current
+            }
+        }
+    }
+
+    private fun isActiveStream(generation: Long, credential: StoredDeviceCredential): Boolean {
+        if (generation != streamGeneration.get()) return false
+        val currentCredential = credentialStore.getCredential()
+        return !credentialStore.isAuthPaused() &&
+            currentCredential != null &&
+            currentCredential.userId == credential.userId &&
+            currentCredential.deviceToken == credential.deviceToken
     }
 
     private fun previousReplyClientCaptureId(): String? =
@@ -370,8 +456,9 @@ class CaptureController(
             return _state.value
         }
 
+        val generation = streamGeneration.incrementAndGet()
         _state.value = CaptureState.Uploading(clientCaptureId)
-        val outcome = apiClient.uploadCapture(
+        val outcome = apiClient.uploadCaptureStreaming(
             deviceToken = credential.deviceToken,
             audioBytes = bytes,
             mimeType = mimeType,
@@ -379,7 +466,12 @@ class CaptureController(
             timezone = resolvedTimezone,
             clientCaptureId = clientCaptureId,
             previousClientCaptureId = previousClientCaptureId,
+            onEvent = { event -> handleStreamEvent(generation, clientCaptureId, credential, event) },
         )
+
+        if (!isActiveStream(generation, credential)) {
+            return _state.value
+        }
 
         return handleCaptureOutcome(
             outcome = outcome,
@@ -415,8 +507,9 @@ class CaptureController(
             return _state.value
         }
 
+        val generation = streamGeneration.incrementAndGet()
         _state.value = CaptureState.Uploading(clientCaptureId)
-        val outcome = apiClient.uploadCapture(
+        val outcome = apiClient.uploadCaptureStreaming(
             deviceToken = credential.deviceToken,
             audioBytes = bytes,
             mimeType = mimeType,
@@ -425,7 +518,13 @@ class CaptureController(
             clientCaptureId = clientCaptureId,
             approvalDecision = decision,
             previousClientCaptureId = current.previousClientCaptureId ?: previousReplyClientCaptureId(),
+            onEvent = { event -> handleStreamEvent(generation, clientCaptureId, credential, event) },
         )
+
+        if (!isActiveStream(generation, credential)) {
+            return _state.value
+        }
+
         return handleCaptureOutcome(
             outcome = outcome,
             clientCaptureId = clientCaptureId,
@@ -707,6 +806,7 @@ class CaptureController(
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
         val existing = if (loadMore) _state.value as? CaptureState.HistoryList else null
         if (loadMore && (existing?.nextCursor == null || existing.loadingMore)) return
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         history.openHistory(credential, existing)
@@ -715,6 +815,7 @@ class CaptureController(
     suspend fun openConversation(id: String) {
         val credential = credentialStore.getCredential()
         if (credential == null || credentialStore.isAuthPaused()) { transitionToLinkRequired(); return }
+        streamGeneration.incrementAndGet()
         queueSyncGeneration++
         history.openConversation(credential, id)
     }
@@ -727,6 +828,7 @@ class CaptureController(
 
     fun dismissHistory() {
         history.invalidate()
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null
@@ -830,6 +932,7 @@ class CaptureController(
                         confirmedActionCount = response.confirmedActionCount,
                         mcpActions = response.mcpActions,
                         actions = response.actions,
+                        transcript = response.transcript.takeIf { it.isNotBlank() },
                     )
                 } else if (isUnknown) {
                     CaptureState.UnknownOutcome(
@@ -991,6 +1094,7 @@ class CaptureController(
         lastPendingCount = 0
         lastPausedAuthCount = 0
         history.invalidate()
+        streamGeneration.incrementAndGet()
         interactiveResumeGeneration++
         queueSyncGeneration++
         previousAnswer = null
@@ -1015,8 +1119,9 @@ class CaptureController(
 }
 
 internal fun formatQueueSyncError(message: String): String {
-    val normalized = message.lowercase()
+    val normalized = message.trim().lowercase()
     return when {
+        normalized == "still working..." || normalized == "still working…" -> "Still working…"
         normalized == "ai rate limit reached" -> "AI rate limit reached"
         normalized.contains("rate limit") -> "Rate limit reached"
         normalized == "integration unavailable" -> "Integration unavailable"
