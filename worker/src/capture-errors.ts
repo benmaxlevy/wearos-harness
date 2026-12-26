@@ -10,6 +10,7 @@ const displayErrors = {
   write_outcome_unknown: "Check integration before retrying",
   upstream_error: "Service unavailable",
   ai_rate_limited: "AI rate limit reached",
+  capture_in_progress: "Still working...",
   answer_unavailable: "Could not finish answer",
   search_replay_unavailable: "Search result expired",
   search_mixed_unavailable: "Try search and action separately",
@@ -72,7 +73,8 @@ export function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 
     code === "write_outcome_unknown" ||
     code === "approval_invalidated" ||
     code === "no_integrations" ||
-    code === "undo_unavailable"
+    code === "undo_unavailable" ||
+    code === "capture_in_progress"
   )
     return 409;
   return 502;
