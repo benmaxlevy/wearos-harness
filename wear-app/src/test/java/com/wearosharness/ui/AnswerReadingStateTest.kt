@@ -35,7 +35,7 @@ class AnswerReadingStateTest {
     }
 
     @Test
-    fun userFlingScrollUpdatesFollowingOnlyWhenActive() = runTest {
+    fun userFlingScrollUpdatesFollowingOnlyWhenActiveAndNeverSticksIfPostFlingSkipped() = runTest {
         val scroll = ScrollState(100)
         val reading = AnswerReadingState(scroll, this).apply { finished = true }
         reading.following = false
@@ -43,20 +43,18 @@ class AnswerReadingStateTest {
         reading.onFlingScroll(-10f)
         assertFalse(reading.following)
         assertTrue(reading.controlsVisible)
-        // With userFlingActive, forward scroll handles hiding and restore deferral
+        // Even if onPostFling is skipped (e.g. interrupted fling cancelled in Scrollable),
+        // controls still auto-restore after 500ms of non-scrolling idle.
         reading.beginUserFling()
         reading.onFlingScroll(-10f)
         assertFalse(reading.controlsVisible)
-        advanceTimeBy(600)
-        runCurrent()
-        assertFalse(reading.controlsVisible)
-        reading.endUserFling()
         advanceTimeBy(499)
         runCurrent()
         assertFalse(reading.controlsVisible)
         advanceTimeBy(1)
         runCurrent()
         assertTrue(reading.controlsVisible)
+        assertFalse(reading.userFlingActive)
         reading.dispose()
     }
 

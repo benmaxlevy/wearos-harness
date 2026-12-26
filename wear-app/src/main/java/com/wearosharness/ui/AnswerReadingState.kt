@@ -62,9 +62,10 @@ internal class AnswerReadingState(
     fun markStreaming() { hasStreamed = true }
 
     private var touchExplorationEnabled = false
-    private var fingerDown = false
-    private var activeUserFlings = 0
-    private var moved = false
+    internal var fingerDown = false
+        private set
+    internal var userFlingActive = false
+        private set
     private var timer: Job? = null
     private var autoScroll: Job? = null
     private var rotaryJob: Job? = null
@@ -188,25 +189,31 @@ internal class AnswerReadingState(
 
     internal fun beginGesture() {
         fingerDown = true
-        moved = false
+        userFlingActive = false
         timer?.cancel()
+    }
+
+    internal fun cancelGesture() {
+        fingerDown = false
+        scheduleRestore()
     }
 
     internal fun endGesture(isRelease: Boolean = true, movedBeyondSlop: Boolean = false): Boolean {
         fingerDown = false
-        val wasTap = isRelease && !moved && !movedBeyondSlop
+        val wasTap = isRelease && !movedBeyondSlop
         val restoringTap = wasTap && !controlsVisible
         if (restoringTap) restoreControls() else scheduleRestore()
         return restoringTap
     }
 
     internal fun beginUserFling() {
-        activeUserFlings++
+        userFlingActive = true
         timer?.cancel()
+        scheduleRestore()
     }
 
     internal fun endUserFling() {
-        if (activeUserFlings > 0) activeUserFlings--
+        userFlingActive = false
         scheduleRestore()
     }
 
@@ -221,7 +228,6 @@ internal class AnswerReadingState(
     internal fun onUserScroll(consumedY: Float) {
         if (consumedY == 0f) return
         cancelPendingAnchor()
-        moved = true
         timer?.cancel()
         if (finished && scroll.maxValue > 0 && !touchExplorationEnabled) controlsVisible = false
         following = when {
@@ -229,11 +235,11 @@ internal class AnswerReadingState(
             scroll.maxValue < Int.MAX_VALUE -> scroll.value >= scroll.maxValue - 1
             else -> false
         }
-        if (!fingerDown && activeUserFlings == 0) scheduleRestore()
+        if (!fingerDown) scheduleRestore()
     }
 
     internal fun onFlingScroll(consumedY: Float) {
-        if (activeUserFlings == 0 || consumedY == 0f) return
+        if (!userFlingActive || consumedY == 0f) return
         onUserScroll(consumedY)
     }
 
@@ -277,11 +283,17 @@ internal class AnswerReadingState(
 
     internal fun scheduleRestore() {
         timer?.cancel()
-        if (!finished || controlsVisible || fingerDown || activeUserFlings > 0) return
+        if (!finished || controlsVisible || fingerDown) return
         timer = scope.launch {
-            snapshotFlow { scroll.isScrollInProgress }.first { !it }
-            delay(500)
-            if (!fingerDown && activeUserFlings == 0 && !scroll.isScrollInProgress) controlsVisible = true
+            while (finished && !controlsVisible && !fingerDown) {
+                snapshotFlow { scroll.isScrollInProgress }.first { !it }
+                userFlingActive = false
+                delay(500)
+                if (!fingerDown && !scroll.isScrollInProgress) {
+                    controlsVisible = true
+                    return@launch
+                }
+            }
         }
     }
 
@@ -381,19 +393,25 @@ internal fun Modifier.answerReadingInput(reading: AnswerReadingState): Modifier 
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val start = down.position
             var movedBeyondSlop = false
+            var ended = false
             reading.beginGesture()
-            do {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                if (!movedBeyondSlop && event.changes.any { (it.position - start).getDistance() > touchSlop }) {
-                    movedBeyondSlop = true
-                }
-                if (event.changes.none { it.pressed }) {
-                    val isRelease = event.changes.any { it.changedToUpIgnoreConsumed() }
-                    if (reading.endGesture(isRelease = isRelease, movedBeyondSlop = movedBeyondSlop)) {
-                        event.changes.forEach { it.consume() }
+            try {
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (!movedBeyondSlop && event.changes.any { (it.position - start).getDistance() > touchSlop }) {
+                        movedBeyondSlop = true
                     }
-                }
-            } while (event.changes.any { it.pressed })
+                    if (event.changes.none { it.pressed }) {
+                        val isRelease = event.changes.any { it.changedToUpIgnoreConsumed() }
+                        ended = true
+                        if (reading.endGesture(isRelease = isRelease, movedBeyondSlop = movedBeyondSlop)) {
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                } while (event.changes.any { it.pressed })
+            } finally {
+                if (!ended) reading.cancelGesture()
+            }
         }
     }
 }

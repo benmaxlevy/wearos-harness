@@ -467,4 +467,82 @@ class AnswerReadingScreenTest {
         compose.waitForIdle()
         compose.runOnIdle { assertTrue(reading.following) }
     }
+
+    @Test
+    fun reproControlsAutoRestoreAfterFlingInterruptedFlingAndRotary() {
+        lateinit var reading: AnswerReadingState
+        compose.setContent {
+            WearHarnessTheme {
+                reading = rememberAnswerReadingState("repro-restore", finished = true)
+                Box(Modifier.size(240.dp)) {
+                    AnswerReadingScreen(
+                        streaming = null,
+                        answer = answer(coffeeAnswer.repeat(6), coffeeQuestion, clientCaptureId = "repro-restore"),
+                        reading = reading,
+                        onBack = {},
+                        onAction = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        // 1. Real fast fling interrupted IMMEDIATELY mid-flight by another drag, then lift!
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("answer_viewport").performTouchInput {
+            swipeUp(startY = centerY + 80f, endY = centerY - 80f, durationMillis = 40)
+        }
+        compose.mainClock.advanceTimeBy(32)
+        compose.waitForIdle()
+        compose.onNodeWithTag("answer_viewport").performTouchInput {
+            down(center)
+            moveBy(Offset(0f, -30f), delayMillis = 60)
+            up()
+        }
+        compose.waitForIdle()
+        // Advance virtual clock past any fling settle + 500ms idle countdown + 150ms fade
+        repeat(20) {
+            compose.mainClock.advanceTimeBy(100)
+            compose.waitForIdle()
+        }
+        val state = "visible=${reading.controlsVisible} alpha=${reading.controlsAlpha} " +
+            "fingerDown=${reading.fingerDown} userFlingActive=${reading.userFlingActive} " +
+            "inProgress=${reading.scroll.isScrollInProgress} val=${reading.scroll.value}/${reading.scroll.maxValue}"
+        assertTrue("Controls stuck hidden after interrupted fling! $state", reading.controlsVisible)
+        assertEquals("Controls alpha did not return to 1.0! $state", 1f, reading.controlsAlpha, 0.01f)
+
+        // 2. Real fast fling with zero interruption -> auto-restores!
+        compose.onNodeWithTag("answer_viewport").performTouchInput {
+            swipeUp(startY = centerY + 80f, endY = centerY - 80f, durationMillis = 40)
+        }
+        compose.waitForIdle()
+        repeat(25) {
+            compose.mainClock.advanceTimeBy(100)
+            compose.waitForIdle()
+        }
+        assertTrue("Controls stuck hidden after normal fling!", reading.controlsVisible)
+
+        // 3. Rotary scroll -> auto-restores!
+        compose.onNodeWithTag("answer_viewport").performRotaryScrollInput {
+            rotateToScrollVertically(80f)
+        }
+        compose.waitForIdle()
+        assertFalse(reading.controlsVisible)
+        repeat(10) {
+            compose.mainClock.advanceTimeBy(100)
+            compose.waitForIdle()
+        }
+        assertTrue("Controls stuck hidden after rotary scroll!", reading.controlsVisible)
+
+        // 4. Tap directly INSIDE scrollable text while hidden restores controls immediately!
+        compose.onNodeWithTag("answer_viewport").performTouchInput {
+            down(center)
+            moveBy(Offset(0f, -30f), delayMillis = 60)
+            up()
+        }
+        compose.waitForIdle()
+        assertFalse(reading.controlsVisible)
+        compose.onNodeWithTag("answer_text").performTouchInput { click(center) }
+        compose.waitForIdle()
+        assertTrue("Tap inside answer_text failed to restore controls!", reading.controlsVisible)
+    }
 }
