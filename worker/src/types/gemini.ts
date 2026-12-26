@@ -37,9 +37,13 @@ export type GeminiGroundingMetadata = {
   groundingChunks?: { web?: { uri?: string } }[];
   groundingSupports?: unknown[];
 };
+export type GeminiUsageMetadata = {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+};
 export type GeminiGenerateResponse = {
   candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: GeminiGroundingMetadata }[];
-  usageMetadata?: { promptTokenCount?: number };
+  usageMetadata?: GeminiUsageMetadata;
 };
 export type GeminiToolDiscovery = { toolNames: string[]; parts: GeminiPart[] };
 export type GeminiJournalTurn = {

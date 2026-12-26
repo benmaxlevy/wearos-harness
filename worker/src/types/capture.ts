@@ -1,4 +1,5 @@
 import type { ApiErrorResponse, ErrorCode } from "./env";
+import type { GeminiUsageMetadata } from "./gemini";
 import type { DynamicMcpApprovalPrompt, DynamicMcpExecutionSummary } from "./integrations";
 import type { ApprovalDecision } from "./mcp";
 
@@ -23,6 +24,7 @@ export type CaptureStateRow = {
   response_json: string | null;
   response_status: number | null;
   prompt_tokens: number | null;
+  output_tokens: number | null;
   in_flight_until: string | null;
   lease_token: string | null;
   created_at: string;
@@ -73,5 +75,5 @@ export type CaptureAgentJournal = {
   checkAdmission?(): Promise<boolean>;
   get<T>(stepKey: string): Promise<T | null>;
   put(stepKey: string, value: unknown): Promise<void>;
-  addPromptTokens?(count: number): Promise<void>;
+  addTokenUsage?(usage: GeminiUsageMetadata): Promise<void>;
 };

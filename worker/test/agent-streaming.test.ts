@@ -77,7 +77,7 @@ function jsonResponse(payload: unknown): Response {
   });
 }
 
-function modelTurn(parts: unknown[], extra?: { finishReason?: string; groundingMetadata?: Record<string, unknown>; usageMetadata?: { promptTokenCount?: number } }) {
+function modelTurn(parts: unknown[], extra?: { finishReason?: string; groundingMetadata?: Record<string, unknown>; usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number } }) {
   return {
     candidates: [
       {
@@ -105,20 +105,20 @@ function mcpCompleteResponse(rpcId: string, payload: Record<string, unknown>) {
 function makeMemoryJournal(): {
   journal: CaptureAgentJournal;
   store: Map<string, unknown>;
-  promptTokens: number[];
+  tokenUsages: { promptTokenCount?: number; candidatesTokenCount?: number }[];
 } {
   const store = new Map<string, unknown>();
-  const promptTokens: number[] = [];
+  const tokenUsages: { promptTokenCount?: number; candidatesTokenCount?: number }[] = [];
   return {
     store,
-    promptTokens,
+    tokenUsages,
     journal: {
       get: async <T>(key: string) => (store.has(key) ? (store.get(key) as T) : null),
       put: async (key: string, value: unknown) => {
         store.set(key, value);
       },
-      addPromptTokens: async (count: number) => {
-        promptTokens.push(count);
+      addTokenUsage: async (usage) => {
+        tokenUsages.push(usage);
       },
     },
   };
@@ -234,7 +234,7 @@ describe("runCaptureAgent streaming events", () => {
     const beforeDecls = snapshotDeclarations();
     const createFn = await toolFnName("create_task");
     const events: CaptureStreamEvent[] = [];
-    const { journal, store, promptTokens } = makeMemoryJournal();
+    const { journal, store, tokenUsages } = makeMemoryJournal();
 
     const routed = createRoutingFetch(
       [
@@ -250,7 +250,7 @@ describe("runCaptureAgent streaming events", () => {
                 thoughtSignature: "sig-load-1",
               },
             ],
-            { finishReason: "STOP", usageMetadata: { promptTokenCount: 111 } },
+            { finishReason: "STOP", usageMetadata: { promptTokenCount: 111, candidatesTokenCount: 11 } },
           ),
         ]),
         sseResponse([
@@ -265,12 +265,12 @@ describe("runCaptureAgent streaming events", () => {
                 thoughtSignature: "sig-task-1",
               },
             ],
-            { finishReason: "STOP", usageMetadata: { promptTokenCount: 222 } },
+            { finishReason: "STOP", usageMetadata: { promptTokenCount: 222, candidatesTokenCount: 0 } },
           ),
         ]),
         sseResponse([
-          modelTurn([{ text: '{"status":"ok","transcript":"Add buy oat milk to my tasks.","display_summary":"Added oat milk","display_subtitle":"Tasks","answer":"Added ' }]),
-          modelTurn([{ text: 'buy oat milk to your tasks."}' }], { finishReason: "STOP", usageMetadata: { promptTokenCount: 333 } }),
+          modelTurn([{ text: '{"status":"ok","transcript":"Add buy oat milk to my tasks.","display_summary":"Added oat milk","display_subtitle":"Tasks","answer":"Added ' }], { usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 20 } }),
+          modelTurn([{ text: 'buy oat milk to your tasks."}' }], { finishReason: "STOP", usageMetadata: { promptTokenCount: 333, candidatesTokenCount: 33 } }),
         ]),
       ],
       (toolName, args, rpcId) => {
@@ -354,7 +354,11 @@ describe("runCaptureAgent streaming events", () => {
     // Terminal transcript is authoritative even when different from early provisional transcript.
     expect(res.transcript).toBe("Add buy oat milk to my tasks.");
     expect(res.answer).toBe("Added buy oat milk to your tasks.");
-    expect(promptTokens).toEqual([111, 222, 333]);
+    expect(tokenUsages).toEqual([
+      { promptTokenCount: 111, candidatesTokenCount: 11 },
+      { promptTokenCount: 222, candidatesTokenCount: 0 },
+      { promptTokenCount: 333, candidatesTokenCount: 33 },
+    ]);
 
     // No sensitive data appears in stage labels.
     const stageLabels = events.filter((e) => e.type === "stage").map((e) => e.data.label).join("\n");

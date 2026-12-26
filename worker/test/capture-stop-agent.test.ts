@@ -62,7 +62,7 @@ function modelTurn(
   extra?: {
     finishReason?: string;
     groundingMetadata?: Record<string, unknown>;
-    usageMetadata?: { promptTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
   return {

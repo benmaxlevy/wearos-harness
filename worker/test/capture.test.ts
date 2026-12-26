@@ -866,6 +866,7 @@ it("triggers background memory extraction only for eligible ok captures and neve
                           response_json: JSON.stringify(savedPayload),
                           response_status: 200,
                           prompt_tokens: null,
+                          output_tokens: null,
                           in_flight_until: null,
                           lease_token: null,
                           created_at: new Date().toISOString(),

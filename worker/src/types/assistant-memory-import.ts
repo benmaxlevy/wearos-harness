@@ -1,4 +1,5 @@
 import type { AssistantMemory } from './assistant-memory';
+import type { GeminiUsageMetadata } from './gemini';
 
 export type MemoryImportErrorCode =
   | 'invalid_input'
@@ -50,9 +51,7 @@ export type GeminiExtractionResponse = {
       parts?: { text?: string; thought?: boolean }[];
     };
   }[];
-  usageMetadata?: {
-    promptTokenCount?: number;
-  };
+  usageMetadata?: GeminiUsageMetadata;
 };
 
 export type ExtractedMemoryCandidate = {
@@ -79,4 +78,5 @@ export type StructuredMemoryExtractionOptions = ExtractionParseOptions & {
 export type StructuredMemoryExtractionResult = {
   candidates: ExtractedMemoryCandidate[];
   promptTokenCount?: number;
+  candidatesTokenCount?: number;
 };

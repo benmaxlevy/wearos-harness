@@ -566,4 +566,39 @@ describe('memory import', () => {
       status: 409,
     });
   });
+
+  it('keeps standalone import extraction token usage outside capture_state and conversation_turns', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        candidates: [{ content: 'Prefers dark roast coffee', core: false }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 45 },
+          }),
+        ),
+      ),
+    );
+    const review = await extractMemoryImport(env, 'one', 'I prefer dark roast coffee.');
+    expect(review.candidates).toHaveLength(1);
+    expect(
+      (await db.prepare('SELECT count(*) AS n FROM capture_state').first<{ n: number }>())?.n,
+    ).toBe(0);
+    expect(
+      (await db.prepare('SELECT count(*) AS n FROM conversation_turns').first<{ n: number }>())?.n,
+    ).toBe(0);
+  });
 });

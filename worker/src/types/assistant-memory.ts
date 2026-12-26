@@ -32,6 +32,12 @@ export type BackgroundMemoryExtractionOutcome =
   | 'deleted_capture'
   | 'failed';
 
+export type BackgroundExtractionCheckpoint = {
+  candidates: { content: string }[];
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+};
+
 export type BackgroundMemoryExtractionResult = {
   outcome: BackgroundMemoryExtractionOutcome;
   savedCount: number;
@@ -39,5 +45,6 @@ export type BackgroundMemoryExtractionResult = {
   ambiguousCount: number;
   errorCount: number;
   promptTokenCount?: number;
+  candidatesTokenCount?: number;
   indexed: boolean;
 };

@@ -35,6 +35,7 @@ import {
   CaptureStoppedError,
   combineAbortSignals,
   fetchJson,
+  normalizeGeminiUsageMetadata,
   streamGeminiGenerateContent,
   UpstreamError,
 } from "./utils/http";
@@ -602,9 +603,9 @@ export async function runCaptureAgent(
         throw error;
       }));
       await ensureAdmitted();
-      const promptTokens = response?.usageMetadata?.promptTokenCount;
-      if (!previous && typeof promptTokens === "number" && Number.isSafeInteger(promptTokens) && promptTokens >= 0) {
-        await journal?.addPromptTokens?.(promptTokens);
+      const usage = normalizeGeminiUsageMetadata(response?.usageMetadata);
+      if (!previous && usage) {
+        await journal?.addTokenUsage?.(usage);
       }
       const candidates = Array.isArray(response?.candidates) ? response.candidates : [];
       const candidate = candidates[0];

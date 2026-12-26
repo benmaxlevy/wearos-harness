@@ -1,5 +1,7 @@
 
 import type { CaptureStateRow } from "./types/capture";
+import type { GeminiUsageMetadata } from "./types/gemini";
+import { normalizeGeminiUsageMetadata } from "./utils/http";
 import type {
   DeviceAuthRow,
   DeviceRow,
@@ -644,19 +646,38 @@ export async function getCaptureState(
     .first<CaptureStateRow>();
 }
 
-/** Atomically accumulates validated Gemini input usage on the existing capture row. */
-export async function addCapturePromptTokens(
+/** Atomically accumulates validated Gemini input and output usage on an active capture row. */
+export async function addCaptureTokenUsage(
   db: D1Database,
   userId: string,
   clientCaptureId: string,
-  count: number,
+  usage: GeminiUsageMetadata,
+  guard?: { leaseToken?: string; requireNotStopped?: boolean },
 ): Promise<void> {
-  if (!Number.isSafeInteger(count) || count < 0) return;
+  const normalized = normalizeGeminiUsageMetadata(usage);
+  if (!normalized) return;
+  const conditions = ["user_id = ?3", "client_capture_id = ?4"];
+  const bindings: unknown[] = [
+    normalized.promptTokenCount ?? null,
+    normalized.candidatesTokenCount ?? null,
+    userId,
+    clientCaptureId,
+  ];
+  if (guard?.leaseToken !== undefined) {
+    bindings.push(guard.leaseToken);
+    conditions.push(`lease_token = ?${bindings.length}`, "response_json IS NULL");
+  }
+  if (guard?.requireNotStopped) {
+    conditions.push("stop_requested_at IS NULL");
+  }
   await primaryD1(db)
-    .prepare(`UPDATE capture_state
-              SET prompt_tokens = COALESCE(prompt_tokens, 0) + ?
-              WHERE user_id = ? AND client_capture_id = ?`)
-    .bind(count, userId, clientCaptureId)
+    .prepare(
+      `UPDATE capture_state
+       SET prompt_tokens = CASE WHEN ?1 IS NULL THEN prompt_tokens ELSE COALESCE(prompt_tokens, 0) + ?1 END,
+           output_tokens = CASE WHEN ?2 IS NULL THEN output_tokens ELSE COALESCE(output_tokens, 0) + ?2 END
+       WHERE ${conditions.join(" AND ")}`,
+    )
+    .bind(...bindings)
     .run();
 }
 

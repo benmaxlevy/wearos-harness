@@ -24,17 +24,102 @@ describe('durable background extraction', () => {
     env = {DB:db,GEMINI_MODEL:'test',GEMINI_API_KEY:'key',GOOGLE_CLIENT_ID:'cid',GOOGLE_CLIENT_SECRET:'secret'};
   });
   afterEach(() => {vi.unstubAllGlobals(); vi.restoreAllMocks();});
-  const response = () => new Response(JSON.stringify({candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify({candidates:[{content:'User has a sister named Maya.',core:false}]})}]}}],usageMetadata:{promptTokenCount:17}}),{status:200,headers:{'Content-Type':'application/json'}});
-  it('checkpoints candidates and usage once, then replays deterministic mutations', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(response()); vi.stubGlobal('fetch',fetchMock);
-    const job = (await getOutboxJob(db,'job'))!;
-    expect(await processExtractionOutboxJob(env,job,'lease')).toEqual({status:'completed'});
-    const checkpointed = (await getOutboxJob(db,'job'))!;
+  const response = (
+    usageMetadata: Record<string, unknown> | undefined = { promptTokenCount: 17, candidatesTokenCount: 9 },
+    includeUsageMetadata = usageMetadata !== undefined,
+  ) =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    candidates: [{ content: 'User has a sister named Maya.', core: false }],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+        ...(includeUsageMetadata && usageMetadata !== undefined ? { usageMetadata } : {}),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  const seedTurn = async (promptTokens: number | null = null, outputTokens: number | null = null) => {
+    await db
+      .prepare("INSERT INTO conversations(conversation_id,user_id,title,created_at,updated_at) VALUES('conv','alice','Test','2026','2026')")
+      .run();
+    await db
+      .prepare("INSERT INTO conversation_turns(user_id,client_capture_id,conversation_id,question,answer,created_at,actions_json,prompt_tokens,output_tokens) VALUES('alice',?,'conv','My sister is Maya.','Got it.','2026','[]',?,?)")
+      .bind(captureId, promptTokens, outputTokens)
+      .run();
+  };
+  const readUsage = async (table: 'capture_state' | 'conversation_turns') =>
+    db
+      .prepare(`SELECT prompt_tokens, output_tokens FROM ${table} WHERE user_id=? AND client_capture_id=?`)
+      .bind('alice', captureId)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+  it('checkpoints candidates and input/output usage once on capture and turn, then replays deterministic mutations', async () => {
+    await seedTurn(100, 20);
+    await db
+      .prepare('UPDATE capture_state SET prompt_tokens=?, output_tokens=? WHERE user_id=? AND client_capture_id=?')
+      .bind(100, 20, 'alice', captureId)
+      .run();
+    const fetchMock = vi.fn().mockResolvedValue(response({ promptTokenCount: 17, candidatesTokenCount: 9 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const job = (await getOutboxJob(db, 'job'))!;
+    expect(await processExtractionOutboxJob(env, job, 'lease')).toEqual({ status: 'completed' });
+    const checkpointed = (await getOutboxJob(db, 'job'))!;
     expect(checkpointed.checkpoint_json).toBeTruthy();
-    expect(await processExtractionOutboxJob(env,checkpointed,'lease')).toEqual({status:'completed'});
+    expect(await processExtractionOutboxJob(env, checkpointed, 'lease')).toEqual({ status: 'completed' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((await db.prepare('SELECT prompt_tokens FROM capture_state WHERE user_id=? AND client_capture_id=?').bind('alice',captureId).first<{prompt_tokens:number}>())?.prompt_tokens).toBe(17);
-    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories WHERE user_id=?').bind('alice').first<{n:number}>())?.n).toBe(1);
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: 117, output_tokens: 29 });
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: 117, output_tokens: 29 });
+    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories WHERE user_id=?').bind('alice').first<{ n: number }>())?.n).toBe(1);
+  });
+  it('preserves explicit zero and keeps missing or invalid background usage NULL', async () => {
+    await seedTurn(null, null);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ promptTokenCount: 0, candidatesTokenCount: 'bad' })));
+    expect(await processExtractionOutboxJob(env, (await getOutboxJob(db, 'job'))!, 'lease')).toEqual({ status: 'completed' });
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: 0, output_tokens: null });
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: 0, output_tokens: null });
+  });
+  it('handles missing usage metadata without converting NULL counts to zero', async () => {
+    await seedTurn(null, null);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(undefined, false)));
+    expect(await processExtractionOutboxJob(env, (await getOutboxJob(db, 'job'))!, 'lease')).toEqual({ status: 'completed' });
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: null, output_tokens: null });
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: null, output_tokens: null });
+  });
+  it('replays old checkpoints without outputTokens and without double counting or overwriting NULLs', async () => {
+    await seedTurn(50, null);
+    await db
+      .prepare('UPDATE capture_state SET prompt_tokens=50, output_tokens=NULL WHERE user_id=? AND client_capture_id=?')
+      .bind('alice', captureId)
+      .run();
+    const oldCheckpoint = JSON.stringify({
+      candidates: [{ content: 'User has a sister named Maya.', core: false }],
+      promptTokenCount: 17,
+    });
+    await db.prepare("UPDATE outbox SET checkpoint_json=? WHERE job_id='job'").bind(oldCheckpoint).run();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await processExtractionOutboxJob(env, (await getOutboxJob(db, 'job'))!, 'lease')).toEqual({ status: 'completed' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: 50, output_tokens: null });
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: 50, output_tokens: null });
+    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories WHERE user_id=?').bind('alice').first<{ n: number }>())?.n).toBe(1);
+  });
+  it('updates live conversation turn once even when capture_state was already pruned', async () => {
+    await seedTurn(30, 10);
+    await db.prepare('DELETE FROM capture_state WHERE user_id=? AND client_capture_id=?').bind('alice', captureId).run();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ promptTokenCount: 12, candidatesTokenCount: 4 })));
+    expect(await processExtractionOutboxJob(env, (await getOutboxJob(db, 'job'))!, 'lease')).toEqual({ status: 'completed' });
+    expect(await readUsage('capture_state')).toBeNull();
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: 42, output_tokens: 14 });
   });
   it('retries model failures without saving a checkpoint', async () => {
     vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response('',{status:503})));
@@ -55,13 +140,20 @@ describe('durable background extraction', () => {
     expect(await db.prepare('SELECT 1 FROM capture_state WHERE user_id=? AND client_capture_id=?').bind('alice',captureId).first()).toBeTruthy();
     expect(await db.prepare('SELECT 1 FROM capture_journal_steps WHERE user_id=? AND client_capture_id=?').bind('alice',captureId).first()).toBeTruthy();
   });
-  it('rejects a stale claim before saving a checkpoint or memory', async () => {
-    vi.stubGlobal('fetch',vi.fn().mockResolvedValue(response()));
-    const job=(await getOutboxJob(db,'job'))!;
+  it('rejects a stale claim before saving a checkpoint, usage, or memory', async () => {
+    await seedTurn(10, 5);
+    await db
+      .prepare('UPDATE capture_state SET prompt_tokens=10, output_tokens=5 WHERE user_id=? AND client_capture_id=?')
+      .bind('alice', captureId)
+      .run();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response()));
+    const job = (await getOutboxJob(db, 'job'))!;
     await db.prepare("UPDATE outbox SET lease_token='other' WHERE job_id='job'").run();
-    expect(await processExtractionOutboxJob(env,job,'lease')).toMatchObject({status:'retry'});
-    expect((await getOutboxJob(db,'job'))?.checkpoint_json).toBeNull();
-    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories').first<{n:number}>())?.n).toBe(0);
+    expect(await processExtractionOutboxJob(env, job, 'lease')).toMatchObject({ status: 'retry' });
+    expect((await getOutboxJob(db, 'job'))?.checkpoint_json).toBeNull();
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: 10, output_tokens: 5 });
+    expect(await readUsage('conversation_turns')).toEqual({ prompt_tokens: 10, output_tokens: 5 });
+    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories').first<{ n: number }>())?.n).toBe(0);
   });
   it.each([429, 500, 503])('retries upstream status %s without persisting output', async status => {
     vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response('',{status})));
@@ -90,13 +182,22 @@ describe('durable background extraction', () => {
     await db.prepare("UPDATE outbox SET payload_json=? WHERE job_id='job'").bind(JSON.stringify({captureId:'other'})).run();
     expect(await processExtractionOutboxJob(env,(await getOutboxJob(db,'job'))!,'lease')).toMatchObject({status:'retry',reason:'invalid_payload'});
   });
-  it('does not save a memory if deletion occurs during model execution', async () => {
-    vi.stubGlobal('fetch',vi.fn().mockImplementation(async () => {
-      await db.prepare('INSERT INTO deleted_conversation_captures(user_id,client_capture_id) VALUES (?,?)').bind('alice',captureId).run();
+  it('does not save a memory or update usage if deletion occurs during model execution', async () => {
+    await seedTurn(10, 5);
+    await db
+      .prepare('UPDATE capture_state SET prompt_tokens=10, output_tokens=5 WHERE user_id=? AND client_capture_id=?')
+      .bind('alice', captureId)
+      .run();
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => {
+      await db.prepare('INSERT INTO deleted_conversation_captures(user_id,client_capture_id) VALUES (?,?)').bind('alice', captureId).run();
+      await db.prepare("UPDATE conversations SET deleted_at='2026-12-26T00:00:00.000Z', title='' WHERE user_id='alice' AND conversation_id='conv'").run();
+      await db.prepare('DELETE FROM conversation_turns WHERE user_id=? AND client_capture_id=?').bind('alice', captureId).run();
       return response();
     }));
-    expect(await processExtractionOutboxJob(env,(await getOutboxJob(db,'job'))!,'lease')).toEqual({status:'cancelled'});
-    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories').first<{n:number}>())?.n).toBe(0);
+    expect(await processExtractionOutboxJob(env, (await getOutboxJob(db, 'job'))!, 'lease')).toEqual({ status: 'cancelled' });
+    expect((await db.prepare('SELECT count(*) AS n FROM assistant_memories').first<{ n: number }>())?.n).toBe(0);
+    expect(await readUsage('capture_state')).toEqual({ prompt_tokens: 10, output_tokens: 5 });
+    expect(await readUsage('conversation_turns')).toBeNull();
   });
   it('stores large no-history transcripts outside the outbox payload', async () => {
     const now=Date.now(); const id='large';

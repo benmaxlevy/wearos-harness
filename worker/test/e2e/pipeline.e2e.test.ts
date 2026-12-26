@@ -15,10 +15,10 @@ const subtleDescriptor = Object.getOwnPropertyDescriptor(crypto.subtle, "timingS
 const json = (value: unknown) => Response.json(value);
 const call = (name: string, args: Record<string, unknown>) => ({ functionCall: { name, args } });
 const reply = (...parts: unknown[]) => {
-  const promptTokenCount = promptTokenCounts.shift();
+  const usageMetadata = tokenUsages.shift();
   return json({
     candidates: [{ content: { role: "model", parts } }],
-    ...(promptTokenCount === undefined ? {} : { usageMetadata: { promptTokenCount } }),
+    ...(usageMetadata === undefined ? {} : { usageMetadata }),
   });
 };
 const final = {
@@ -35,7 +35,7 @@ let disposeD1: () => Promise<void>;
 let env: Env;
 let key: string;
 let parts: unknown[][];
-let promptTokenCounts: unknown[];
+let tokenUsages: Array<Record<string, unknown> | undefined>;
 let requests: Array<{ tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>; contents?: unknown[] }>;
 let mutations: string[];
 let tokenRequests: string[];
@@ -174,7 +174,7 @@ beforeEach(async () => {
     INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
   };
   parts = [];
-  promptTokenCounts = [];
+  tokenUsages = [];
   requests = [];
   mutations = [];
   tokenRequests = [];
@@ -639,61 +639,112 @@ it("replays the exact Calendar delete after lookup and Google approval", async (
 });
 
 
-it("tracks input tokens across discovery and approval replay in existing capture and history records", async () => {
+it("tracks input and output tokens across discovery and approval replay in existing capture and history records", async () => {
   const { fn } = await connectGoogle(userA(), {
     calendarPermissions: { create_event: "ask" },
   });
-  promptTokenCounts.push(100, 200, 300);
+  tokenUsages.push(
+    { promptTokenCount: 100, candidatesTokenCount: 15 },
+    { promptTokenCount: 200, candidatesTokenCount: 0 },
+    { promptTokenCount: 300, candidatesTokenCount: 40 },
+  );
   parts.push([call(fn("create_event"), { summary: "Dinner" })], [final]);
   const usage = async (table: "capture_state" | "conversation_turns", userId = userA()) =>
-    (await db.prepare(`SELECT prompt_tokens FROM ${table} WHERE user_id = ? AND client_capture_id = ?`)
-      .bind(userId, id).first<{ prompt_tokens: number | null }>())?.prompt_tokens;
+    db
+      .prepare(`SELECT prompt_tokens, output_tokens FROM ${table} WHERE user_id = ? AND client_capture_id = ?`)
+      .bind(userId, id)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
 
   const pending = await capture();
   expect(pending.status).toBe(409);
   const { approval } = (await pending.json()) as { approval: { id: string } };
-  expect(await usage("capture_state")).toBe(300);
+  expect(await usage("capture_state")).toEqual({ prompt_tokens: 300, output_tokens: 15 });
   expect((await capture()).status).toBe(409);
-  expect(await usage("capture_state")).toBe(300);
+  expect(await usage("capture_state")).toEqual({ prompt_tokens: 300, output_tokens: 15 });
 
   const approved = await capture(key, id, {
     "X-Approval-Id": approval.id,
     "X-Approval-Decision": "allow_once",
   });
   expect(approved.status).toBe(201);
-  expect(await usage("capture_state")).toBe(600);
-  expect(await usage("conversation_turns")).toBe(600);
+  expect(await usage("capture_state")).toEqual({ prompt_tokens: 600, output_tokens: 55 });
+  expect(await usage("conversation_turns")).toEqual({ prompt_tokens: 600, output_tokens: 55 });
   expect(requests).toHaveLength(3);
   expect((await capture()).status).toBe(200);
-  expect(await usage("conversation_turns")).toBe(600);
+  expect(await usage("conversation_turns")).toEqual({ prompt_tokens: 600, output_tokens: 55 });
   expect(requests).toHaveLength(3);
 
   const other = await provision(userB());
-  promptTokenCounts.push(7);
+  tokenUsages.push({ promptTokenCount: 7, candidatesTokenCount: 0 });
   parts.push([{ text: JSON.stringify({ status: "ok", transcript: "Question", display_summary: "Answer", display_subtitle: "", answer: "An answer." }) }]);
   expect((await capture(other)).status).toBe(201);
-  expect(await usage("conversation_turns", userB())).toBe(7);
-  expect(await usage("conversation_turns")).toBe(600);
+  expect(await usage("conversation_turns", userB())).toEqual({ prompt_tokens: 7, output_tokens: 0 });
+  expect(await usage("conversation_turns")).toEqual({ prompt_tokens: 600, output_tokens: 55 });
   await db.prepare("DELETE FROM capture_state WHERE user_id = ? AND client_capture_id = ?").bind(userA(), id).run();
-  expect(await usage("capture_state")).toBeUndefined();
-  expect(await usage("conversation_turns")).toBe(600);
+  expect(await usage("capture_state")).toBeNull();
+  expect(await usage("conversation_turns")).toEqual({ prompt_tokens: 600, output_tokens: 55 });
 });
 
-it("counts newly generated input usage after a failed model response and ignores invalid or absent counts", async () => {
+it("counts newly generated usage after a failed model response and ignores invalid or absent counts independently", async () => {
   const answer = { text: JSON.stringify({ status: "ok", transcript: "Question", display_summary: "Answer", display_subtitle: "", answer: "An answer." }) };
-  promptTokenCounts.push(13);
+  tokenUsages.push({ promptTokenCount: 13, candidatesTokenCount: 4 });
   parts.push([{ text: "invalid JSON" }]);
   expect((await capture()).status).toBe(502);
-  promptTokenCounts.push("invalid");
+  tokenUsages.push({ promptTokenCount: "invalid", candidatesTokenCount: 9 });
   parts.push([answer]);
   expect((await capture()).status).toBe(201);
   const usage = async (captureId: string) =>
-    (await db.prepare("SELECT prompt_tokens FROM conversation_turns WHERE user_id = ? AND client_capture_id = ?")
-      .bind(userA(), captureId).first<{ prompt_tokens: number | null }>())?.prompt_tokens;
-  expect(await usage(id)).toBe(13);
+    db
+      .prepare("SELECT prompt_tokens, output_tokens FROM conversation_turns WHERE user_id = ? AND client_capture_id = ?")
+      .bind(userA(), captureId)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+  expect(await usage(id)).toEqual({ prompt_tokens: 13, output_tokens: 13 });
 
   const freshId = "550e8400-e29b-41d4-a716-446655440020";
   parts.push([answer]);
   expect((await capture(key, freshId)).status).toBe(201);
-  expect(await usage(freshId)).toBeNull();
+  expect(await usage(freshId)).toEqual({ prompt_tokens: null, output_tokens: null });
+});
+
+it("enforces lease and stop guards in addCaptureTokenUsage and preserves NULL vs 0 semantics", async () => {
+  const { claimCaptureState, addCaptureTokenUsage } = await import("../../src/db");
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const cid = "550e8400-e29b-41d4-a716-446655440021";
+  await claimCaptureState(db, {
+    userId: userA(),
+    clientCaptureId: cid,
+    captureId: "cap-guard",
+    fingerprint: "fp-guard",
+    leaseToken: "lease-a",
+    leaseUntil: expiresAt,
+    nowIso,
+    expiresAt,
+  });
+  const read = () =>
+    db
+      .prepare("SELECT prompt_tokens, output_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?")
+      .bind(userA(), cid)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+
+  // Stale lease is rejected.
+  await addCaptureTokenUsage(db, userA(), cid, { promptTokenCount: 50, candidatesTokenCount: 10 }, { leaseToken: "wrong", requireNotStopped: true });
+  expect(await read()).toEqual({ prompt_tokens: null, output_tokens: null });
+
+  // Active lease adds valid prompt only; output remains NULL.
+  await addCaptureTokenUsage(db, userA(), cid, { promptTokenCount: 12, candidatesTokenCount: -1 }, { leaseToken: "lease-a", requireNotStopped: true });
+  expect(await read()).toEqual({ prompt_tokens: 12, output_tokens: null });
+
+  // Explicit zero sets NULL output_tokens to 0 without changing prompt_tokens.
+  await addCaptureTokenUsage(db, userA(), cid, { candidatesTokenCount: 0 }, { leaseToken: "lease-a", requireNotStopped: true });
+  expect(await read()).toEqual({ prompt_tokens: 12, output_tokens: 0 });
+
+  // Stopped capture rejects further guarded writes with or without a leaseToken.
+  await db
+    .prepare("UPDATE capture_state SET stop_requested_at = ? WHERE user_id = ? AND client_capture_id = ?")
+    .bind(nowIso, userA(), cid)
+    .run();
+  await addCaptureTokenUsage(db, userA(), cid, { promptTokenCount: 99, candidatesTokenCount: 99 }, { leaseToken: "lease-a", requireNotStopped: true });
+  await addCaptureTokenUsage(db, userA(), cid, { promptTokenCount: 99, candidatesTokenCount: 99 }, { requireNotStopped: true });
+  expect(await read()).toEqual({ prompt_tokens: 12, output_tokens: 0 });
 });

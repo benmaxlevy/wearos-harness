@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CaptureResponse, CaptureStreamEvent } from "../src/types/capture";
 import type { DynamicMcpApprovalPrompt } from "../src/types/integrations";
-import { formatSseEvent, streamGeminiGenerateContent, UpstreamError } from "../src/utils/http";
+import {
+  formatSseEvent,
+  normalizeGeminiUsageMetadata,
+  streamGeminiGenerateContent,
+  UpstreamError,
+} from "../src/utils/http";
 import {
   createStreamingJsonExtractor,
   type StreamingJsonCandidate,
@@ -513,5 +518,60 @@ describe("streamGeminiGenerateContent", () => {
     await expect(
       streamGeminiGenerateContent("https://example.test/stream", {}, { maxStreamBytes: 32 }),
     ).rejects.toMatchObject({ status: 502, service: "gemini", reason: "stream_too_large" });
+  });
+
+  it("retains max valid cumulative promptTokenCount and candidatesTokenCount independently across chunks", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          sseStreamFromChunks([
+            'data: {"candidates":[{"content":{"parts":[{"text":"A"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":0}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"B"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":5}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"C"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":-1}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"D"}]}}],"usageMetadata":{"promptTokenCount":1.5,"candidatesTokenCount":12}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"E"}]}}],"usageMetadata":{"promptTokenCount":"99","candidatesTokenCount":9007199254740992}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"F"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":12}}\n\n',
+          ]),
+        ),
+      ),
+    );
+    const result = await streamGeminiGenerateContent("https://example.test/stream");
+    expect(result.usageMetadata).toEqual({
+      promptTokenCount: 20,
+      candidatesTokenCount: 12,
+    });
+  });
+
+  it("preserves explicit zero usage counts and omits usageMetadata when all fields are invalid", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          sseStreamFromChunks([
+            'data: {"candidates":[{"content":{"parts":[{"text":"zero"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":0,"promptTokenCount":"bad"}}\n\n',
+          ]),
+        ),
+      ),
+    );
+    const zeroResult = await streamGeminiGenerateContent("https://example.test/stream");
+    expect(zeroResult.usageMetadata).toEqual({ candidatesTokenCount: 0 });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          sseStreamFromChunks([
+            'data: {"candidates":[{"content":{"parts":[{"text":"bad"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":-3,"candidatesTokenCount":2.7}}\n\n',
+          ]),
+        ),
+      ),
+    );
+    const invalidResult = await streamGeminiGenerateContent("https://example.test/stream");
+    expect("usageMetadata" in invalidResult).toBe(false);
+
+    const negZero = normalizeGeminiUsageMetadata({ promptTokenCount: -0, candidatesTokenCount: -0 });
+    expect(Object.is(negZero?.promptTokenCount, 0)).toBe(true);
+    expect(Object.is(negZero?.candidatesTokenCount, 0)).toBe(true);
   });
 });

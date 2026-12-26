@@ -88,7 +88,7 @@ function geminiChunk(
   extra?: {
     finishReason?: string;
     groundingMetadata?: Record<string, unknown>;
-    usageMetadata?: { promptTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
   return {
@@ -506,7 +506,7 @@ it("streams audio capture end-to-end with early transcript before paused tool co
                 },
               },
             ],
-            { usageMetadata: { promptTokenCount: 111 } },
+            { usageMetadata: { promptTokenCount: 111, candidatesTokenCount: 11 } },
           ),
         ]);
       }
@@ -521,7 +521,7 @@ it("streams audio capture end-to-end with early transcript before paused tool co
                 },
               },
             ],
-            { usageMetadata: { promptTokenCount: 222 } },
+            { usageMetadata: { promptTokenCount: 222, candidatesTokenCount: 22 } },
           ),
         ]);
       }
@@ -533,8 +533,8 @@ it("streams audio capture end-to-end with early transcript before paused tool co
         });
         const mid = Math.floor(finalText.length * 0.85);
         return geminiSseResponse([
-          geminiChunk([{ text: finalText.slice(0, mid) }]),
-          geminiChunk([{ text: finalText.slice(mid) }], { usageMetadata: { promptTokenCount: 333 } }),
+          geminiChunk([{ text: finalText.slice(0, mid) }], { usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 30 } }),
+          geminiChunk([{ text: finalText.slice(mid) }], { usageMetadata: { promptTokenCount: 333, candidatesTokenCount: 33 } }),
         ]);
       }
       throw new Error(`Unexpected Gemini call #${idx}`);
@@ -627,6 +627,16 @@ it("streams audio capture end-to-end with early transcript before paused tool co
   for (const body of outboundMcpBodies) {
     expect(body).not.toContain("Provisional lunch question");
   }
+  const captureUsage = await db
+    .prepare("SELECT prompt_tokens, output_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?")
+    .bind(userId, captureId)
+    .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+  const turnUsage = await db
+    .prepare("SELECT prompt_tokens, output_tokens FROM conversation_turns WHERE user_id = ? AND client_capture_id = ?")
+    .bind(userId, captureId)
+    .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+  expect(captureUsage).toEqual({ prompt_tokens: 666, output_tokens: 66 });
+  expect(turnUsage).toEqual({ prompt_tokens: 666, output_tokens: 66 });
 
   // Persisted in D1 History with authoritative final transcript.
   const historyRes = await app.request(

@@ -21,7 +21,7 @@ import {
   admitCaptureWork,
   claimCaptureState,
   claimStopFinalizationLease,
-  addCapturePromptTokens,
+  addCaptureTokenUsage,
   getCaptureJournalStep,
   getCaptureState,
   isCaptureStopRequested,
@@ -1213,8 +1213,11 @@ captureRoutes.post("/capture", async (c) => {
             expiresAt: nextExpiry(),
           });
         },
-        addPromptTokens: async (count: number) => {
-          await addCapturePromptTokens(db, userId, client_capture_id, count);
+        addTokenUsage: async (usage) => {
+          await addCaptureTokenUsage(db, userId, client_capture_id, usage, {
+            leaseToken,
+            requireNotStopped: true,
+          });
         },
       };
       const agentInput: AgentInput = {

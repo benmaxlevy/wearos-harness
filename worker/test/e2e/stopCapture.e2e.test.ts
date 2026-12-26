@@ -96,7 +96,7 @@ function geminiChunk(
   extra?: {
     finishReason?: string;
     groundingMetadata?: Record<string, unknown>;
-    usageMetadata?: { promptTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
   return {
@@ -1327,5 +1327,73 @@ describe("Wave 23 stop capture E2E", () => {
     const deletedStop = await sendStop(recoveredId);
     expect(deletedStop.status).toBe(404);
     expect(await deletedStop.json()).toMatchObject({ error: "context_not_found" });
+  }, E2E_TIMEOUT_MS);
+
+  it("preserves completed-round input and output tokens on a stopped turn without counting aborted round", async () => {
+    const captureId = nextCaptureId();
+    const { fn } = await connectGoogle(userId);
+    const listEventsFn = fn("list_events");
+    const secondCallStarted = createDeferred<void>();
+    const releaseSecondCall = createDeferred<void>();
+    let callIdx = 0;
+
+    installFetchRouter({
+      gemini: async (request) => {
+        const idx = callIdx++;
+        if (idx === 0) {
+          return geminiSseResponse([
+            geminiChunk(
+              [
+                {
+                  functionCall: {
+                    name: "load_tools",
+                    args: { tool_names: [listEventsFn], transcript: "Check my afternoon" },
+                  },
+                },
+              ],
+              { finishReason: "STOP", usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 18 } },
+            ),
+          ]);
+        }
+        secondCallStarted.resolve();
+        await new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          if (request.signal.aborted) return resolve();
+          request.signal.addEventListener("abort", onAbort, { once: true });
+          void releaseSecondCall.promise.then(resolve);
+        });
+        return geminiSseResponse([
+          geminiChunk(
+            [{ text: finalJsonText({ transcript: "Check my afternoon", answer: "Should not be counted." }) }],
+            { finishReason: "STOP", usageMetadata: { promptTokenCount: 999, candidatesTokenCount: 888 } },
+          ),
+        ]);
+      },
+      calendar: () => ({ events: [] }),
+    });
+
+    const { ctx, flush } = createMockExecutionCtx();
+    const streamRes = await sendAudio(captureId, { accept: "text/event-stream", ctx });
+    const sse = createIncrementalSseReader(streamRes);
+    await secondCallStarted.promise;
+
+    const stopRes = await sendStop(captureId);
+    expect([200, 202]).toContain(stopRes.status);
+    releaseSecondCall.resolve();
+    await sse.readAll();
+    await flush();
+
+    const captureUsage = await db
+      .prepare("SELECT prompt_tokens, output_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?")
+      .bind(userId, captureId)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null }>();
+    const turnRow = await db
+      .prepare("SELECT prompt_tokens, output_tokens, response_json FROM conversation_turns WHERE user_id = ? AND client_capture_id = ?")
+      .bind(userId, captureId)
+      .first<{ prompt_tokens: number | null; output_tokens: number | null; response_json: string | null }>();
+    expect(captureUsage).toEqual({ prompt_tokens: 120, output_tokens: 18 });
+    expect(turnRow?.prompt_tokens).toBe(120);
+    expect(turnRow?.output_tokens).toBe(18);
+    expect(JSON.parse(turnRow?.response_json ?? "{}")).toMatchObject({ outcome: "stopped" });
   }, E2E_TIMEOUT_MS);
 });

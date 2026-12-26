@@ -4,6 +4,7 @@ import type {
   GeminiGenerateResponse,
   GeminiGroundingMetadata,
   GeminiPart,
+  GeminiUsageMetadata,
   StreamGeminiOptions,
 } from "../types/gemini";
 
@@ -219,20 +220,51 @@ function mergeGroundingMetadata(
   };
 }
 
+export function isValidTokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function normalizeGeminiUsageMetadata(usage: unknown): GeminiUsageMetadata | undefined {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const raw = usage as { promptTokenCount?: unknown; candidatesTokenCount?: unknown };
+  const promptTokenCount = isValidTokenCount(raw.promptTokenCount)
+    ? (raw.promptTokenCount === 0 ? 0 : raw.promptTokenCount)
+    : undefined;
+  const candidatesTokenCount = isValidTokenCount(raw.candidatesTokenCount)
+    ? (raw.candidatesTokenCount === 0 ? 0 : raw.candidatesTokenCount)
+    : undefined;
+  if (promptTokenCount === undefined && candidatesTokenCount === undefined) return undefined;
+  return {
+    ...(promptTokenCount !== undefined ? { promptTokenCount } : {}),
+    ...(candidatesTokenCount !== undefined ? { candidatesTokenCount } : {}),
+  };
+}
+
+function mergeTokenUsage(target: GeminiUsageMetadata, incoming: unknown): void {
+  const normalized = normalizeGeminiUsageMetadata(incoming);
+  if (!normalized) return;
+  if (normalized.promptTokenCount !== undefined) {
+    target.promptTokenCount =
+      target.promptTokenCount === undefined
+        ? normalized.promptTokenCount
+        : Math.max(target.promptTokenCount, normalized.promptTokenCount);
+  }
+  if (normalized.candidatesTokenCount !== undefined) {
+    target.candidatesTokenCount =
+      target.candidatesTokenCount === undefined
+        ? normalized.candidatesTokenCount
+        : Math.max(target.candidatesTokenCount, normalized.candidatesTokenCount);
+  }
+}
+
 function mergeGeminiChunk(
   candidates: MergedCandidate[],
-  promptTokenCount: { value?: number },
+  tokenUsage: GeminiUsageMetadata,
   chunk: GeminiGenerateResponse,
   onTextDelta?: (text: string) => void,
   signal?: AbortSignal | null,
 ): void {
-  const incomingTokens = chunk.usageMetadata?.promptTokenCount;
-  if (typeof incomingTokens === "number" && Number.isFinite(incomingTokens)) {
-    promptTokenCount.value =
-      promptTokenCount.value === undefined
-        ? incomingTokens
-        : Math.max(promptTokenCount.value, incomingTokens);
-  }
+  mergeTokenUsage(tokenUsage, chunk.usageMetadata);
   if (!Array.isArray(chunk.candidates)) return;
 
   for (let i = 0; i < chunk.candidates.length; i++) {
@@ -313,7 +345,7 @@ export async function streamGeminiGenerateContent(
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const encoder = new TextEncoder();
   const candidates: MergedCandidate[] = [];
-  const promptTokenCount: { value?: number } = {};
+  const tokenUsage: GeminiUsageMetadata = {};
 
   let totalBytes = 0;
   let frameBytes = 0;
@@ -345,7 +377,7 @@ export async function streamGeminiGenerateContent(
     }
     mergeGeminiChunk(
       candidates,
-      promptTokenCount,
+      tokenUsage,
       chunk as GeminiGenerateResponse,
       options.onTextDelta,
       signal,
@@ -512,10 +544,11 @@ export async function streamGeminiGenerateContent(
     reader.releaseLock();
   }
 
+  const hasUsage =
+    tokenUsage.promptTokenCount !== undefined ||
+    tokenUsage.candidatesTokenCount !== undefined;
   return {
     ...(candidates.length ? { candidates } : {}),
-    ...(promptTokenCount.value !== undefined
-      ? { usageMetadata: { promptTokenCount: promptTokenCount.value } }
-      : {}),
+    ...(hasUsage ? { usageMetadata: tokenUsage } : {}),
   };
 }

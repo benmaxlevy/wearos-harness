@@ -1,4 +1,5 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { Miniflare } from "miniflare";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { app } from "../../src/index";
 import {
@@ -328,7 +329,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0019 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0020 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -352,6 +353,7 @@ it("applies migrations 0001 through 0019 in order with expected tables, indexes,
     "0017_push_outbox.sql",
     "0018_notification_targets.sql",
     "0019_capture_stop.sql",
+    "0020_output_tokens.sql",
   ]);
 
   const tableRows = await db
@@ -391,6 +393,7 @@ it("applies migrations 0001 through 0019 in order with expected tables, indexes,
   for (const table of ["capture_state", "conversation_turns"]) {
     const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string; type: string; notnull: number }>();
     expect(columns.results).toContainEqual(expect.objectContaining({ name: "prompt_tokens", type: "INTEGER", notnull: 0 }));
+    expect(columns.results).toContainEqual(expect.objectContaining({ name: "output_tokens", type: "INTEGER", notnull: 0 }));
   }
   const captureStopColumns = await db.prepare("PRAGMA table_info(capture_state)").all<{ name: string; type: string; notnull: number }>();
   expect(captureStopColumns.results).toEqual(expect.arrayContaining([
@@ -963,4 +966,101 @@ it("claims direct and approved invocations atomically across concurrent Worker c
   expect(stored?.status).toBe("claimed");
   expect(stored?.local_approved).toBe(1);
   expect(stored?.approval_id).toBeNull();
+});
+
+it("migration 0020_output_tokens adds nullable output_tokens while preserving existing prompt_tokens", async () => {
+  const mf = new Miniflare({
+    workers: [
+      {
+        config: {
+          name: "d1-migration-0020-test",
+          compatibilityDate: "2025-01-01",
+          manifest: {
+            mainModule: "index.js",
+            modules: {
+              "index.js": {
+                type: "esm",
+                contents: "export default { fetch() { return new Response('ok'); } }",
+              },
+            },
+          },
+          env: {
+            DB: { type: "d1", id: `migration-0020-${crypto.randomUUID()}` },
+          },
+        },
+      },
+    ],
+  });
+  try {
+    const legacyDb = (await mf.getD1Database("DB")) as unknown as D1Database;
+    const files = readdirSync(MIGRATIONS_DIR).filter((name) => name.endsWith(".sql")).sort();
+    const runSqlFile = async (fileName: string) => {
+      const statements = readFileSync(new URL(fileName, MIGRATIONS_DIR), "utf8")
+        .replace(/(CREATE TRIGGER[\s\S]*?BEGIN[\s\S]*?);([\s\S]*?END);/gi, "$1__TRIGGER_SEMICOLON__$2;")
+        .split(";")
+        .map((s) => s.replaceAll("__TRIGGER_SEMICOLON__", ";").trim())
+        .filter(Boolean);
+      if (statements.length) {
+        await legacyDb.batch(statements.map((s) => legacyDb.prepare(s)));
+      }
+    };
+    for (const file of files.filter((f) => f < "0020_")) {
+      await runSqlFile(file);
+    }
+
+    const nowIso = "2026-12-26T00:00:00.000Z";
+    await legacyDb.batch([
+      legacyDb
+        .prepare("INSERT INTO users (user_id, google_sub, created_at, updated_at) VALUES ('mig-u', 'mig-sub', ?, ?)")
+        .bind(nowIso, nowIso),
+      legacyDb
+        .prepare("INSERT INTO conversations (conversation_id, user_id, title, created_at, updated_at) VALUES ('mig-c', 'mig-u', 'Old thread', ?, ?)")
+        .bind(nowIso, nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO capture_state (user_id, client_capture_id, capture_id, fingerprint, prompt_tokens, created_at, expires_at) VALUES ('mig-u', 'cap-pos', 'id-1', 'fp1', 42, ?, '2027-01-01T00:00:00.000Z')",
+        )
+        .bind(nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO capture_state (user_id, client_capture_id, capture_id, fingerprint, prompt_tokens, created_at, expires_at) VALUES ('mig-u', 'cap-zero', 'id-2', 'fp2', 0, ?, '2027-01-01T00:00:00.000Z')",
+        )
+        .bind(nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO capture_state (user_id, client_capture_id, capture_id, fingerprint, prompt_tokens, created_at, expires_at) VALUES ('mig-u', 'cap-null', 'id-3', 'fp3', NULL, ?, '2027-01-01T00:00:00.000Z')",
+        )
+        .bind(nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO conversation_turns (user_id, client_capture_id, conversation_id, question, answer, created_at, actions_json, prompt_tokens) VALUES ('mig-u', 'cap-pos', 'mig-c', 'q1', 'a1', ?, '[]', 42)",
+        )
+        .bind(nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO conversation_turns (user_id, client_capture_id, conversation_id, question, answer, created_at, actions_json, prompt_tokens) VALUES ('mig-u', 'cap-zero', 'mig-c', 'q2', 'a2', ?, '[]', 0)",
+        )
+        .bind(nowIso),
+      legacyDb
+        .prepare(
+          "INSERT INTO conversation_turns (user_id, client_capture_id, conversation_id, question, answer, created_at, actions_json, prompt_tokens) VALUES ('mig-u', 'cap-null', 'mig-c', 'q3', 'a3', ?, '[]', NULL)",
+        )
+        .bind(nowIso),
+    ]);
+
+    await runSqlFile("0020_output_tokens.sql");
+
+    for (const table of ["capture_state", "conversation_turns"] as const) {
+      const rows = await legacyDb
+        .prepare(`SELECT client_capture_id, prompt_tokens, output_tokens FROM ${table} WHERE user_id = 'mig-u' ORDER BY client_capture_id`)
+        .all<{ client_capture_id: string; prompt_tokens: number | null; output_tokens: number | null }>();
+      expect(rows.results).toEqual([
+        { client_capture_id: "cap-null", prompt_tokens: null, output_tokens: null },
+        { client_capture_id: "cap-pos", prompt_tokens: 42, output_tokens: null },
+        { client_capture_id: "cap-zero", prompt_tokens: 0, output_tokens: null },
+      ]);
+    }
+  } finally {
+    await mf.dispose();
+  }
 });

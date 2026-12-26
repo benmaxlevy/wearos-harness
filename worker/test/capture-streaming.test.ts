@@ -457,6 +457,7 @@ describe("idempotent replay", () => {
                             response_json: JSON.stringify(savedErrorPayload),
                             response_status: 429,
                             prompt_tokens: null,
+                            output_tokens: null,
                             in_flight_until: null,
                             lease_token: null,
                             created_at: new Date().toISOString(),

@@ -7,7 +7,7 @@ import type {
 } from '../types/assistant-memory-import';
 import type { Env } from '../types/env';
 import type { GeminiSchema } from '../types/gemini';
-import { checkedFetch, UpstreamError } from '../utils/http';
+import { checkedFetch, normalizeGeminiUsageMetadata, UpstreamError } from '../utils/http';
 import {
   MAX_IMPORT_CANDIDATE_LENGTH,
   MAX_IMPORT_CANDIDATES,
@@ -159,17 +159,14 @@ export function parseExtractionPayload(
     };
   });
 
-  const rawPromptTokenCount = typedBody.usageMetadata?.promptTokenCount;
-  const promptTokenCount =
-    typeof rawPromptTokenCount === 'number' &&
-    Number.isSafeInteger(rawPromptTokenCount) &&
-    rawPromptTokenCount >= 0
-      ? rawPromptTokenCount
-      : undefined;
+  const usage = normalizeGeminiUsageMetadata(typedBody.usageMetadata);
 
   return {
     candidates,
-    ...(promptTokenCount !== undefined ? { promptTokenCount } : {}),
+    ...(usage?.promptTokenCount !== undefined ? { promptTokenCount: usage.promptTokenCount } : {}),
+    ...(usage?.candidatesTokenCount !== undefined
+      ? { candidatesTokenCount: usage.candidatesTokenCount }
+      : {}),
   };
 }
 

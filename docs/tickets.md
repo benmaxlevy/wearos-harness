@@ -1944,3 +1944,49 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 - Keep the same safe column width and line breaks in both modes. Wrap long URLs and unbroken strings within the column. Use vertical scrolling only. Allow enough space at both ends for every line, including the first and last, to be read in full in the clear center. Preserve the nearest visible answer line at its screen Y coordinate through both transitions, including at scroll boundaries.
 - For overflowing answers, keep the indicator visible in both modes. Center the curved track at 3 o’clock just inside the right bezel. Keep the track fixed to the screen and clear of the text. Move the thumb along the arc in proportion to the current vertical scroll position, reaching each endpoint at the corresponding scroll limit.
 - **Acceptance:** Compare the coffee answer against all three frames on a 240 dp round display. Repeat at 192 dp with 1.4× font scale. Exercise touch, fling and rotary scrolling on long links, mixed results and reopened threads. Verify no horizontal scrolling, no text under the indicator, unchanged wrapping and at most one physical pixel of anchor drift after accounting for user movement. Check both scroll limits, interrupted fades, tap restoration and short answers without overflow. Run the Wear unit tests and `AnswerReadingScreenTest` and record emulator and hardware results separately.
+
+## Token tracking
+
+### `WKR-074` — Record Gemini input and output tokens per turn
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-033`, `WKR-073`
+- **Files:** `worker/migrations/0020_output_tokens.sql`, `worker/src/{agent,capture-routes,db,history}.ts`, `worker/src/utils/http.ts`, `worker/src/assistant-memory/{extract,background}.ts`, associated types and Worker tests.
+- Add nullable integer `output_tokens` to `capture_state` and `conversation_turns`. Keep existing `prompt_tokens` values and leave historical output unknown. Update migration fixtures and apply the additive migration before deploying the Worker.
+- Carry Gemini `usageMetadata.promptTokenCount` and `candidatesTokenCount` through both response paths. Validate each independently as a nonnegative safe integer, including zero. For streaming, retain the maximum valid cumulative value per field across chunks of one response. Count each fresh response once across tool rounds and approval continuations. Exclude replayed responses and keep missing fields null until measured.
+- Atomically add available counts to the user’s capture and copy both into the saved turn in each history insert path. Preserve stop, lease and replay safeguards. Extend background extraction checkpoints and the guarded D1 batch to add both counts once to the capture and saved turn. Handle old checkpoints, pruned captures and deleted conversations. Keep standalone imports outside conversation totals.
+- **Acceptance:** Verify migration from existing data, split and repeated streaming metadata, missing or invalid fields, explicit zeros, multi-call captures, approval retries and stopped turns. Confirm that background retries, stale claims and replay do not double count or restore deleted history. Run Worker typecheck and tests.
+
+### `WKR-075` — Conversation and daily usage APIs
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-074`
+- **Files:** `worker/src/{history,history-routes,index}.ts`, `worker/src/types/history.ts`, usage query helpers and Worker tests.
+- Extend `GET /v1/conversations` and `GET /v1/conversations/:conversation_id` with flat summary fields on each conversation. Include nullable `input_tokens` and `output_tokens` on detail turns. Map input from `prompt_tokens`. Preserve existing history fields, ordering and recent cursor format.
+- Use one summary contract for conversations, periods and buckets. Return `input_tokens`, `output_tokens`, `total_tokens`, `turn_count`, `input_turn_count` and `output_turn_count`. Sum known values per field, return null for a wholly unknown field and count measured zeros as known. Total is the sum of available counts, null if both are unknown. Count all saved turns in `turn_count`.
+- Support `sort=recent|tokens` on the list, defaulting to recent. Aggregate only the requested page for recent sorting. For token sorting, rank all eligible conversations by total descending, nulls last, then updated time and conversation ID descending. Use a validated sort-specific cursor and preserve the existing limit and next-page contract.
+- Add authenticated `GET /v1/usage` with inclusive local dates `start` and `end` (YYYY-MM-DD), IANA `time_zone` (default UTC) and `group_by=day|week` (default day). Validate inputs and cap ranges at 366 days. Return the effective filters, a `summary` and chronological `buckets` with inclusive start and end dates and the same summary fields. Use turn creation time, Monday-start weeks clipped to the requested range and local midnight boundaries across daylight saving changes. Include empty buckets with zero turns and null counts.
+- Accept an optional `bucket_start` matching a returned bucket to include paginated contributing `conversations` and `next_cursor`. Scope their summaries to that bucket and order by token total with stable tie breaks. Apply the same user and live-conversation predicates to every query. Share aggregation logic with the dashboard and avoid per-conversation queries.
+- **Acceptance:** Check user isolation, deleted history, legacy nulls, zeros, mixed coverage, empty ranges, invalid filters and cursors, pagination ties, local midnight, daylight saving changes and partial weeks. Verify that bucket totals reconcile with contributing turns and that list and detail totals agree after background updates. Run Worker typecheck and tests.
+
+### `WKR-076` — Conversation history and per-turn token charts
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-075`
+- **Files:** `worker/src/setup.ts`, `worker/src/ui/historyView.ts`, shared dashboard styles and relevant Worker tests.
+- **Design references:** [History](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-249), [Transcript](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=90-154), [Tokens](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-310).
+- Show input and output counts and a compact stacked bar on each history row. Scale bars against the largest reported total on the page. Keep recent activity as the default order and support sorting by total tokens across pages. Preserve the selected order during pagination.
+- Open the full transcript by default. Show counts beside each turn and keep existing actions, sources, stopped states and deletion controls. Add a Transcript / Tokens switch and conversation totals. In Tokens, show one chronological bar per turn. Selecting a bar or row opens Transcript, scrolls to that turn and highlights it. Use a stable turn identifier so identical timestamps and repeated questions resolve correctly.
+- Use blue for input and orange for output. Provide All, Input and Output views, exact values on hover, tap and keyboard focus, and readable labels independent of color. Show missing counts as a dash, distinguish zero and indicate partial coverage in the details. Share chart rendering with Usage.
+- **Acceptance:** Exercise pagination, sorting, both tabs, turn navigation and browser Back with keyboard and touch. Verify counts against the API for mixed legacy and new turns, zero usage and long threads. Check narrow screens, horizontal chart scrolling, escaped content and existing history behavior. Run Worker typecheck and tests.
+
+### `WKR-077` — Dashboard usage by date
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-075`
+- **Files:** `worker/src/setup.ts`, `worker/src/ui/layout.ts`, dashboard usage view, shared chart styles and relevant Worker tests. Coordinate shared files with `WKR-076`.
+- **Design reference:** [Daily usage](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-154).
+- Add Usage to dashboard navigation. Show input, output and combined totals for the selected period. Offer 7, 30 and 90 days and a custom range. Use the viewer’s time zone for date boundaries. Show daily stacked bars and support weekly grouping for longer periods.
+- Match History’s blue input and orange output colors, All / Input / Output controls, accessible value labels and missing-data treatment. Keep exact counts available on hover, tap and keyboard focus. Support horizontal scrolling on narrow screens.
+- Selecting a bar lists contributing conversations for that bucket with their counts for the same interval. Open the selected conversation in Transcript and preserve the date range, grouping and selected bucket on return. Support every conversation and filter shown in the prototype.
+- **Acceptance:** Compare summaries, bars and conversation breakdowns with the API across time zones, daylight saving changes and partial weeks. Verify empty ranges, invalid dates, missing counts, deletion and account isolation. Exercise filters, drill-down and return navigation on desktop and mobile. Run Worker typecheck and tests.

@@ -90,10 +90,12 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
     statements.push(db.prepare(
       `INSERT OR IGNORE INTO conversation_turns(
          user_id, client_capture_id, conversation_id, question, answer, created_at,
-         actions_json, search_used, search_source_count, fingerprint, response_json, prompt_tokens
+         actions_json, search_used, search_source_count, fingerprint, response_json,
+         prompt_tokens, output_tokens
        )
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
+         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?),
+         (SELECT output_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
        WHERE EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ? AND deleted_at IS NULL)
          AND ${leaseGuardSql}
          AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id = ? AND client_capture_id = ?)`,
@@ -102,7 +104,7 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
       input.createdAt, JSON.stringify(input.actions),
       input.searchUsed === undefined ? null : Number(input.searchUsed),
       input.searchSourceCount ?? null, input.fingerprint ?? null, input.responseJson ?? null,
-      input.userId, input.clientCaptureId, id, input.userId,
+      input.userId, input.clientCaptureId, input.userId, input.clientCaptureId, id, input.userId,
       ...leaseGuardBinds,
       input.userId, input.clientCaptureId,
     ));
@@ -110,17 +112,19 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
     statements.push(db.prepare(
       `INSERT OR IGNORE INTO conversation_turns(
          user_id, client_capture_id, conversation_id, question, answer, created_at,
-         actions_json, search_used, search_source_count, fingerprint, response_json, prompt_tokens
+         actions_json, search_used, search_source_count, fingerprint, response_json,
+         prompt_tokens, output_tokens
        )
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
+         (SELECT prompt_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?),
+         (SELECT output_tokens FROM capture_state WHERE user_id = ? AND client_capture_id = ?)
        WHERE EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ? AND deleted_at IS NULL)`,
     ).bind(
       input.userId, input.clientCaptureId, id, input.question, input.answer ?? null,
       input.createdAt, JSON.stringify(input.actions),
       input.searchUsed === undefined ? null : Number(input.searchUsed),
       input.searchSourceCount ?? null, input.fingerprint ?? null, input.responseJson ?? null,
-      input.userId, input.clientCaptureId, id, input.userId,
+      input.userId, input.clientCaptureId, input.userId, input.clientCaptureId, id, input.userId,
     ));
   }
   statements.push(db.prepare(`UPDATE conversations SET updated_at=MAX(updated_at,?) WHERE conversation_id=? AND user_id=? AND deleted_at IS NULL AND EXISTS(SELECT 1 FROM conversation_turns WHERE user_id=? AND client_capture_id=? AND conversation_id=?)`).bind(input.createdAt,id,input.userId,input.userId,input.clientCaptureId,id));

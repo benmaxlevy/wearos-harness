@@ -9,9 +9,13 @@ import type { Env } from '../src/types/env';
 
 function makeResponseBody(
   payload: unknown,
-  options: { finishReason?: string | null; promptTokenCount?: unknown } = {},
+  options: {
+    finishReason?: string | null;
+    promptTokenCount?: unknown;
+    candidatesTokenCount?: unknown;
+  } = {},
 ): string {
-  const { finishReason = 'STOP', promptTokenCount } = options;
+  const { finishReason = 'STOP', promptTokenCount, candidatesTokenCount } = options;
   const candidate: Record<string, unknown> = {
     content: { parts: [{ text: typeof payload === 'string' ? payload : JSON.stringify(payload) }] },
   };
@@ -19,8 +23,11 @@ function makeResponseBody(
     candidate.finishReason = finishReason;
   }
   const body: Record<string, unknown> = { candidates: [candidate] };
-  if (promptTokenCount !== undefined) {
-    body.usageMetadata = { promptTokenCount };
+  const usageMetadata: Record<string, unknown> = {};
+  if (promptTokenCount !== undefined) usageMetadata.promptTokenCount = promptTokenCount;
+  if (candidatesTokenCount !== undefined) usageMetadata.candidatesTokenCount = candidatesTokenCount;
+  if (Object.keys(usageMetadata).length > 0) {
+    body.usageMetadata = usageMetadata;
   }
   return JSON.stringify(body);
 }
@@ -182,21 +189,35 @@ describe('structured memory extraction helper', () => {
     }
   });
 
-  it('parses only valid non-negative safe integer promptTokenCount values', () => {
+  it('parses only valid non-negative safe integer promptTokenCount and candidatesTokenCount values independently', () => {
     const payload = { candidates: [] };
-    expect(parseExtractionPayload(makeResponseBody(payload, { promptTokenCount: 0 }))).toEqual({
+    expect(
+      parseExtractionPayload(makeResponseBody(payload, { promptTokenCount: 0, candidatesTokenCount: 0 })),
+    ).toEqual({
       candidates: [],
       promptTokenCount: 0,
+      candidatesTokenCount: 0,
     });
-    expect(parseExtractionPayload(makeResponseBody(payload, { promptTokenCount: 42 }))).toEqual({
+    expect(
+      parseExtractionPayload(makeResponseBody(payload, { promptTokenCount: 42, candidatesTokenCount: 19 })),
+    ).toEqual({
       candidates: [],
       promptTokenCount: 42,
+      candidatesTokenCount: 19,
     });
 
     for (const bad of [-1, 1.5, '42', null, Number.MAX_SAFE_INTEGER + 1, undefined]) {
-      const parsed = parseExtractionPayload(makeResponseBody(payload, { promptTokenCount: bad }));
-      expect(parsed).toEqual({ candidates: [] });
-      expect('promptTokenCount' in parsed).toBe(false);
+      const parsedBadPrompt = parseExtractionPayload(
+        makeResponseBody(payload, { promptTokenCount: bad, candidatesTokenCount: 7 }),
+      );
+      expect(parsedBadPrompt).toEqual({ candidates: [], candidatesTokenCount: 7 });
+      expect('promptTokenCount' in parsedBadPrompt).toBe(false);
+
+      const parsedBadOutput = parseExtractionPayload(
+        makeResponseBody(payload, { promptTokenCount: 11, candidatesTokenCount: bad }),
+      );
+      expect(parsedBadOutput).toEqual({ candidates: [], promptTokenCount: 11 });
+      expect('candidatesTokenCount' in parsedBadOutput).toBe(false);
     }
   });
 
@@ -207,7 +228,7 @@ describe('structured memory extraction helper', () => {
         new Response(
           makeResponseBody(
             { candidates: [{ content: 'lives in Portland', core: false }] },
-            { promptTokenCount: 88 },
+            { promptTokenCount: 88, candidatesTokenCount: 21 },
           ),
         ),
     );
@@ -227,6 +248,7 @@ describe('structured memory extraction helper', () => {
     expect(result).toEqual({
       candidates: [{ content: 'lives in Portland', core: false }],
       promptTokenCount: 88,
+      candidatesTokenCount: 21,
     });
     expect(timeoutSpy).toHaveBeenCalledWith(12000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
