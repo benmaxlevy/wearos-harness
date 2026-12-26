@@ -9,6 +9,7 @@ import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -156,6 +157,15 @@ sealed interface CaptureApiOutcome {
     ) : CaptureApiOutcome
 
     data class RetryableError(val message: String) : CaptureApiOutcome
+}
+
+sealed interface CaptureStreamEventDto {
+    data class Stage(val stage: String, val label: String) : CaptureStreamEventDto
+    data class Transcript(val text: String) : CaptureStreamEventDto
+    data class AnswerDelta(val text: String) : CaptureStreamEventDto
+    data class Result(val outcome: CaptureApiOutcome) : CaptureStreamEventDto
+    data class ApprovalRequired(val outcome: CaptureApiOutcome) : CaptureStreamEventDto
+    data class Error(val status: Int, val outcome: CaptureApiOutcome) : CaptureStreamEventDto
 }
 
 /**
@@ -359,6 +369,7 @@ class WorkerApiClient(
             clientCaptureId = clientCaptureId,
             approvalDecision = approvalDecision,
             previousClientCaptureId = previousClientCaptureId,
+            acceptHeader = ACCEPT_JSON,
         )
     }
 
@@ -381,10 +392,61 @@ class WorkerApiClient(
             clientCaptureId = clientCaptureId,
             approvalDecision = approvalDecision,
             previousClientCaptureId = previousClientCaptureId,
+            acceptHeader = ACCEPT_JSON,
         )
     }
 
-    private suspend fun executeCaptureUpload(
+    suspend fun uploadCaptureStreaming(
+        deviceToken: String,
+        audioFile: File,
+        mimeType: String,
+        recordedAtIso: String,
+        timezone: String,
+        clientCaptureId: String,
+        approvalDecision: ApprovalDecisionHeader? = null,
+        previousClientCaptureId: String? = null,
+        onEvent: (CaptureStreamEventDto) -> Unit = {},
+    ): CaptureApiOutcome {
+        val fileBody = audioFile.asRequestBody(mimeType.toMediaType())
+        return executeCaptureUpload(
+            deviceToken = deviceToken,
+            audioPartBody = fileBody,
+            recordedAtIso = recordedAtIso,
+            timezone = timezone,
+            clientCaptureId = clientCaptureId,
+            approvalDecision = approvalDecision,
+            previousClientCaptureId = previousClientCaptureId,
+            acceptHeader = ACCEPT_EVENT_STREAM,
+            onStreamEvent = onEvent,
+        )
+    }
+
+    suspend fun uploadCaptureStreaming(
+        deviceToken: String,
+        audioBytes: ByteArray,
+        mimeType: String,
+        recordedAtIso: String,
+        timezone: String,
+        clientCaptureId: String,
+        approvalDecision: ApprovalDecisionHeader? = null,
+        previousClientCaptureId: String? = null,
+        onEvent: (CaptureStreamEventDto) -> Unit = {},
+    ): CaptureApiOutcome {
+        val byteBody = audioBytes.toRequestBody(mimeType.toMediaType())
+        return executeCaptureUpload(
+            deviceToken = deviceToken,
+            audioPartBody = byteBody,
+            recordedAtIso = recordedAtIso,
+            timezone = timezone,
+            clientCaptureId = clientCaptureId,
+            approvalDecision = approvalDecision,
+            previousClientCaptureId = previousClientCaptureId,
+            acceptHeader = ACCEPT_EVENT_STREAM,
+            onStreamEvent = onEvent,
+        )
+    }
+
+    private fun buildCaptureRequest(
         deviceToken: String,
         audioPartBody: okhttp3.RequestBody,
         recordedAtIso: String,
@@ -392,7 +454,8 @@ class WorkerApiClient(
         clientCaptureId: String,
         approvalDecision: ApprovalDecisionHeader?,
         previousClientCaptureId: String?,
-    ): CaptureApiOutcome = withContext(Dispatchers.IO) {
+        acceptHeader: String,
+    ): Request {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("audio", "$clientCaptureId.m4a", audioPartBody)
@@ -406,90 +469,237 @@ class WorkerApiClient(
             .url("$normalizedBaseUrl/v1/capture")
             .header("Authorization", "Bearer $deviceToken")
             .header("Idempotency-Key", clientCaptureId)
+            .header("Accept", acceptHeader)
             .post(multipart)
 
         if (approvalDecision != null) {
             builder.header("X-Approval-Id", approvalDecision.id)
             builder.header("X-Approval-Decision", approvalDecision.choice)
         }
+        return builder.build()
+    }
+
+    private suspend fun executeCaptureUpload(
+        deviceToken: String,
+        audioPartBody: okhttp3.RequestBody,
+        recordedAtIso: String,
+        timezone: String,
+        clientCaptureId: String,
+        approvalDecision: ApprovalDecisionHeader?,
+        previousClientCaptureId: String?,
+        acceptHeader: String,
+        onStreamEvent: ((CaptureStreamEventDto) -> Unit)? = null,
+    ): CaptureApiOutcome = withContext(Dispatchers.IO) {
+        val request = buildCaptureRequest(
+            deviceToken = deviceToken,
+            audioPartBody = audioPartBody,
+            recordedAtIso = recordedAtIso,
+            timezone = timezone,
+            clientCaptureId = clientCaptureId,
+            approvalDecision = approvalDecision,
+            previousClientCaptureId = previousClientCaptureId,
+            acceptHeader = acceptHeader,
+        )
 
         try {
-            httpClient.newCall(builder.build()).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val json = parseJsonOrNull(raw)
-                when (response.code) {
-                    200, 201 -> parseCaptureSuccess(json, clientCaptureId)
-                    401 -> CaptureApiOutcome.UnauthorizedDevice
-                    403 -> {
-                        val errorCode = json?.optString("error").nonBlankOr("forbidden")
-                        val summary = json?.optString("display_summary").nonBlankOr("Request blocked")
-                        if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED || errorCode == ERROR_CONNECTION_AUTHORIZATION_REQUIRED) {
-                            CaptureApiOutcome.GoogleAuthRequired(
-                                displaySummary = summary,
-                                setupUrl = setupPageUrl,
-                                connectionId = optionalString(json, "connection_id"),
-                                connectionName = optionalString(json, "connection_name"),
-                                providerName = optionalString(json, "provider"),
-                                partialCapture = parsePartialCapture(json, clientCaptureId),
-                                errorCode = errorCode,
-                            )
-                        } else {
-                            parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
-                        }
-                    }
-                    409 -> {
-                        val errorCode = json?.optString("error").nonBlankOr("conflict")
-                        val summary = json?.optString("display_summary").nonBlankOr("Action could not complete")
-                        if (errorCode == ERROR_APPROVAL_REQUIRED) {
-                            val approval = parseApprovalPrompt(json?.optJSONObject("approval"))
-                            if (approval != null) {
-                                CaptureApiOutcome.ApprovalRequired(
-                                    displaySummary = summary,
-                                    approval = approval,
-                                    partialCaptureId = optionalString(json, "capture_id"),
-                                    partialCapture = parsePartialCapture(json, clientCaptureId),
-                                )
-                            } else {
-                                parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
-                            }
-                        } else {
-                            parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
-                        }
-                    }
-                    400, 404, 413 -> {
-                        val errorCode = json?.optString("error").nonBlankOr("invalid_request")
-                        val summary = json?.optString("display_summary").nonBlankOr("Request failed (${response.code})")
-                        parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
-                    }
-                    410 -> parseCapturePermanentError(
-                        json,
-                        json?.optString("error").nonBlankOr("legacy_integration_removed"),
-                        json?.optString("display_summary").nonBlankOr("Integration removed"),
-                        clientCaptureId,
-                    )
-                    else -> {
-                        val errorCode = optionalString(json, "error")
-                        val partial = parsePartialCapture(json, clientCaptureId)
-                        if (errorCode in PERMANENT_CAPTURE_ERRORS || (partial != null && optionalString(json, "outcome") in setOf("partial", "failed", "unknown"))) {
-                            parseCapturePermanentError(
-                                json,
-                                errorCode ?: "capture_failed",
-                                json?.optString("display_summary").nonBlankOr("Capture failed"),
-                                clientCaptureId,
-                            )
-                        } else {
-                            CaptureApiOutcome.RetryableError(
-                                json?.optString("display_summary").nonBlankOr(
-                                    if (response.code == 429) "Rate limit reached" else "Server error (${response.code})",
-                                ),
-                            )
-                        }
-                    }
+            httpClient.newCall(request).execute().use { response ->
+                if (onStreamEvent != null && response.isSuccessful && isEventStream(response.header("Content-Type"))) {
+                    val source = response.body?.source()
+                        ?: return@withContext CaptureApiOutcome.RetryableError("Stream ended before completion")
+                    parseSseCaptureStream(source, clientCaptureId, onStreamEvent)
+                } else {
+                    val raw = response.body?.string().orEmpty()
+                    mapCaptureJsonOutcome(response.code, parseJsonOrNull(raw), clientCaptureId)
                 }
             }
         } catch (e: IOException) {
             CaptureApiOutcome.RetryableError(e.message ?: "Network error")
         }
+    }
+
+    private fun parseSseCaptureStream(
+        source: BufferedSource,
+        clientCaptureId: String,
+        onEvent: (CaptureStreamEventDto) -> Unit,
+    ): CaptureApiOutcome {
+        var currentEvent: String? = null
+        val dataLines = mutableListOf<String>()
+
+        while (true) {
+            val line = source.readUtf8Line()
+                ?: return CaptureApiOutcome.RetryableError("Stream ended before completion")
+            if (line.isEmpty()) {
+                if (dataLines.isNotEmpty()) {
+                    val payload = dataLines.joinToString("\n")
+                    val eventName = currentEvent
+                    currentEvent = null
+                    dataLines.clear()
+                    val terminal = dispatchSseFrame(eventName, payload, clientCaptureId, onEvent)
+                    if (terminal != null) return terminal
+                } else {
+                    currentEvent = null
+                }
+                continue
+            }
+            if (line.startsWith(':')) continue
+            val colon = line.indexOf(':')
+            val field = if (colon == -1) line else line.substring(0, colon)
+            val value = if (colon == -1) "" else line.substring(colon + 1).removePrefix(" ")
+            when (field) {
+                "event" -> currentEvent = value
+                "data" -> dataLines.add(value)
+            }
+        }
+    }
+
+    private fun dispatchSseFrame(
+        eventName: String?,
+        payload: String,
+        clientCaptureId: String,
+        onEvent: (CaptureStreamEventDto) -> Unit,
+    ): CaptureApiOutcome? = when (eventName) {
+        "stage" -> {
+            val json = parseJsonOrNull(payload) ?: return null
+            val stage = strictString(json, "stage")?.takeIf { it.isNotBlank() } ?: return null
+            val label = strictString(json, "label") ?: return null
+            onEvent(CaptureStreamEventDto.Stage(stage = stage, label = label))
+            null
+        }
+        "transcript" -> {
+            val json = parseJsonOrNull(payload) ?: return null
+            val text = strictString(json, "text")?.takeIf { it.isNotBlank() } ?: return null
+            onEvent(CaptureStreamEventDto.Transcript(text = text))
+            null
+        }
+        "answer_delta" -> {
+            val json = parseJsonOrNull(payload) ?: return null
+            val text = strictString(json, "text")?.takeIf { it.isNotEmpty() } ?: return null
+            onEvent(CaptureStreamEventDto.AnswerDelta(text = text))
+            null
+        }
+        "result" -> {
+            val json = parseJsonOrNull(payload)
+                ?: return CaptureApiOutcome.RetryableError("Malformed capture stream response")
+            val outcome = mapCaptureJsonOutcome(200, json, clientCaptureId)
+            onEvent(CaptureStreamEventDto.Result(outcome))
+            outcome
+        }
+        "approval_required" -> {
+            val json = parseJsonOrNull(payload)
+                ?: return CaptureApiOutcome.RetryableError("Malformed capture stream response")
+            val outcome = mapCaptureJsonOutcome(409, json, clientCaptureId)
+            onEvent(CaptureStreamEventDto.ApprovalRequired(outcome))
+            outcome
+        }
+        "error" -> {
+            val json = parseJsonOrNull(payload)
+                ?: return CaptureApiOutcome.RetryableError("Malformed capture stream response")
+            val status = strictInt(json, "status")?.takeIf { it in 400..599 }
+                ?: return CaptureApiOutcome.RetryableError("Malformed capture stream error")
+            val hasBody = json.has("body") && !json.isNull("body")
+            val bodyJson = if (hasBody) {
+                json.optJSONObject("body")
+                    ?: return CaptureApiOutcome.RetryableError("Malformed capture stream error")
+            } else {
+                null
+            }
+            val outcome = mapCaptureJsonOutcome(status, bodyJson, clientCaptureId)
+            onEvent(CaptureStreamEventDto.Error(status = status, outcome = outcome))
+            outcome
+        }
+        else -> null
+    }
+
+    private fun mapCaptureJsonOutcome(
+        statusCode: Int,
+        json: JSONObject?,
+        clientCaptureId: String,
+    ): CaptureApiOutcome = when (statusCode) {
+        200, 201 -> parseCaptureSuccess(json, clientCaptureId)
+        401 -> CaptureApiOutcome.UnauthorizedDevice
+        403 -> {
+            val errorCode = json?.optString("error").nonBlankOr("forbidden")
+            val summary = json?.optString("display_summary").nonBlankOr("Request blocked")
+            if (errorCode == ERROR_GOOGLE_AUTHORIZATION_REQUIRED || errorCode == ERROR_CONNECTION_AUTHORIZATION_REQUIRED) {
+                CaptureApiOutcome.GoogleAuthRequired(
+                    displaySummary = summary,
+                    setupUrl = setupPageUrl,
+                    connectionId = optionalString(json, "connection_id"),
+                    connectionName = optionalString(json, "connection_name"),
+                    providerName = optionalString(json, "provider"),
+                    partialCapture = parsePartialCapture(json, clientCaptureId),
+                    errorCode = errorCode,
+                )
+            } else {
+                parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
+            }
+        }
+        409 -> {
+            val errorCode = json?.optString("error").nonBlankOr("conflict")
+            val summary = json?.optString("display_summary").nonBlankOr("Action could not complete")
+            when (errorCode) {
+                ERROR_CAPTURE_IN_PROGRESS -> CaptureApiOutcome.RetryableError(
+                    optionalString(json, "display_summary").nonBlankOr("Still working..."),
+                )
+                ERROR_APPROVAL_REQUIRED -> {
+                    val approval = parseApprovalPrompt(json?.optJSONObject("approval"))
+                    if (approval != null) {
+                        CaptureApiOutcome.ApprovalRequired(
+                            displaySummary = summary,
+                            approval = approval,
+                            partialCaptureId = optionalString(json, "capture_id"),
+                            partialCapture = parsePartialCapture(json, clientCaptureId),
+                        )
+                    } else {
+                        parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
+                    }
+                }
+                else -> parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
+            }
+        }
+        400, 404, 413 -> {
+            val errorCode = json?.optString("error").nonBlankOr("invalid_request")
+            val summary = json?.optString("display_summary").nonBlankOr("Request failed ($statusCode)")
+            parseCapturePermanentError(json, errorCode, summary, clientCaptureId)
+        }
+        410 -> parseCapturePermanentError(
+            json,
+            json?.optString("error").nonBlankOr("legacy_integration_removed"),
+            json?.optString("display_summary").nonBlankOr("Integration removed"),
+            clientCaptureId,
+        )
+        else -> {
+            val errorCode = optionalString(json, "error")
+            val partial = parsePartialCapture(json, clientCaptureId)
+            if (errorCode in PERMANENT_CAPTURE_ERRORS || (partial != null && optionalString(json, "outcome") in setOf("partial", "failed", "unknown"))) {
+                parseCapturePermanentError(
+                    json,
+                    errorCode ?: "capture_failed",
+                    json?.optString("display_summary").nonBlankOr("Capture failed"),
+                    clientCaptureId,
+                )
+            } else {
+                CaptureApiOutcome.RetryableError(
+                    json?.optString("display_summary").nonBlankOr(
+                        if (statusCode == 429) "Rate limit reached" else "Server error ($statusCode)",
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun isEventStream(contentType: String?): Boolean {
+        val mediaType = contentType?.substringBefore(';')?.trim() ?: return false
+        return mediaType.equals("text/event-stream", ignoreCase = true)
+    }
+
+    private fun strictString(json: JSONObject, key: String): String? =
+        if (!json.has(key)) null else json.opt(key) as? String
+
+    private fun strictInt(json: JSONObject, key: String): Int? = when (val value = if (json.has(key)) json.opt(key) else null) {
+        is Int -> value
+        is Long -> value.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
+        else -> null
     }
 
     private fun parsePairingStartSuccess(json: JSONObject?): PairingStartResult {
@@ -698,6 +908,9 @@ class WorkerApiClient(
         const val ERROR_GOOGLE_AUTHORIZATION_REQUIRED = "google_authorization_required"
         const val ERROR_CONNECTION_AUTHORIZATION_REQUIRED = "connection_authorization_required"
         const val ERROR_APPROVAL_REQUIRED = "approval_required"
+        const val ERROR_CAPTURE_IN_PROGRESS = "capture_in_progress"
+        private const val ACCEPT_JSON = "application/json"
+        private const val ACCEPT_EVENT_STREAM = "text/event-stream"
         private val PERMANENT_CAPTURE_ERRORS = setOf(
             "stale_capture", "write_outcome_unknown", "approval_invalidated", "approval_denied",
             "approval_unavailable", "legacy_integration_removed", "tool_denied",
