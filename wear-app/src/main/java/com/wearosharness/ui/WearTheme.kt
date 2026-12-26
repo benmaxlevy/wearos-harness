@@ -275,13 +275,14 @@ fun WearCircleButton(
     tint: Color = WearPalette.TextPrimary,
     showUnreadDot: Boolean = false,
     overlay: (@Composable BoxScope.() -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
     Box(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
             .background(backgroundColor)
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
