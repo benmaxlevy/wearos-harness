@@ -1,10 +1,11 @@
 import type { CaptureAction } from './types/capture';
 import { primaryD1 } from './db';
 import { prepareOutboxInsert } from './outbox';
-import type { ConversationRow, TurnRow, HistoryTurn, SaveTurn } from './types/history';
+import type { ConversationDetail, ConversationRow, TurnRow, HistoryTurn, SaveTurn } from './types/history';
+import { summarizeTokenUsage } from './usage';
 // Keep the selected columns in sync with the mapper used by both history views.
 const HISTORY_TURN_COLUMNS = `t.client_capture_id,t.question,t.answer,t.created_at,
-  t.actions_json,t.search_used,t.search_source_count,t.response_json`;
+  t.actions_json,t.search_used,t.search_source_count,t.response_json,t.prompt_tokens,t.output_tokens`;
 
 type StoredHistoryTurn = TurnRow & { response_json: string | null };
 
@@ -56,6 +57,8 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
     ...(r.search_used === null ? {} : { search_used: !!r.search_used }),
     ...(r.search_source_count === null ? {} : { search_source_count: r.search_source_count }),
     ...(typeof response.memory_recall_count === "number" && Number.isSafeInteger(response.memory_recall_count) && response.memory_recall_count > 0 ? { memory_recall_count: response.memory_recall_count } : {}),
+    input_tokens: r.prompt_tokens ?? null,
+    output_tokens: r.output_tokens ?? null,
   };
 }
 async function resolve(db:D1Database,userId:string,id:string) { return primaryD1(db).prepare(`SELECT c.conversation_id FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.user_id=? AND c.deleted_at IS NULL`).bind(userId,id,userId).first<{conversation_id:string}>(); }
@@ -172,11 +175,11 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
 export async function listConversations(db: D1Database, userId: string, limit: number, cursor?: {updated_at:string; conversation_id:string}) {
   return (await primaryD1(db).prepare(`SELECT conversation_id,title,updated_at FROM conversations WHERE user_id=? AND deleted_at IS NULL AND (? IS NULL OR updated_at < ? OR (updated_at = ? AND conversation_id < ?)) ORDER BY updated_at DESC, conversation_id DESC LIMIT ?`).bind(userId,cursor?.updated_at ?? null,cursor?.updated_at ?? null,cursor?.updated_at ?? null,cursor?.conversation_id ?? null,limit+1).all<ConversationRow>()).results;
 }
-export async function getConversation(db: D1Database, userId: string, id: string) {
+export async function getConversation(db: D1Database, userId: string, id: string): Promise<ConversationDetail | null> {
   const c = await primaryD1(db).prepare(`SELECT conversation_id,title,updated_at FROM conversations WHERE user_id=? AND conversation_id=? AND deleted_at IS NULL`).bind(userId,id).first<ConversationRow>();
   if (!c) return null;
   const rows = await primaryD1(db).prepare(`SELECT ${HISTORY_TURN_COLUMNS} FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND c.user_id=? AND c.conversation_id=? AND c.deleted_at IS NULL ORDER BY t.created_at,t.client_capture_id`).bind(userId,userId,id).all<StoredHistoryTurn>();
-  return {...c, turns: rows.results.map(historyTurn)};
+  return { ...c, ...summarizeTokenUsage(rows.results), turns: rows.results.map(historyTurn) };
 }
 export async function deleteConversation(db: D1Database, userId: string, id: string, nowIso: string) {
   const result = await db.batch([

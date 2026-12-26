@@ -1959,7 +1959,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WKR-075` — Conversation and daily usage APIs
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-074`
 - **Files:** `worker/src/{history,history-routes,index}.ts`, `worker/src/types/history.ts`, usage query helpers and Worker tests.
 - Extend `GET /v1/conversations` and `GET /v1/conversations/:conversation_id` with flat summary fields on each conversation. Include nullable `input_tokens` and `output_tokens` on detail turns. Map input from `prompt_tokens`. Preserve existing history fields, ordering and recent cursor format.

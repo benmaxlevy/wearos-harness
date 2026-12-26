@@ -471,6 +471,8 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
           created_at: "2026-12-26T04:00:00.000Z",
           actions: [],
           outcome: "stopped",
+          input_tokens: null,
+          output_tokens: null,
         },
       ],
     });
