@@ -1664,3 +1664,153 @@ Notify opted-in watches when automatic background extraction creates at least on
 - Roll out additive schema and compatible Worker/configuration first with push disabled; deploy compatible watch, verify registrations and no-FCM behavior, enable for an opted-in test cohort, monitor backlog/failures and user-visible behavior, then expand gradually. Define stop criteria and owner; disable push and pause/drain consumers safely on rollback while retaining durable jobs and compatible schema, avoiding replayed stale notifications on re-enable. Document how to reconcile or cancel outstanding work according to the implemented policy.
 - **Acceptance:** Mocked end-to-end and regression checks pass, clean and seeded incremental local migrations preserve data, privacy and user isolation checks pass, and setup, monitoring, rollout and rollback instructions are reproducible. Live FCM, queue/cron and physical-watch results are reported separately and only marked verified after explicit opt-in and actual observation.
 - **Verification:** Full Worker suite passed (42 files / 330 tests) and typecheck passed. Final focused E2E (4/4) verifies paired capture, immediate extraction-to-notify publication, mocked OAuth/FCM HTTP payload, authenticated review/forget and duplicate suppression, no-config cancellation, terminal rollback recovery, and seeded local D1 migration through 0018. Clean Wrangler local D1 migration 0001–0018 passed. Integrated Wear unit suite (92 tests) and debug APK build passed. Live FCM, queue/cron and physical-watch checks are documented separately in [FCM setup](fcm-setup.md).
+
+## Wave 22 — Streaming Capture Responses (Live Stages & Answer Deltas)
+
+Stream live progress stages (Layer 1) and incremental `answer` text deltas (Layer 2) from `POST /v1/capture` over Server-Sent Events (SSE) when the client sends `Accept: text/event-stream`, while keeping `Accept: application/json` unchanged for backward compatibility and background `UploadCaptureWorker` retries. Run the capture directly in the HTTP Worker with `c.executionCtx.waitUntil(...)` for best-effort completion after disconnect (do not place interactive capture behind a Cloudflare Queue or Durable Object).
+
+- **Scope:** Live tool/phase stage events, best-effort `transcript` with the first tool call, live `answer_delta` on eligible final turns, buffered fallback for ambiguous turns, best-effort disconnect completion, SSE-only `409 capture_in_progress`, and Wear OS streaming UI.
+- **Out of scope:** Separate fast pre-transcription STT call, Cloudflare Queue/Durable Object stream bridging, and Token Usage & Latency dashboard (planned for a subsequent wave).
+- **Compatibility:** Existing JSON clients and `UploadCaptureWorker` receive the exact existing atomic JSON contract. All shared Worker types live in `worker/src/types/` using `type` over `interface`. Automated tests use mocks only (zero live provider calls).
+
+#### Capture and recovery flow
+
+```mermaid
+flowchart TD
+    Watch[Foreground watch · SSE] --> Request[POST /v1/capture]
+    Queue[Background retry · JSON] --> Request
+    Request --> Check{Auth and validation}
+    Check -->|Failed| HTTP[HTTP JSON error]
+    Check -->|Passed| State{Capture state}
+    State -->|Saved| Deliver[Return outcome in requested format]
+    State -->|Busy| Busy[Retryable HTTP error · SSE 409 or JSON 502]
+    Busy --> Queue
+    State -->|New or reclaimable| Run[Claim lease and resume journal]
+    Run --> Agent[Run agent · live stages for SSE]
+    Agent --> First{Initial tool call with usable transcript?}
+    First -->|Yes| Early[Show transcript before tool execution]
+    Early --> Gate{Eligible for live final JSON?}
+    First -->|No| Gate
+    Gate -->|Yes| Live[Stream missing transcript and answer deltas]
+    Gate -->|No| Buffer[Buffer SSE text until validation]
+    Live --> Validate{Evaluate complete turn}
+    Buffer --> Validate
+    Validate -->|Tool or correction| Agent
+    Validate -->|Final| Finish[Flush accepted text or discard invalid text]
+    Finish --> Save[Apply persistence rules and release lease]
+    Save --> Deliver
+    Deliver --> Outcome[Result, approval prompt or full error]
+    Agent -.->|Watch disconnects| Wait[Best-effort completion via waitUntil]
+    Wait -.->|Interrupted| Expire[Lease expires if cleanup did not run]
+    Expire -.->|Reclaim on retry| State
+    Wait -.->|Completed| Saved[Replay persisted outcome when available]
+    Watch -.->|EOF before terminal event| Queue
+```
+
+### `WKR-066` — Streaming Capture Contract & Incremental Gemini SSE Parser
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-065`
+- **Files:** `worker/src/types/capture.ts`, `worker/src/types/gemini.ts`, `worker/src/types/env.ts`, `worker/src/utils/streamingJson.ts` (new), `worker/src/utils/http.ts`, `worker/test/streaming-json.test.ts` (new).
+- Define shared SSE contract types in `worker/src/types/capture.ts`: `CaptureStreamStage` (`"analyzing" | "loading_tools" | "running_tool" | "searching_web" | "generating"`), `CaptureStreamEvent` discriminated union (`stage`, `transcript`, `answer_delta`, `result`, `approval_required`, `error`), and SSE framing helper (`formatSseEvent`). Add `capture_in_progress` to `ErrorCode` in `worker/src/types/env.ts` if not already present, and optional `onStreamEvent?: (event: CaptureStreamEvent) => void` on `AgentInput` in `worker/src/types/gemini.ts`.
+- Encode each frame as UTF-8 with the event name in `event:`, a single JSON object in `data:`, and a blank line terminator. The discriminant is the event name. Use these payloads for both live and replayed events.
+
+  | Event | JSON payload |
+  | --- | --- |
+  | `stage` | `{stage: CaptureStreamStage, label: string}` |
+  | `transcript` | `{text: string}` (provisional utterance, at most once per stream, before tool execution when available or from final JSON otherwise) |
+  | `answer_delta` | `{text: string}` (append verbatim, including whitespace) |
+  | `result` | Full successful `CaptureResponse` |
+  | `approval_required` | Existing HTTP 409 approval body with `error`, `display_summary`, `approval` and any partial capture fields |
+  | `error` | `{status: number, body: ...}` with the equivalent HTTP status and full client-facing JSON error body, including any capture fields |
+
+  Example frames (each ends with a blank line):
+
+  ```text
+  event: transcript
+  data: {"text":"What time is lunch?"}
+
+  event: stage
+  data: {"stage":"loading_tools","label":"Loading Calendar..."}
+
+  event: answer_delta
+  data: {"text":"Lunch is "}
+
+  event: error
+  data: {"status":502,"body":{"error":"upstream_error","display_summary":"Upstream error"}}
+
+  ```
+
+- Add a bounded SSE Gemini client helper (e.g., `streamGeminiGenerateContent`) that calls `:streamGenerateContent?alt=sse`, parses SSE frames across arbitrary chunk boundaries (including multi-line `data:` payloads and `[DONE]`/EOF), preserves `UpstreamError` classification for non-2xx/timeout/network failures, merges streamed chunks into the standard `GeminiGenerateResponse` shape (including `usageMetadata.promptTokenCount`, `groundingMetadata`, `finishReason`, and `functionCall`/`toolCall`/`toolResponse` parts), and invokes an optional per-text-delta callback.
+- Implement a pure, bounded incremental JSON string-field extractor (`worker/src/utils/streamingJson.ts`) for the existing final JSON schema (`status`, `transcript`, `display_summary`, `display_subtitle`, `answer`). Produce candidate events for WKR-067 to gate. Produce `transcript` as soon as the `"transcript"` string closes, and emit unescaped `answer_delta` chunks as `"answer"` streams in (handling `\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX`, and UTF-16 surrogate pairs split across chunk boundaries). Stop producing candidates without throwing if keys appear in an unexpected order, if markdown fences/unexpected prose precede JSON, or if the payload is malformed—leaving final validation to `parseModelJson`.
+- **Acceptance:** Unit tests cover chunk splits mid-line, mid-escape, and mid-surrogate pair; unexpected key ordering; malformed JSON; missing `answer`; multi-part `functionCall` turns; `groundingMetadata` merging; and `usageMetadata` capture. `npm run typecheck && npm test` passes with zero live network calls.
+
+### `WKR-067` — Agent Progress Events & Final-Turn Streaming in `runCaptureAgent`
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-066`
+- **Files:** `worker/src/agent.ts`, `worker/test/agent-streaming.test.ts` (new).
+- Emit sanitized Layer 1 `stage` events from `runCaptureAgent` when `input.onStreamEvent` is provided:
+  - `analyzing` (`"Thinking..."`) before initial Gemini turn.
+  - `loading_tools` (`"Loading <connection name>..."` or `"Loading tools..."`) on `load_tools` calls using connection display names from `dynamicCatalog`.
+  - `running_tool` (`"Checking <connection name>..."`, `"Searching Notes..."`, `"Saving note..."`, `"Recalling memories..."`, etc.) before each tool batch/call.
+  - `searching_web` (`"Searching the web..."`) when grounded search activity is detected or a follow-up grounded turn runs.
+  - `generating` (`"Writing answer..."`) when transitioning to `synthesize()` or final generation after tool execution.
+- Never include raw tool arguments, tool outputs, transcripts, memory contents, secrets, or error stack traces in `stage` labels.
+- For the initial live SSE audio turn only, clone Gemini function declarations (including `load_tools`, native tools and exposed MCP tools). Add a required string `transcript` to their parameter schemas, preserving existing required fields. Ask Gemini to put the full spoken utterance in that argument in the original language. Skip augmentation for schemas that already define `transcript` and preserve their real arguments. Leave shared schemas, built-in search, later turns and JSON mode unchanged. No extra transcription request.
+- When an accepted initial function call is complete, emit the first usable injected transcript before `loading_tools`, `running_tool` or dispatch. Accept only a nonblank string within the existing transcript limit. Missing, malformed or oversized metadata must not invalidate an otherwise valid call. Ignore standalone model prose. Emit at most once across batches and retries. If unavailable, use the final JSON extractor. The terminal capture transcript is authoritative.
+- Strip only the injected field from every augmented call before tool validation, approval, journaling, argument hashing, logging or dispatch. Preserve call IDs and thought signatures. Keep replay compatible with existing journal entries. Never use provisional text to authorize actions or populate history.
+- Use `streamGeminiGenerateContent` on live (non-journaled) Gemini calls when `input.onStreamEvent` is provided. Stream stages immediately. Forward final JSON candidates (answer and any missing transcript) live only on a final generation known in advance to have tools disabled, no pending grounding checks and no correction path. A JSON prefix alone cannot establish eligibility. Treat live text as provisional until the terminal event.
+- For all other turns, buffer final JSON candidates within the parser limit until the complete response passes tool-call, retry, attribution and `parseModelJson` checks. Discard final JSON candidates on function calls, discovery/mixed retries, attribution failure or invalid JSON. Flush accepted final candidates in order. On overflow or unsupported layout, fall back to the terminal response alone. Do not add a model call solely for streaming. If no existing turn qualifies, document that answer text is buffered. Keep `generateContent` untouched when `input.onStreamEvent` is omitted.
+- Preserve all existing invariants: `MAX_AGENT_TURNS`, `MAX_DISCOVERY_TURNS`, `AGENT_TIME_BUDGET_MS`, `CaptureJournal` replay, `usageMetadata.promptTokenCount` accounting, `memorySummary()`, grounded search attribution checks, and `parseModelJson` final validation.
+- **Acceptance:** Mocked tests cover multi-turn `load_tools` → MCP tool → final streamed answer event order, native Note/Memory tool labels, transcript before dispatch, fallback on missing or invalid metadata, duplicate suppression, schema collisions, unchanged downstream arguments and journal replay, late `functionCall` after a valid-looking JSON prefix, retry suppression, buffered release after validation, pre-EOF delivery on eligible turns, grounded search attribution errors, non-streaming callers unchanged, and zero sensitive data in stage labels.
+
+### `WKR-068` — SSE Response Mode, `waitUntil` Disconnect Safety & `capture_in_progress` Conflict
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-066`, `WKR-067`
+- **Files:** `worker/src/capture-routes.ts`, `worker/src/capture-errors.ts`, `worker/src/types/env.ts`, `worker/test/capture-streaming.test.ts` (new), existing capture tests if active-lease status assertions change.
+- Negotiate response mode on `POST /v1/capture` via `Accept` header: when `text/event-stream` is explicitly requested with positive quality (wildcards alone stay JSON), return an SSE `Response` (`Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`); otherwise preserve the exact existing atomic JSON response (`200`/`201`/error statuses) for `UploadCaptureWorker` and legacy clients.
+- Keep pre-stream validation and auth failures (`400`, `401`, `404`, `413`, etc.) as normal HTTP JSON responses before starting the SSE stream. For already-completed idempotent replays (`priorResponse` / `existingState.response_json` / `saved.response_json` returned during claim), emit a single terminal `result` event (or `error` if the saved response carries an error) and close cleanly when SSE is requested.
+- Create a `TransformStream` for live SSE runs and execute `runCaptureAgent`, D1 persistence (`saveHistoryTurn` / `saveCaptureResponse`), grounded non-replayable marking, outbox publication, and `releaseCaptureLease` inside a detached promise registered with `c.executionCtx.waitUntil(...)`. Wrap `writer.write()` / `writer.close()` so client disconnect/abort errors are silently ignored and cannot block persistence or cleanup. Bound pending writes and detach a stalled writer.
+- [Cloudflare limits HTTP `waitUntil`](https://developers.cloudflare.com/workers/runtime-apis/context/) to 30 seconds after disconnect, shorter than the 45-second agent budget. Completion and `finally` are best effort. If interrupted, retry with the same capture ID and fingerprint. Replay saved responses first, respect active leases, then reclaim expired leases using journal and unknown-write safeguards. Preserve grounded non-replayable behavior. Ensure a stale owner cannot overwrite or release a newer claim.
+- Emit exactly one terminal SSE event on each connected stream that completes: `result` (full `CaptureResponse`), `approval_required` (same payload shape as HTTP `409` with `ApprovalPromptDto`), or `error` (WKR-066 status and body envelope). Use the same mapping for live and replayed failures. Preserve partial actions, confirmed counts, unknown outcomes, connection/tool details and authorization fields. Convert unexpected exceptions after headers into sanitized terminal errors. Ensure `inFlight.delete(lockKey)` always runs in `finally` after the agent + persistence promise settles (not when the HTTP writer closes early).
+- Before opening the stream, handle both `inFlight.has(lockKey)` and an unclaimed active D1 lease identically. For SSE requests return HTTP JSON `409 {"error":"capture_in_progress","display_summary":"Still working..."}`. For legacy and background JSON requests retain retryable `502 upstream_error`. Leave existing JSON assertions intact.
+- **Acceptance:** Mock headers, framing, early transcript before tool stages, final-only fallback, terminal replay without synthetic progress, approval and error terminals, replay, disconnect with successful persistence and lease release, interruption without cleanup followed by lease recovery, and both conflict paths in both modes.
+
+### `WEAR-021` — Streaming SSE Client in `WorkerApiClient` & `capture_in_progress` Handling
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-066`, `WKR-068`
+- **Files:** `wear-app/src/main/java/com/wearosharness/network/WorkerApiClient.kt`, `wear-app/src/test/java/com/wearosharness/WorkerApiClientStreamingTest.kt` (new), `wear-app/src/test/java/com/wearosharness/WorkerApiClientContractTest.kt`.
+- Add `uploadCaptureStreaming(...)` (with an `onEvent: (CaptureStreamEventDto) -> Unit` callback) sending `Accept: text/event-stream` and reusing the existing multipart audio request construction, auth headers, and approval headers. Keep `uploadCapture(...)` (`Accept: application/json`) unchanged for `UploadCaptureWorker`.
+- Implement a small, focused SSE frame parser reading incrementally from OkHttp’s `BufferedSource` (`event:`, `data:`, multi-line `data:` joined by `\n`, blank-line frame dispatch, ignoring comment lines starting with `:`). Decode WKR-066 payloads. Route `result`, `approval_required` and `error` through the shared JSON outcome mapper using 200, 409 and the embedded status/body respectively. Preserve partial writes, unknown outcomes, authorization prompts and retry classification. Stop at the first terminal event.
+- Gracefully handle non-SSE responses on `uploadCaptureStreaming`: parse normal HTTP JSON errors (`401`, `400`, `403`, `409`, `413`, `429`, `5xx`) and treat a `200`/`201` `application/json` body as a completed `CaptureApiOutcome.Success` (backward compatibility with older Workers).
+- Map EOF/stream termination without a terminal event (`result`, `approval_required`, `error`) or `IOException` to `CaptureApiOutcome.RetryableError` so the offline queue retries safely.
+- Map `409 capture_in_progress` to `CaptureApiOutcome.RetryableError("Still working...")` (preserving `"Still working..."` in `formatQueueSyncError`) before the generic permanent 409 branch. Keep background JSON `502 upstream_error` retryable.
+- **Acceptance:** Offline Wear unit tests cover split-chunk SSE parsing, multi-line `data:`, comments/keepalives, `stage` → `transcript` → further stages → `answer_delta` ordering and streams without early text, `result`, `approval_required`, `error`, non-SSE JSON fallback, mid-stream EOF/IO error → retryable, `capture_in_progress` mapping, and existing contract tests.
+
+### `WEAR-022` — Watch Live Stage & Streaming Answer UI
+
+- **Status:** `TODO`
+- **Depends on:** `WEAR-021`
+- **Files:** `wear-app/src/main/java/com/wearosharness/ui/CaptureState.kt`, `wear-app/src/main/java/com/wearosharness/ui/CaptureController.kt`, `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`, `wear-app/src/test/java/com/wearosharness/StreamingCaptureFlowTest.kt` (new).
+- Extend `CaptureState.Uploading` with optional `transcript: String? = null` and `stageLabel: String? = null` so Layer 1 updates display concise live progress (`"Thinking..."`, `"Checking Google Calendar..."`, `"Searching the web..."`) instead of a static spinner.
+- Show the transcript immediately in `Uploading` alongside the current stage. Keep it visible across stage changes and carry it into `StreamingAnswer`. Replace it with the authoritative terminal transcript when available. Clear provisional text on cancellation, failure or a new capture.
+- Add `CaptureState.StreamingAnswer(clientCaptureId: String, partialText: String, transcript: String? = null, stageLabel: String? = null)` so the UI switches to a live-appending answer view as soon as the first `answer_delta` arrives (with a subtle pulsing indicator and smooth scrolling on the watch screen).
+- Wire foreground `submitCapture` and `submitApprovalDecision` in `CaptureController` to `uploadCaptureStreaming(...)` with generation/identity guards so stale callbacks after cancel, logout, relink, or a newer capture never overwrite active UI state. Keep `UploadCaptureWorker` on non-streaming `uploadCapture(...)`.
+- On terminal `result` or `error`, replace provisional text with the authoritative outcome. Use the existing outcome handler for authorization, partial writes, retryable failures and transitions to `CaptureState.Answer` / `CaptureState.Confirmed` / `CaptureState.UnknownOutcome` / `CaptureState.Error`, preserving history follow-up context and queue cleanup. On `approval_required`, transition straight to `CaptureState.ApprovalRequired`. On mid-stream disconnect (`RetryableError`), leave the capture in `PendingCaptureEntity`, show `QueuedOffline` (or `"Still working…"` for `capture_in_progress`), and enqueue `UploadCaptureWorker`. For interrupted approval submissions, reconcile with the same capture ID and original audio. Never infer consent or repeat a completed write. Restore the prompt if approval is still pending.
+- **Acceptance:** Unit tests cover early transcript retention across stages, missing early text, final transcript corrections, stage progression, first `answer_delta` → `StreamingAnswer` transition, incremental chunk appending, seamless final `Answer` / `Confirmed` transition, `approval_required` mid-flow, mid-stream disconnect queueing + retry including interrupted approval, partial and unknown write outcomes, authorization, provisional text cleared on failure, `capture_in_progress` message, and stale callback suppression. Existing Wear unit suite and debug APK build pass.
+
+### `WKR-069` — Streaming End-to-End Verification & Documentation
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-068`, `WEAR-022`
+- **Files:** `worker/test/e2e/streamingCapture.e2e.test.ts` (new), `docs/design-doc.md`, `docs/tickets.md`.
+- Add mocked Worker E2E coverage verifying the full SSE flow: authenticated audio capture → `analyzing` → `transcript` → `loading_tools` → `running_tool` → chunked `answer_delta` → terminal `result` persisted in D1 History; disconnect with successful `waitUntil` completion and idempotent replay; both local and D1 conflicts returning SSE-request HTTP 409 vs JSON 502; `approval_required` terminal event and replay; grounded search attribution failure without leaking bad partial text; unexpected JSON key order silent fallback; and `Accept: application/json` parity for `UploadCaptureWorker`.
+- Simulate interruption before persistence without running cleanup. Advance a fake clock past lease expiry, reclaim the capture and verify no duplicate writes or stale-owner updates. Disconnect before and after an approval decision is recorded and verify prompt recovery or replay without duplicate execution.
+- Compare live and replayed failure payloads against JSON for partial writes and unknown outcomes. Verify authorization details survive live errors. Test a late tool call and late missing attribution after plausible answer text. Assert no premature answer or unvalidated final JSON escapes and distinguish buffered delivery from live delivery by pausing the upstream stream before EOF.
+- Pause a mocked tool and assert the watch-facing stream already contains exactly one transcript. Verify no extra Gemini call, no injected argument in stored tool calls, approval payloads, logs or integration requests, and correct fallback for direct answers, search-only turns and missing metadata. Include a differing final transcript.
+- Assert no secrets, tool arguments, tool outputs, or memory text appear in `stage` events or logs.
+- Document the `POST /v1/capture` SSE event protocol, best-effort initial transcription and final reconciliation, live versus buffered eligibility, 30-second `waitUntil` limit and lease recovery (including the grounded `!shouldSave` / `threadDeleted` edge case), `409 capture_in_progress`, and an opt-in physical watch verification checklist in `docs/design-doc.md`. Keep automated test verification clearly separated from live watch/Gemini checks.
+- **Acceptance:** `cd worker && npm run typecheck && npm test` and Wear OS unit tests + debug APK build pass with zero live network calls. Documentation matches implemented contracts and behavior.
