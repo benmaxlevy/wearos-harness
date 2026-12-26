@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -24,6 +25,10 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -43,10 +48,68 @@ internal class AnswerReadingState(
         internal set
     internal var finished by mutableStateOf(false)
     internal var following by mutableStateOf(true)
+    var hasStreamed by mutableStateOf(false)
+        private set
+
+    fun markStreaming() { hasStreamed = true }
     private var fingerDown = false
     private var moved = false
     private var timer: Job? = null
     private var autoScroll: Job? = null
+    private var anchorJob: Job? = null
+    private var answerLayout: TextLayoutResult? = null
+    private var answerTop: Float? = null
+    private var viewportCenter: Float? = null
+    private var contentKey: Triple<String?, String, Boolean>? = null
+    private var pendingAnchor: Pair<Int, Float>? = null
+
+    /** Capture the text nearest the viewport center before content is remeasured. */
+    fun prepareAnchor(transcript: String?, text: String, complete: Boolean) {
+        val nextKey = Triple(transcript, text, complete)
+        val previous = contentKey
+        contentKey = nextKey
+        if (previous == null || previous == nextKey) return
+        val transcriptChanged = previous.first != transcript
+        val justCompleted = !previous.third && complete
+        if (!transcriptChanged && !justCompleted) return
+        if (following && !complete) return
+        val layout = answerLayout ?: return
+        val top = answerTop ?: return
+        val center = viewportCenter ?: return
+        if (layout.lineCount == 0) return
+        val line = layout.getLineForVerticalPosition((center - top).coerceIn(0f, layout.size.height.toFloat()))
+        pendingAnchor = layout.getLineStart(line) to (top + layout.getLineTop(line))
+        scheduleAnchorRestore()
+    }
+
+    fun onViewportPositioned(coordinates: LayoutCoordinates) {
+        viewportCenter = coordinates.positionInRoot().y + coordinates.size.height / 2f
+    }
+
+    fun onAnswerTextLayout(layout: TextLayoutResult) {
+        answerLayout = layout
+    }
+
+    fun onAnswerPositioned(coordinates: LayoutCoordinates) {
+        answerTop = coordinates.positionInRoot().y
+        scheduleAnchorRestore()
+    }
+
+    private fun scheduleAnchorRestore() {
+        if (pendingAnchor == null) return
+        anchorJob?.cancel()
+        anchorJob = scope.launch {
+            withFrameNanos { }
+            val anchor = pendingAnchor ?: return@launch
+            val layout = answerLayout ?: return@launch
+            val top = answerTop ?: return@launch
+            val offset = anchor.first.coerceIn(0, layout.layoutInput.text.length)
+            val line = layout.getLineForOffset(offset)
+            val displacement = top + layout.getLineTop(line) - anchor.second
+            pendingAnchor = null
+            scroll.scrollBy(displacement)
+        }
+    }
 
     internal fun setAutoScroll(job: Job?) { autoScroll = job }
 
@@ -103,6 +166,8 @@ internal class AnswerReadingState(
     internal fun dispose() {
         timer?.cancel()
         autoScroll?.cancel()
+        anchorJob?.cancel()
+        pendingAnchor = null
     }
 }
 
