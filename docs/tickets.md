@@ -1709,8 +1709,9 @@ flowchart TD
 
 ### `WKR-066` — Streaming Capture Contract & Incremental Gemini SSE Parser
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-065`
+- **Verification:** `worker/test/streaming-json.test.ts` (16/16) and full Worker `npm run typecheck && npm test` (46 files / 417 tests) passed with zero live network calls.
 - **Files:** `worker/src/types/capture.ts`, `worker/src/types/gemini.ts`, `worker/src/types/env.ts`, `worker/src/utils/streamingJson.ts` (new), `worker/src/utils/http.ts`, `worker/test/streaming-json.test.ts` (new).
 - Define shared SSE contract types in `worker/src/types/capture.ts`: `CaptureStreamStage` (`"analyzing" | "loading_tools" | "running_tool" | "searching_web" | "generating"`), `CaptureStreamEvent` discriminated union (`stage`, `transcript`, `answer_delta`, `result`, `approval_required`, `error`), and SSE framing helper (`formatSseEvent`). Add `capture_in_progress` to `ErrorCode` in `worker/src/types/env.ts` if not already present, and optional `onStreamEvent?: (event: CaptureStreamEvent) => void` on `AgentInput` in `worker/src/types/gemini.ts`.
 - Encode each frame as UTF-8 with the event name in `event:`, a single JSON object in `data:`, and a blank line terminator. The discriminant is the event name. Use these payloads for both live and replayed events.
@@ -1747,8 +1748,9 @@ flowchart TD
 
 ### `WKR-067` — Agent Progress Events & Final-Turn Streaming in `runCaptureAgent`
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-066`
+- **Verification:** `worker/test/agent-streaming.test.ts` (14/14) and full Worker `npm run typecheck && npm test` (46 files / 417 tests) passed with mocked streams only. Because `MEMORY_TOOLS` and `ASSISTANT_MEMORY_TOOLS` remain declared on every turn today, `answer_delta` is buffered until complete validation passes; live Gemini streaming checks remain opt-in.
 - **Files:** `worker/src/agent.ts`, `worker/test/agent-streaming.test.ts` (new).
 - Emit sanitized Layer 1 `stage` events from `runCaptureAgent` when `input.onStreamEvent` is provided:
   - `analyzing` (`"Thinking..."`) before initial Gemini turn.
@@ -1767,8 +1769,9 @@ flowchart TD
 
 ### `WKR-068` — SSE Response Mode, `waitUntil` Disconnect Safety & `capture_in_progress` Conflict
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-066`, `WKR-067`
+- **Verification:** `worker/test/capture-streaming.test.ts` (39/39) and full Worker `npm run typecheck && npm test` (46 files / 417 tests) passed with zero live network calls.
 - **Files:** `worker/src/capture-routes.ts`, `worker/src/capture-errors.ts`, `worker/src/types/env.ts`, `worker/test/capture-streaming.test.ts` (new), existing capture tests if active-lease status assertions change.
 - Negotiate response mode on `POST /v1/capture` via `Accept` header: when `text/event-stream` is explicitly requested with positive quality (wildcards alone stay JSON), return an SSE `Response` (`Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`); otherwise preserve the exact existing atomic JSON response (`200`/`201`/error statuses) for `UploadCaptureWorker` and legacy clients.
 - Keep pre-stream validation and auth failures (`400`, `401`, `404`, `413`, etc.) as normal HTTP JSON responses before starting the SSE stream. For already-completed idempotent replays (`priorResponse` / `existingState.response_json` / `saved.response_json` returned during claim), emit a single terminal `result` event (or `error` if the saved response carries an error) and close cleanly when SSE is requested.
@@ -1780,8 +1783,9 @@ flowchart TD
 
 ### `WEAR-021` — Streaming SSE Client in `WorkerApiClient` & `capture_in_progress` Handling
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-066`, `WKR-068`
+- **Verification:** `WorkerApiClientStreamingTest` (8/8), `WorkerApiClientContractTest` (12/12), and full Wear OS `./gradlew testDebugUnitTest assembleDebug --no-daemon` (27 files / 120 tests, 0 failures/errors/skipped, debug APK built) passed offline.
 - **Files:** `wear-app/src/main/java/com/wearosharness/network/WorkerApiClient.kt`, `wear-app/src/test/java/com/wearosharness/WorkerApiClientStreamingTest.kt` (new), `wear-app/src/test/java/com/wearosharness/WorkerApiClientContractTest.kt`.
 - Add `uploadCaptureStreaming(...)` (with an `onEvent: (CaptureStreamEventDto) -> Unit` callback) sending `Accept: text/event-stream` and reusing the existing multipart audio request construction, auth headers, and approval headers. Keep `uploadCapture(...)` (`Accept: application/json`) unchanged for `UploadCaptureWorker`.
 - Implement a small, focused SSE frame parser reading incrementally from OkHttp’s `BufferedSource` (`event:`, `data:`, multi-line `data:` joined by `\n`, blank-line frame dispatch, ignoring comment lines starting with `:`). Decode WKR-066 payloads. Route `result`, `approval_required` and `error` through the shared JSON outcome mapper using 200, 409 and the embedded status/body respectively. Preserve partial writes, unknown outcomes, authorization prompts and retry classification. Stop at the first terminal event.
@@ -1792,8 +1796,9 @@ flowchart TD
 
 ### `WEAR-022` — Watch Live Stage & Streaming Answer UI
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WEAR-021`
+- **Verification:** `StreamingCaptureFlowTest` (8/8) and full Wear OS `./gradlew testDebugUnitTest assembleDebug --no-daemon` (27 files / 120 tests, 0 failures/errors/skipped, debug APK built) passed offline. Physical watch rendering, rotary scrolling, and live network disconnect behavior remain unverified / opt-in.
 - **Files:** `wear-app/src/main/java/com/wearosharness/ui/CaptureState.kt`, `wear-app/src/main/java/com/wearosharness/ui/CaptureController.kt`, `wear-app/src/main/java/com/wearosharness/ui/CaptureActivity.kt`, `wear-app/src/test/java/com/wearosharness/StreamingCaptureFlowTest.kt` (new).
 - Extend `CaptureState.Uploading` with optional `transcript: String? = null` and `stageLabel: String? = null` so Layer 1 updates display concise live progress (`"Thinking..."`, `"Checking Google Calendar..."`, `"Searching the web..."`) instead of a static spinner.
 - Show the transcript immediately in `Uploading` alongside the current stage. Keep it visible across stage changes and carry it into `StreamingAnswer`. Replace it with the authoritative terminal transcript when available. Clear provisional text on cancellation, failure or a new capture.
@@ -1804,8 +1809,9 @@ flowchart TD
 
 ### `WKR-069` — Streaming End-to-End Verification & Documentation
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-068`, `WEAR-022`
+- **Verification:** Added `worker/test/e2e/streamingCapture.e2e.test.ts` (11/11), documented Wave 22 SSE protocol and opt-in checklist in [design-doc.md](design-doc.md#10-wave-22-streaming-capture-responses-sse), and passed full Worker `npm run typecheck && npm test` (46 files / 417 tests) and Wear OS `./gradlew testDebugUnitTest assembleDebug --no-daemon` (27 files / 120 tests, 0 failures/errors/skipped, debug APK built) with zero live network calls. Live Gemini streaming and physical watch checks remain unverified / opt-in.
 - **Files:** `worker/test/e2e/streamingCapture.e2e.test.ts` (new), `docs/design-doc.md`, `docs/tickets.md`.
 - Add mocked Worker E2E coverage verifying the full SSE flow: authenticated audio capture → `analyzing` → `transcript` → `loading_tools` → `running_tool` → chunked `answer_delta` → terminal `result` persisted in D1 History; disconnect with successful `waitUntil` completion and idempotent replay; both local and D1 conflicts returning SSE-request HTTP 409 vs JSON 502; `approval_required` terminal event and replay; grounded search attribution failure without leaking bad partial text; unexpected JSON key order silent fallback; and `Accept: application/json` parity for `UploadCaptureWorker`.
 - Simulate interruption before persistence without running cleanup. Advance a fake clock past lease expiry, reclaim the capture and verify no duplicate writes or stale-owner updates. Disconnect before and after an approval decision is recorded and verify prompt recovery or replay without duplicate execution.
