@@ -1,6 +1,6 @@
 import { SHARED_STYLES } from "./styles";
 
-export type ActiveNavTab = "setup" | "history" | "memories" | "assistant-memory" | "integrations" | "none";
+export type ActiveNavTab = "setup" | "history" | "usage" | "memories" | "assistant-memory" | "integrations" | "none";
 
 export type PageNavContext =
   | { signedIn: false }
@@ -53,6 +53,7 @@ function renderTopBar(nav: PageNavContext): string {
 
   const setupActive = nav.activeTab === "setup";
   const historyActive = nav.activeTab === "history";
+  const usageActive = nav.activeTab === "usage";
   const memoriesActive = nav.activeTab === "memories";
   const assistantMemoryActive = nav.activeTab === "assistant-memory";
   const integrationsActive = nav.activeTab === "integrations";
@@ -65,6 +66,7 @@ function renderTopBar(nav: PageNavContext): string {
         <nav class="topnav" aria-label="Setup navigation">
           <a href="/setup" class="nav-link${setupActive ? " is-active" : ""}"${setupActive ? ' aria-current="page"' : ""}>Setup</a>
           <a href="/setup/history" class="nav-link${historyActive ? " is-active" : ""}"${historyActive ? ' aria-current="page"' : ""}>History</a>
+          <a href="/setup/usage" class="nav-link${usageActive ? " is-active" : ""}"${usageActive ? ' aria-current="page"' : ""}>Usage</a>
           <a href="/setup/notes" class="nav-link${memoriesActive ? " is-active" : ""}"${memoriesActive ? ' aria-current="page"' : ""}>Notes</a>
           <a href="/setup/memory" class="nav-link${assistantMemoryActive ? " is-active" : ""}"${assistantMemoryActive ? ' aria-current="page"' : ""}>Memory</a>
           <a href="/setup/integrations" class="nav-link${integrationsActive ? " is-active" : ""}"${integrationsActive ? ' aria-current="page"' : ""}>Integrations</a>
@@ -124,6 +126,8 @@ export function renderErrorPageHtml(
   nav: PageNavContext = { signedIn: false },
   heading = "Setup could not be completed",
   title = "Setup Error · Wear OS Capture",
+  returnHref = "/setup",
+  returnLabel = "Return to setup",
 ): string {
   return renderPageShell({
     title,
@@ -134,7 +138,7 @@ export function renderErrorPageHtml(
         <h1>${escapeHtml(heading)}</h1>
         <div class="notice notice-error">${escapeHtml(message)}</div>
         <div class="button-row">
-          <a href="/setup" class="btn btn-primary">Return to setup</a>
+          <a href="${escapeHtml(returnHref)}" class="btn btn-primary">${escapeHtml(returnLabel)}</a>
         </div>
       </section>
     `,

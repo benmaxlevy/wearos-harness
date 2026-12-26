@@ -82,6 +82,8 @@ export type ConversationDetail = ConversationSummaryRow & {
 
 export type UsageGroupBy = 'day' | 'week';
 
+export type UsagePresetRange = 7 | 30 | 90;
+
 export type UsageBucket = {
   start: string;
   end: string;

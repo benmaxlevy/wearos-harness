@@ -1820,7 +1820,7 @@ export const SHARED_STYLES = `
     .auth-mode-grid { grid-template-columns: 1fr; }
     .topbar-inner { padding: 8px 12px 0; gap: 4px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
     .topbar-left { display: contents; }
-    .topnav { grid-column: 1 / -1; grid-row: 2; gap: 20px; }
+    .topnav { grid-column: 1 / -1; grid-row: 2; gap: 4px 16px; flex-wrap: wrap; }
     .nav-link { padding: 9px 2px 7px; font-size: 0.84rem; }
     .topbar-right { grid-column: 2; grid-row: 1; gap: 0; margin-left: 0; flex-direction: column; align-items: flex-end; }
     .topbar-right .btn { padding: 4px 0; }
@@ -1858,6 +1858,116 @@ export const SHARED_STYLES = `
     }
     .integration-card:has(.integration-actions .btn-primary) .integration-actions {
       justify-content: flex-start;
+    }
+  }
+
+  /* Usage by date dashboard */
+  .usage-page-root {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .usage-tz-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-secondary);
+    font-family: var(--mono-font);
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+  .usage-controls-card {
+    display: grid;
+    gap: 14px;
+    margin-bottom: 12px;
+  }
+  .usage-controls-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px 20px;
+    flex-wrap: wrap;
+  }
+  .usage-control-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .usage-control-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+  .usage-custom-form {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px 12px;
+    flex-wrap: wrap;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .usage-date-field {
+    min-width: 150px;
+    flex: 0 1 180px;
+  }
+  .usage-group-field {
+    min-width: 120px;
+    flex: 0 1 150px;
+  }
+  .usage-apply-btn {
+    min-height: 40px;
+    white-space: nowrap;
+  }
+  .usage-hint {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+  }
+  .usage-empty-range {
+    margin-bottom: 12px;
+  }
+  .usage-bucket-placeholder {
+    padding: 16px 20px;
+  }
+  .usage-bucket-panel {
+    display: grid;
+    gap: 12px;
+  }
+  .usage-empty-bucket {
+    padding: 12px 0;
+  }
+  .usage-conv-list {
+    margin-top: 0;
+  }
+  .usage-conv-list > .usage-conv-row {
+    padding-inline: 0;
+  }
+  @media (max-width: 680px) {
+    .usage-tz-badge {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      max-width: 100%;
+    }
+    .usage-custom-form {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .usage-date-field,
+    .usage-group-field {
+      min-width: 0;
+    }
+    .usage-group-field,
+    .usage-apply-btn {
+      grid-column: 1 / -1;
+    }
+    .usage-apply-btn {
+      width: 100%;
     }
   }
 

@@ -1982,7 +1982,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WKR-077` — Dashboard usage by date
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-075`
 - **Files:** `worker/src/setup.ts`, `worker/src/ui/layout.ts`, dashboard usage view, shared chart styles and relevant Worker tests. Coordinate shared files with `WKR-076`.
 - **Design reference:** [Daily usage](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-154).

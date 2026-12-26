@@ -13,12 +13,24 @@ import {
   upsertUserByGoogleSub,
 } from "./db";
 import { deleteConversation, getConversation } from "./history";
-import { decodeRecentCursor, decodeTokensCursor, listConversationsPage } from "./usage";
+import {
+  addDaysToDateKey,
+  createLocalDateFormatter,
+  decodeRecentCursor,
+  decodeTokensCursor,
+  diffDaysInclusive,
+  formatLocalDate,
+  getUsageReport,
+  listConversationsPage,
+  MAX_USAGE_RANGE_DAYS,
+  parseDateKeyToUtcMs,
+  validateTimeZone,
+} from "./usage";
 import { listConnections } from "./integrations/registry";
 import { OidcVerificationError, exchangeGoogleSignInCode, verifyGoogleIdToken } from "./oidc";
 import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
-import type { ConversationSort, HistoryDetailTab } from "./types/history";
+import type { ConversationSort, HistoryDetailTab, UsageGroupBy, UsagePresetRange } from "./types/history";
 import type { IntegrationSummaryCounts, McpConnectionView } from "./types/integrations";
 import type { DeviceRow } from "./types/pairing";
 import type {
@@ -47,6 +59,12 @@ import {
   renderHistoryDetailHtml,
   renderHistoryListHtml,
 } from "./ui/historyView";
+import {
+  renderUsagePageHtml,
+  USAGE_TZ_SCRIPT_CSP_HASH,
+  validateUsageReturnTo,
+  type UsageQueryState,
+} from "./ui/usageView";
 
 type App = { Bindings: Env; Variables: AppVariables };
 
@@ -125,7 +143,7 @@ export function applySecurityHeaders(c: Context<App>): void {
   c.header("Cache-Control", "no-store");
   c.header(
     "Content-Security-Policy",
-    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH} ${IMPORT_COPY_SCRIPT_CSP_HASH} ${IMPORT_CAPACITY_SCRIPT_CSP_HASH} ${TOKEN_CHART_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH} ${IMPORT_COPY_SCRIPT_CSP_HASH} ${IMPORT_CAPACITY_SCRIPT_CSP_HASH} ${TOKEN_CHART_SCRIPT_CSP_HASH} ${USAGE_TZ_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   );
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
@@ -291,9 +309,20 @@ export function renderErrorHtml(
   status: 400 | 401 | 403 | 404 | 429 | 502 | 503,
   message: string,
   nav: PageNavContext = { signedIn: false },
+  options?: { heading?: string; title?: string; returnHref?: string; returnLabel?: string },
 ): Response {
   applySecurityHeaders(c);
-  return c.html(renderErrorPageHtml(message, nav), status);
+  return c.html(
+    renderErrorPageHtml(
+      message,
+      nav,
+      options?.heading,
+      options?.title,
+      options?.returnHref,
+      options?.returnLabel,
+    ),
+    status,
+  );
 }
 
 async function beginOAuthTransaction(
@@ -614,16 +643,173 @@ export async function handleSetupLogout(c: Context<App>): Promise<Response> {
 
 
 const HISTORY_PAGE_SIZE = 20;
+const USAGE_PAGE_SIZE = 20;
 
-async function historySession(c: Context<App>, unauthMessage?: string) {
+async function historySession(
+  c: Context<App>,
+  unauthMessage?: string,
+  activeTab: ActiveNavTab = "history",
+) {
   applySecurityHeaders(c);
-  if (!c.env.DB) return { response: renderErrorHtml(c, 503, "History is unavailable.") };
+  if (!c.env.DB) {
+    const unavailableMessage = activeTab === "usage" ? "Usage data is unavailable." : "History is unavailable.";
+    return { response: renderErrorHtml(c, 503, unavailableMessage) };
+  }
   const { session, hadSessionCookie } = await resolveSession(c);
   if (!session) {
     if (hadSessionCookie) clearCookie(c, SESSION_COOKIE);
     return { response: unauthMessage ? renderErrorHtml(c, 401, unauthMessage) : c.redirect("/setup", 302) };
   }
-  return { session, db: c.env.DB, nav: buildSessionNav(session, "history") };
+  return { session, db: c.env.DB, nav: buildSessionNav(session, activeTab) };
+}
+
+function parseUsagePresetRange(raw: string | undefined): UsagePresetRange | null {
+  if (raw === undefined || raw === "30") return 30;
+  if (raw === "7") return 7;
+  if (raw === "90") return 90;
+  return null;
+}
+
+export async function handleUsagePage(c: Context<App>): Promise<Response> {
+  const auth = await historySession(c, undefined, "usage");
+  if (!auth.session || !auth.db) return auth.response!;
+
+  const errOpts = {
+    heading: "Usage filter is invalid",
+    title: "Usage Error · Wear OS Capture",
+    returnHref: "/setup/usage",
+    returnLabel: "Return to usage",
+  };
+
+  const rawTzAuto = c.req.query("tz_auto");
+  const tzAuto = rawTzAuto === "1";
+
+  const rawTimeZone = c.req.query("time_zone");
+  const validatedTimeZone = validateTimeZone(rawTimeZone);
+  if (!validatedTimeZone && !tzAuto) {
+    return renderErrorHtml(c, 400, "Invalid time zone.", auth.nav, errOpts);
+  }
+  const timeZone = validatedTimeZone ?? "UTC";
+  const explicitTimeZone = validatedTimeZone !== null && rawTimeZone !== undefined;
+
+  const rawGroupBy = c.req.query("group_by");
+  const groupBy: UsageGroupBy | null =
+    rawGroupBy === undefined || rawGroupBy === "day"
+      ? "day"
+      : rawGroupBy === "week"
+        ? "week"
+        : null;
+  if (!groupBy) {
+    return renderErrorHtml(c, 400, "Invalid grouping interval.", auth.nav, errOpts);
+  }
+
+  const series = parseSeriesFilter(c.req.query("series"));
+  if (!series) {
+    return renderErrorHtml(c, 400, "Invalid series filter.", auth.nav, errOpts);
+  }
+
+  const rawRange = c.req.query("range");
+  const parsedRange = parseUsagePresetRange(rawRange);
+  if (parsedRange === null) {
+    return renderErrorHtml(c, 400, "Invalid date range preset. Choose 7, 30, or 90 days.", auth.nav, errOpts);
+  }
+
+  const rawStart = c.req.query("start");
+  const rawEnd = c.req.query("end");
+  const hasStart = rawStart !== undefined;
+  const hasEnd = rawEnd !== undefined;
+  if (hasStart !== hasEnd) {
+    return renderErrorHtml(c, 400, "Both start and end dates are required for a custom range.", auth.nav, errOpts);
+  }
+
+  let presetRange: UsagePresetRange | null;
+  let start: string;
+  let end: string;
+  let rangeDays: number;
+
+  if (hasStart && hasEnd) {
+    if (
+      !Number.isFinite(parseDateKeyToUtcMs(rawStart)) ||
+      !Number.isFinite(parseDateKeyToUtcMs(rawEnd))
+    ) {
+      return renderErrorHtml(c, 400, "Invalid calendar date. Use YYYY-MM-DD.", auth.nav, errOpts);
+    }
+    rangeDays = diffDaysInclusive(rawStart, rawEnd);
+    if (rangeDays < 1) {
+      return renderErrorHtml(c, 400, "Start date must be on or before end date.", auth.nav, errOpts);
+    }
+    if (rangeDays > MAX_USAGE_RANGE_DAYS) {
+      return renderErrorHtml(
+        c,
+        400,
+        `Date range cannot exceed ${MAX_USAGE_RANGE_DAYS} days.`,
+        auth.nav,
+        errOpts,
+      );
+    }
+    presetRange = null;
+    start = rawStart;
+    end = rawEnd;
+  } else {
+    presetRange = parsedRange;
+    const today = formatLocalDate(Date.now(), createLocalDateFormatter(timeZone));
+    end = today;
+    start = addDaysToDateKey(today, -(presetRange - 1));
+    rangeDays = presetRange;
+  }
+
+  const rawBucketStart = c.req.query("bucket_start");
+  if (rawBucketStart !== undefined && !Number.isFinite(parseDateKeyToUtcMs(rawBucketStart))) {
+    return renderErrorHtml(c, 400, "Invalid selected bucket date.", auth.nav, errOpts);
+  }
+
+  const rawCursor = c.req.query("cursor");
+  if (rawCursor !== undefined && rawBucketStart === undefined) {
+    return renderErrorHtml(c, 400, "A bucket must be selected when paging conversations.", auth.nav, errOpts);
+  }
+  const cursor = rawCursor === undefined ? undefined : decodeTokensCursor(rawCursor);
+  if (rawCursor !== undefined && !cursor) {
+    return renderErrorHtml(c, 400, "Invalid usage page cursor.", auth.nav, errOpts);
+  }
+
+  try {
+    const report = await getUsageReport(auth.db, auth.session.user_id, {
+      start,
+      end,
+      time_zone: timeZone,
+      group_by: groupBy,
+      ...(rawBucketStart !== undefined ? { bucket_start: rawBucketStart } : {}),
+      limit: USAGE_PAGE_SIZE,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!report) {
+      return renderErrorHtml(
+        c,
+        400,
+        "Selected bucket does not match the active date range and grouping.",
+        auth.nav,
+        errOpts,
+      );
+    }
+
+    const state: UsageQueryState = {
+      presetRange,
+      start,
+      end,
+      rangeDays,
+      timeZone,
+      explicitTimeZone,
+      groupBy,
+      series,
+      ...(rawBucketStart !== undefined ? { bucketStart: rawBucketStart } : {}),
+      ...(rawCursor !== undefined ? { cursor: rawCursor } : {}),
+      ...(tzAuto ? { tzAuto: true } : {}),
+    };
+
+    return c.html(renderUsagePageHtml({ nav: auth.nav, state, report }));
+  } catch {
+    return renderErrorHtml(c, 503, "Usage data is unavailable. Please try again.", auth.nav, errOpts);
+  }
 }
 
 export async function handleHistoryList(c: Context<App>): Promise<Response> {
@@ -686,6 +872,7 @@ export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
   if (!activeSeries) return renderErrorHtml(c, 400, "Invalid series filter.", auth.nav);
 
   const highlightedTurnId = c.req.query("turn");
+  const returnTo = validateUsageReturnTo(c.req.query("return_to")) ?? undefined;
   try {
     const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
     if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.", auth.nav);
@@ -705,6 +892,7 @@ export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
       activeTab,
       activeSeries,
       ...(highlightedTurnId !== undefined ? { highlightedTurnId } : {}),
+      ...(returnTo !== undefined ? { returnTo } : {}),
     }));
   } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }

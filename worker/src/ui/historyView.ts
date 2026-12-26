@@ -13,9 +13,9 @@ import {
   computeCombinedTokens,
   computeMaxMetric,
   computePageMaxTotal,
+  formatCompactRowCoverage,
   formatCoverageLabel,
   formatTokenCount,
-  isPartialCoverage,
   renderCompactTokenBarHtml,
   renderTokenBarChartHtml,
   renderTokenLegendHtml,
@@ -24,6 +24,7 @@ import {
   TOKEN_CHART_SCRIPT,
   type TokenChartBar,
 } from "./tokenChart";
+import { validateUsageReturnTo } from "./usageView";
 
 function buildHistoryListHref(opts: {
   sort?: ConversationSort;
@@ -45,10 +46,11 @@ function buildHistoryDetailHref(
     series?: TokenSeriesFilter;
     turn?: string;
     hash?: string;
+    returnTo?: string;
   },
 ): string {
   const params = new URLSearchParams();
-  if (opts.tab && (opts.tab === "tokens" || opts.turn)) {
+  if (opts.tab && (opts.tab === "tokens" || opts.turn || opts.returnTo)) {
     params.set("tab", opts.tab);
   }
   if (opts.series && opts.series !== "all") {
@@ -57,32 +59,13 @@ function buildHistoryDetailHref(
   if (opts.turn !== undefined) {
     params.set("turn", opts.turn);
   }
+  if (opts.returnTo) {
+    params.set("return_to", opts.returnTo);
+  }
   const qs = params.toString();
   const base = `/setup/history/${encodeURIComponent(conversationId)}`;
   const fragment = opts.hash ? `#${opts.hash}` : "";
   return `${base}${qs ? `?${qs}` : ""}${fragment}`;
-}
-
-function formatCompactRowCoverage(row: Partial<TokenUsageSummary>): string | null {
-  if (
-    row.turn_count === undefined ||
-    row.input_turn_count === undefined ||
-    row.output_turn_count === undefined ||
-    !isPartialCoverage({
-      turn_count: row.turn_count,
-      input_turn_count: row.input_turn_count,
-      output_turn_count: row.output_turn_count,
-    })
-  ) {
-    return null;
-  }
-  if (row.input_turn_count === 0 && row.output_turn_count === 0) {
-    return "No token data";
-  }
-  if (row.input_turn_count === row.output_turn_count) {
-    return `${row.input_turn_count}/${row.turn_count} turns reported`;
-  }
-  return `In ${row.input_turn_count}/${row.turn_count} · Out ${row.output_turn_count}/${row.turn_count}`;
 }
 
 function renderTurnPreview(turn: HistoryTurn, index: number): string {
@@ -241,6 +224,7 @@ function renderTokensTabHtml(input: {
   conversationId: string;
   turns: readonly HistoryTurn[];
   activeSeries: TokenSeriesFilter;
+  returnTo?: string;
 }): string {
   const turnItems = input.turns.map((turn, index) => {
     const total = computeCombinedTokens(turn.input_tokens, turn.output_tokens);
@@ -250,6 +234,7 @@ function renderTokensTabHtml(input: {
       series: input.activeSeries,
       turn: turn.client_capture_id,
       hash: domId,
+      ...(input.returnTo ? { returnTo: input.returnTo } : {}),
     });
     const label = `T${index + 1}`;
     const inputDisplay = formatTokenCount(turn.input_tokens);
@@ -328,6 +313,7 @@ function renderTokensTabHtml(input: {
             buildHistoryDetailHref(input.conversationId, {
               tab: "tokens",
               series: nextSeries,
+              ...(input.returnTo ? { returnTo: input.returnTo } : {}),
             }),
         })}
         ${renderTokenLegendHtml(input.activeSeries)}
@@ -356,10 +342,12 @@ export function renderHistoryDetailHtml(input: {
   activeTab?: HistoryDetailTab;
   activeSeries?: TokenSeriesFilter;
   highlightedTurnId?: string;
+  returnTo?: string;
 }): string {
   const title = input.title || "Conversation";
   const activeTab: HistoryDetailTab = input.activeTab ?? "transcript";
   const activeSeries: TokenSeriesFilter = input.activeSeries ?? "all";
+  const safeReturnTo = validateUsageReturnTo(input.returnTo) ?? undefined;
   const turnLabel = input.turns.length === 1 ? "1 turn" : `${input.turns.length} turns`;
   const summary =
     input.summary ??
@@ -468,10 +456,12 @@ export function renderHistoryDetailHtml(input: {
   const transcriptHref = buildHistoryDetailHref(input.conversationId, {
     tab: "transcript",
     series: activeSeries,
+    ...(safeReturnTo ? { returnTo: safeReturnTo } : {}),
   });
   const tokensHref = buildHistoryDetailHref(input.conversationId, {
     tab: "tokens",
     series: activeSeries,
+    ...(safeReturnTo ? { returnTo: safeReturnTo } : {}),
   });
 
   const bodyContent =
@@ -480,8 +470,13 @@ export function renderHistoryDetailHtml(input: {
           conversationId: input.conversationId,
           turns: input.turns,
           activeSeries,
+          ...(safeReturnTo ? { returnTo: safeReturnTo } : {}),
         })
       : `<div class="turns-list">${turnsHtml}</div>`;
+
+  const backLinkHtml = safeReturnTo
+    ? `<a href="${escapeHtml(safeReturnTo)}" class="btn btn-ghost btn-sm">← Back to Usage</a>`
+    : `<a href="/setup/history" class="btn btn-ghost btn-sm">← All conversations</a>`;
 
   return renderPageShell({
     title: `${title} · History · Wear OS Capture`,
@@ -489,7 +484,7 @@ export function renderHistoryDetailHtml(input: {
     body: `
       <div class="history-detail-root" data-token-chart-root data-series="${activeSeries}">
         <div class="toolbar">
-          <a href="/setup/history" class="btn btn-ghost btn-sm">← All conversations</a>
+          ${backLinkHtml}
           <a href="/setup/history/${encodeURIComponent(input.conversationId)}/delete" class="btn btn-danger-outline btn-sm">Delete conversation</a>
         </div>
         <div class="page-header">

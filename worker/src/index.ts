@@ -12,6 +12,7 @@ import {
   handleHistoryDetail,
   handleHistoryDeleteConfirm,
   handleHistoryDelete,
+  handleUsagePage,
   handleNotFound,
   handleSetupLinkDevice,
   handleSetupLogout,
@@ -90,6 +91,7 @@ app.get("/setup/history", handleHistoryList);
 app.get("/setup/history/:conversation_id", handleHistoryDetail);
 app.get("/setup/history/:conversation_id/delete", handleHistoryDeleteConfirm);
 app.post("/setup/history/:conversation_id/delete", handleHistoryDelete);
+app.get("/setup/usage", handleUsagePage);
 app.get("/setup/signin", handleSetupSignIn);
 app.get("/setup/callback", handleSetupSignInCallback);
 app.get("/oauth/client-metadata.json", handleClientMetadataDocument);

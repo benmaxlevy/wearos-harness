@@ -57,6 +57,29 @@ export function formatCoverageLabel(
   return `Input: ${summary.input_turn_count}/${summary.turn_count} ${turnWord} · Output: ${summary.output_turn_count}/${summary.turn_count} ${turnWord}`;
 }
 
+/** Builds a compact row-level partial coverage label for list views, or null when complete. */
+export function formatCompactRowCoverage(row: Partial<TokenUsageSummary>): string | null {
+  if (
+    row.turn_count === undefined ||
+    row.input_turn_count === undefined ||
+    row.output_turn_count === undefined ||
+    !isPartialCoverage({
+      turn_count: row.turn_count,
+      input_turn_count: row.input_turn_count,
+      output_turn_count: row.output_turn_count,
+    })
+  ) {
+    return null;
+  }
+  if (row.input_turn_count === 0 && row.output_turn_count === 0) {
+    return "No token data";
+  }
+  if (row.input_turn_count === row.output_turn_count) {
+    return `${row.input_turn_count}/${row.turn_count} turns reported`;
+  }
+  return `In ${row.input_turn_count}/${row.turn_count} · Out ${row.output_turn_count}/${row.turn_count}`;
+}
+
 /** Returns the largest finite positive combined token total in a list, or `0` if none exist. */
 export function computePageMaxTotal(
   rows: readonly { total_tokens?: number | null | undefined }[],
@@ -440,8 +463,23 @@ export const TOKEN_CHART_SCRIPT = String.raw`(() => {
           if (u.origin !== window.location.origin || (u.protocol !== 'http:' && u.protocol !== 'https:')) return;
           if (next === 'all') u.searchParams.delete('series');
           else u.searchParams.set('series', next);
+          if (link.hasAttribute('data-sync-return-to-series') && u.searchParams.has('return_to')) {
+            const rt = u.searchParams.get('return_to') || '';
+            if ((rt === '/setup/usage' || rt.startsWith('/setup/usage?')) && rt.indexOf('\\') === -1) {
+              const ru = new URL(rt, window.location.origin);
+              if (ru.origin === window.location.origin && ru.pathname === '/setup/usage') {
+                if (next === 'all') ru.searchParams.delete('series');
+                else ru.searchParams.set('series', next);
+                u.searchParams.set('return_to', ru.pathname + ru.search);
+              }
+            }
+          }
           link.setAttribute('href', u.pathname + u.search + u.hash);
         } catch {}
+      });
+      root.querySelectorAll('input[data-preserve-series-input]').forEach((inp) => {
+        inp.value = next;
+        inp.disabled = next === 'all';
       });
     };
     buttons.forEach((btn) => {
@@ -513,4 +551,4 @@ export const TOKEN_CHART_SCRIPT = String.raw`(() => {
 })();`;
 
 /** Content-Security-Policy SHA-256 hash of `TOKEN_CHART_SCRIPT`. */
-export const TOKEN_CHART_SCRIPT_CSP_HASH = "'sha256-D5QnjihIGhrwzfc4bfkoTEYArEpLf1LD6zZd18obQio='";
+export const TOKEN_CHART_SCRIPT_CSP_HASH = "'sha256-RLclu0jiHwjs67UgsBP6rPg4XOWA9NQN3yGw3yyIxPA='";
