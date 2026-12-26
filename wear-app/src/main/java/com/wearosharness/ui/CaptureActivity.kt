@@ -37,8 +37,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
-import kotlin.math.hypot
-import kotlin.math.sqrt
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.unit.sp
@@ -49,9 +47,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -1392,19 +1390,21 @@ internal fun AnswerReadingScreen(
         contentAlignment = Alignment.Center,
     ) {
     LaunchedEffect(reading) { focus.requestFocus() }
-    val minScreenDp = minOf(maxWidth.value, maxHeight.value).coerceAtLeast(180f)
+    val minScreenDp = minOf(maxWidth.value, maxHeight.value).coerceAtLeast(1f)
     val containerHeight = maxHeight
-    val scale = (minScreenDp / 240f).coerceIn(0.8f, 1.35f)
-    val baseWidth = (if (history && !reading.hasStreamed) 170 else 168) * scale
-    val expandedHeight = 147 * scale
-    val viewportCenterOffsetY = -2.5f * scale
-    val safeRadius = minScreenDp / 2f - 1f
-    val maxTopDy = (-viewportCenterOffsetY) + expandedHeight / 2f
-    val width = if (hypot(baseWidth / 2f, maxTopDy) <= safeRadius || maxTopDy >= safeRadius) {
-        baseWidth
-    } else {
-        minOf(baseWidth, 2f * sqrt(safeRadius * safeRadius - maxTopDy * maxTopDy))
-    }
+    val geo = CircularViewportGeometry.forDisplay(
+        minScreenDp = minScreenDp,
+        columnWidthRefDp = if (history && !reading.hasStreamed) {
+            CircularViewportGeometry.REF_HISTORY_COLUMN_WIDTH_DP
+        } else {
+            CircularViewportGeometry.REF_COLUMN_WIDTH_DP
+        },
+    )
+    val scale = geo.geoScale.coerceIn(0.8f, 1.35f)
+    val width = geo.columnWidthDp
+    val compactCenterYDp = maxHeight.value / 2f + geo.compactCenterOffsetYDp
+    val topPad = (compactCenterYDp - geo.compactHeightDp / 2f).coerceAtLeast(0f).dp
+    val bottomPad = (maxHeight.value - (compactCenterYDp + geo.compactHeightDp / 2f)).coerceAtLeast(0f).dp
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
     val answerStyle = MaterialTheme.typography.body1.copy(
@@ -1418,8 +1418,8 @@ internal fun AnswerReadingScreen(
         letterSpacing = 0.sp,
     )
     val widthPx = with(density) { width.dp.roundToPx() }
-    val questionWidthPx = with(density) { minOf(160 * scale, width).dp.roundToPx() }
-    val restViewportHeightPx = with(density) { (105 * scale).dp.roundToPx() }
+    val questionWidthPx = with(density) { minOf(160 * geo.geoScale, width).dp.roundToPx() }
+    val restViewportHeightPx = with(density) { geo.compactHeightDp.dp.roundToPx() }
     val formatted = remember(text) { answerMarkdown(text) }
     val measured = remember(textMeasurer, formatted, answerStyle, widthPx) {
         textMeasurer.measure(
@@ -1443,17 +1443,30 @@ internal fun AnswerReadingScreen(
     }
     val controlsInteractive = reading.isControlsInteractive
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        val viewportHeight = if (finished && !reading.controlsVisible) 147 else 105
-        Box(Modifier.offset(y = viewportCenterOffsetY.dp).width(width.dp)
-            .height((viewportHeight * scale).dp).onGloballyPositioned(reading::onViewportPositioned).clipToBounds().testTag("answer_viewport"),
-            contentAlignment = Alignment.Center) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .circularViewportMask(
+                    geometry = geo,
+                    controlsAlpha = if (finished) reading.controlsAlpha else 1f,
+                )
+                .testTag("answer_viewport"),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .offset(y = geo.compactCenterOffsetYDp.dp)
+                    .width(width.dp)
+                    .height(geo.compactHeightDp.dp)
+                    .onGloballyPositioned(reading::onViewportPositioned),
+            )
         Column(
-            Modifier.width(width.dp).requiredHeight(expandedHeight.dp)
+            Modifier.width(width.dp).fillMaxHeight()
                 .focusRequester(focus).onRotaryScrollEvent { event ->
                     reading.enqueueRotaryScroll(event.verticalScrollPixels)
                     true
                 }.focusable().verticalScroll(scroll)
-                .padding(vertical = (21 * scale).dp),
+                .padding(top = topPad, bottom = bottomPad),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = if (centerShort) Arrangement.Center else Arrangement.Top,
         ) {
@@ -1461,7 +1474,7 @@ internal fun AnswerReadingScreen(
                 Text(text = "“$transcript”", color = WearPalette.TextSecondary,
                     style = questionStyle,
                     textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(minOf(160 * scale, width).dp).testTag("answer_question"))
+                    modifier = Modifier.width(minOf(160 * geo.geoScale, width).dp).testTag("answer_question"))
                 val gap = if (finished && !reading.hasStreamed && questionLineCount == 2 && measured.lineCount > 3) 14 else 8
                 Spacer(Modifier.height((gap * scale).dp))
             }
@@ -1481,7 +1494,7 @@ internal fun AnswerReadingScreen(
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.width(minOf(160 * scale, width).dp).then(
+                                modifier = Modifier.width(minOf(160 * geo.geoScale, width).dp).then(
                                     if (index == 0) Modifier.testTag("answer_question") else Modifier
                                 ),
                             )
@@ -1561,9 +1574,9 @@ internal fun AnswerReadingScreen(
                         val turnMemoryCount = turn.memoryRecallCount
                         if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                modifier = Modifier.fillMaxWidth().padding(top = (2 * scale).dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy((8 * scale).dp),
                             ) {
                                 if (turnMemoryCount != null && turnMemoryCount > 0) {
                                     ProvenanceBadge(
@@ -1649,7 +1662,7 @@ internal fun AnswerReadingScreen(
                 }
             }
             val stopMinHeight = maxOf(48.dp, (44 * scale).dp)
-            val restViewportBottom = containerHeight / 2 + viewportCenterOffsetY.dp + (52.5f * scale).dp
+            val restViewportBottom = containerHeight / 2 + geo.compactCenterOffsetYDp.dp + (geo.compactHeightDp / 2f).dp
             val maxStopBottom = (containerHeight - restViewportBottom - stopMinHeight).coerceAtLeast(0.dp)
             val bottomPadding = if (finished) (2 * scale).dp else minOf((12 * scale).dp, maxStopBottom)
             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = bottomPadding)) {
@@ -1660,17 +1673,13 @@ internal fun AnswerReadingScreen(
                     minHeight = stopMinHeight, fontSize = (15 * scale).sp,
                     contentDescriptionOverride = "Stop response", modifier = Modifier.widthIn(min = (82 * scale).dp))
             }
-            if (scroll.maxValue > 0 && scroll.maxValue < Int.MAX_VALUE) {
-                val trackHeight = 76 * scale
-                val thumbHeight = 26 * scale
-                val fraction = (scroll.value.toFloat() / scroll.maxValue).coerceIn(0f, 1f)
-                Box(Modifier.align(Alignment.CenterEnd).padding(end = (18 * scale).dp)
-                    .size(width = 3.dp, height = trackHeight.dp).clip(CircleShape)
-                    .background(WearPalette.SurfaceTrack).testTag("answer_indicator")) {
-                    Box(Modifier.offset(y = (fraction * (trackHeight - thumbHeight)).dp)
-                        .size(width = 3.dp, height = thumbHeight.dp).background(WearPalette.TextSecondary, CircleShape))
-                }
-            }
+        }
+        if (scroll.maxValue > 0 && scroll.maxValue < Int.MAX_VALUE) {
+            val fraction = (scroll.value.toFloat() / scroll.maxValue).coerceIn(0f, 1f)
+            CurvedScrollIndicator(
+                geometry = geo,
+                scrollFraction = fraction,
+            )
         }
     }
     }

@@ -27,6 +27,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performRotaryScrollInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
@@ -104,12 +106,53 @@ class AnswerReadingScreenTest {
         return node.positionInRoot.y + layout.getLineTop(line)
     }
 
-    private fun saveScreenshot(name: String) {
+    private fun saveScreenshot(name: String): Bitmap {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "wave24_screenshots").apply { mkdirs() }
+        val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "wave25_screenshots").apply { mkdirs() }
         val file = File(dir, "$name.png")
         val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
         FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
+        return bitmap
+    }
+
+    private fun pixelLuma(bitmap: Bitmap, xDp: Float, yDp: Float): Int {
+        val d = compose.density.density
+        val x = (xDp * d).toInt().coerceIn(0, bitmap.width - 1)
+        val y = (yDp * d).toInt().coerceIn(0, bitmap.height - 1)
+        val px = bitmap.getPixel(x, y)
+        val r = (px shr 16) and 0xFF
+        val g = (px shr 8) and 0xFF
+        val b = px and 0xFF
+        return maxOf(r, g, b)
+    }
+
+    private fun indicatorSampleLuma(bitmap: Bitmap, geo: CircularViewportGeometry, angleDeg: Float): Int {
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cx = geo.centerDp + geo.indicatorRadiusDp * kotlin.math.cos(rad).toFloat()
+        val cy = geo.centerDp + geo.indicatorRadiusDp * kotlin.math.sin(rad).toFloat()
+        return pixelLuma(bitmap, cx, cy)
+    }
+
+    private fun hasVisiblePixelInBand(
+        bitmap: Bitmap,
+        minXDp: Float,
+        maxXDp: Float,
+        minYDp: Float,
+        maxYDp: Float,
+        threshold: Int = 20,
+    ): Boolean {
+        val d = compose.density.density
+        val x0 = (minXDp * d).toInt().coerceIn(0, bitmap.width - 1)
+        val x1 = (maxXDp * d).toInt().coerceIn(0, bitmap.width - 1)
+        val y0 = (minYDp * d).toInt().coerceIn(0, bitmap.height - 1)
+        val y1 = (maxYDp * d).toInt().coerceIn(0, bitmap.height - 1)
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val px = bitmap.getPixel(x, y)
+                if (maxOf((px shr 16) and 0xFF, (px shr 8) and 0xFF, px and 0xFF) >= threshold) return true
+            }
+        }
+        return false
     }
 
     @Test
@@ -243,7 +286,23 @@ class AnswerReadingScreenTest {
         compose.waitForIdle()
         assertEquals(0f, reading.controlsAlpha, 0.05f)
         compose.onNodeWithContentDescription("Reply").assertIsNotEnabled()
-        saveScreenshot("05_coffee_text_only_240dp")
+        val hiddenBitmap = saveScreenshot("05_coffee_text_only_240dp")
+        val geo240 = CircularViewportGeometry.forDisplay(240f)
+        // Curved indicator stays visible at 3 o'clock while controls are hidden
+        val midIndicatorLuma = indicatorSampleLuma(hiddenBitmap, geo240, 0f)
+        assertTrue("Expected curved indicator visible while controls hidden (luma=$midIndicatorLuma)", midIndicatorLuma >= 30)
+        // Text extends into the circular region outside compact viewport [65, 170]
+        assertTrue(
+            "Expected text visible above y=65 in full-screen reading",
+            hasVisiblePixelInBand(hiddenBitmap, 40f, 200f, 32f, 62f),
+        )
+        assertTrue(
+            "Expected text visible below y=170 in full-screen reading",
+            hasVisiblePixelInBand(hiddenBitmap, 40f, 200f, 173f, 205f),
+        )
+        // Outside display circle remains black (no corner leak)
+        assertEquals(0, pixelLuma(hiddenBitmap, 10f, 10f))
+        assertEquals(0, pixelLuma(hiddenBitmap, 230f, 230f))
 
         val viewportBounds = compose.onNodeWithTag("answer_viewport").fetchSemanticsNode().boundsInRoot
         val viewportCenterY = (viewportBounds.top + viewportBounds.bottom) / 2f
@@ -282,7 +341,12 @@ class AnswerReadingScreenTest {
         compose.waitForIdle()
         assertEquals(1f, reading.controlsAlpha, 0.01f)
         assertEquals("Restored anchor drift", beforeY, lineScreenY("answer_text", anchorOffset), 1f)
-        saveScreenshot("06_coffee_restored_240dp")
+        val restoredBitmap = saveScreenshot("06_coffee_restored_240dp")
+        // Outside compact viewport [65, 170] in text column edges stays clipped when controls restored
+        assertFalse(
+            "Expected text hidden in left band above y=65 after restore",
+            hasVisiblePixelInBand(restoredBitmap, 36f, 80f, 25f, 62f),
+        )
 
         // Tap while hidden restores controls and consumes tap; second tap triggers Reply
         compose.onNodeWithTag("answer_viewport").performTouchInput {
@@ -544,5 +608,158 @@ class AnswerReadingScreenTest {
         compose.onNodeWithTag("answer_text").performTouchInput { click(center) }
         compose.waitForIdle()
         assertTrue("Tap inside answer_text failed to restore controls!", reading.controlsVisible)
+    }
+
+    @Test
+    fun longUrlsWrapWithoutHorizontalScrollAndThumbTracksBothLimits() {
+        compose.mainClock.autoAdvance = false
+        val longUrl = "https://very-long-subdomain.example.com/calendar/events/2026/12/26/morning-standup-with-team?ref=wearosharness&token=abcdef1234567890"
+        val unbroken = "SUPERCALIFRAGILISTICEXPIALIDOCIOUS_UNBROKEN_TOKEN_1234567890"
+        val body = "Check $longUrl and code $unbroken before leaving today. $coffeeAnswer"
+        lateinit var reading: AnswerReadingState
+        compose.setContent {
+            WearHarnessTheme {
+                reading = rememberAnswerReadingState("long-url", finished = true)
+                Box(Modifier.size(240.dp)) {
+                    AnswerReadingScreen(null, answer(body, "Link?", clientCaptureId = "long-url"), reading, {}, {})
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(100)
+        compose.waitForIdle()
+        val geo = CircularViewportGeometry.forDisplay(240f)
+        val colWidthPx = with(compose.density) { geo.columnWidthDp.dp.toPx() }
+        val topLayout = textLayout("answer_text")
+        for (i in 0 until topLayout.lineCount) {
+            assertTrue(
+                "Line $i overflows column width (${topLayout.getLineRight(i)} > $colWidthPx)",
+                topLayout.getLineRight(i) <= colWidthPx + 1.5f,
+            )
+        }
+        val initialX = compose.onNodeWithTag("answer_text").fetchSemanticsNode().positionInRoot.x
+        // Horizontal gestures do not scroll vertically or shift content horizontally
+        compose.onNodeWithTag("answer_viewport").performTouchInput { swipeLeft(durationMillis = 200) }
+        compose.waitForIdle()
+        assertEquals(0, reading.scroll.value)
+        assertEquals(initialX, compose.onNodeWithTag("answer_text").fetchSemanticsNode().positionInRoot.x, 0.5f)
+        compose.onNodeWithTag("answer_viewport").performTouchInput { swipeRight(durationMillis = 200) }
+        compose.waitForIdle()
+        assertEquals(0, reading.scroll.value)
+        assertEquals(initialX, compose.onNodeWithTag("answer_text").fetchSemanticsNode().positionInRoot.x, 0.5f)
+
+        // Thumb at top limit (fraction = 0)
+        val topBitmap = saveScreenshot("09_long_url_top_240dp")
+        val thumbTopAngle = geo.trackStartDeg + 4f
+        val thumbBotAngle = geo.trackStartDeg + geo.trackSweepDeg - 4f
+        assertTrue(
+            "Expected thumb brighter than track at top limit",
+            indicatorSampleLuma(topBitmap, geo, thumbTopAngle) > indicatorSampleLuma(topBitmap, geo, thumbBotAngle) + 40,
+        )
+
+        // First line sits inside the clear center (y >= 65 dp)
+        val firstLineTopDp = lineScreenY("answer_text", 0) / compose.density.density
+        assertTrue("First line should start in clear center (>= 64 dp), got $firstLineTopDp", firstLineTopDp >= 64f)
+
+        // Scroll to bottom limit and verify thumb moves to bottom endpoint + wrapping unchanged
+        compose.runOnIdle { reading.scroll.dispatchRawDelta(reading.scroll.maxValue.toFloat()) }
+        compose.waitForIdle()
+        val bottomBitmap = saveScreenshot("10_long_url_bottom_240dp")
+        assertTrue(
+            "Expected thumb brighter than track at bottom limit",
+            indicatorSampleLuma(bottomBitmap, geo, thumbBotAngle) > indicatorSampleLuma(bottomBitmap, geo, thumbTopAngle) + 40,
+        )
+        val bottomLayout = textLayout("answer_text")
+        assertEquals(topLayout.lineCount, bottomLayout.lineCount)
+        val lastLineBottomPx = compose.onNodeWithTag("answer_text").fetchSemanticsNode().positionInRoot.y +
+            bottomLayout.getLineBottom(bottomLayout.lineCount - 1)
+        val lastLineBottomDp = lastLineBottomPx / compose.density.density
+        assertTrue("Last line should end in clear center (<= 171 dp), got $lastLineBottomDp", lastLineBottomDp <= 171f)
+    }
+
+    @Test
+    fun reopenedHistoryThreadSupportsFullScreenReadingWithoutAnchorDrift() {
+        compose.mainClock.autoAdvance = false
+        val turns = listOf(
+            ConversationTurn(
+                clientCaptureId = "h2",
+                question = "Follow up on coffee and links",
+                answer = coffeeAnswer.repeat(2),
+                createdAt = "2026-12-26T00:00:00Z",
+                actions = listOf(
+                    CaptureActionDto(
+                        domain = "tasks",
+                        op = "create",
+                        title = "Stop by Blue Bottle",
+                        externalId = "task-2",
+                        backend = "google_tasks",
+                        detail = "Added",
+                    ),
+                ),
+                searchUsed = true,
+                searchSourceCount = 2,
+                captureId = "t2",
+                outcome = "answered",
+                memoryRecallCount = 1,
+            ),
+            ConversationTurn(
+                clientCaptureId = "h1",
+                question = "Earlier question",
+                answer = "Earlier reply text.",
+                createdAt = "2026-12-25T23:55:00Z",
+                actions = emptyList(),
+                searchUsed = false,
+                captureId = "t1",
+                outcome = "answered",
+            ),
+        )
+        lateinit var reading: AnswerReadingState
+        compose.setContent {
+            WearHarnessTheme {
+                reading = rememberAnswerReadingState("hist-full", finished = true)
+                Box(Modifier.size(240.dp)) {
+                    AnswerReadingScreen(
+                        streaming = null,
+                        answer = answer(
+                            text = turns.first().answer.orEmpty(),
+                            transcript = turns.first().question,
+                            clientCaptureId = "hist-full",
+                            searchUsed = true,
+                            searchSourceCount = 2,
+                            memoryRecallCount = 1,
+                            fromHistory = true,
+                            historyTurns = turns,
+                        ),
+                        reading = reading,
+                        onBack = {},
+                        onAction = {},
+                    )
+                }
+            }
+        }
+        compose.mainClock.advanceTimeBy(100)
+        compose.waitForIdle()
+        val beforeLines = textLayout("answer_text").lineCount
+        compose.onNodeWithTag("answer_viewport").performTouchInput {
+            down(center)
+            moveBy(Offset(0f, -80f))
+            advanceEventTime(200)
+        }
+        compose.waitForIdle()
+        assertFalse(reading.controlsVisible)
+        repeat(12) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        val geo = CircularViewportGeometry.forDisplay(240f, CircularViewportGeometry.REF_HISTORY_COLUMN_WIDTH_DP)
+        val hiddenBitmap = saveScreenshot("11_history_fullscreen_240dp")
+        assertTrue(indicatorSampleLuma(hiddenBitmap, geo, 0f) >= 30)
+        assertEquals(beforeLines, textLayout("answer_text").lineCount)
+        val (anchorOffset, beforeY) = centerLineScreenY("answer_text", 120f * compose.density.density)
+        compose.onNodeWithTag("answer_viewport").performTouchInput { up() }
+        compose.mainClock.advanceTimeBy(700)
+        compose.waitForIdle()
+        repeat(10) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        assertTrue(reading.controlsVisible)
+        assertEquals("History restore drift", beforeY, lineScreenY("answer_text", anchorOffset), 1f)
+        assertEquals(beforeLines, textLayout("answer_text").lineCount)
     }
 }
