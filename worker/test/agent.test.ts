@@ -1060,6 +1060,69 @@ describe("capture agent (pure dynamic MCP)", () => {
     }
   });
 
+  it("extracts queries and search suggestions from GOOGLE_SEARCH_WEB tool parts when groundingMetadata is absent", async () => {
+    const finalJson = JSON.stringify({
+      status: "ok",
+      transcript: "best ramen",
+      display_summary: "Ramen spots",
+      display_subtitle: "",
+      answer: "Try Ippudo or Ichiran.",
+    });
+    const { journal, store } = makeMemoryJournal();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      createRoutingFetch([
+        new Response(JSON.stringify({
+          candidates: [{
+            finishReason: "STOP",
+            content: {
+              role: "model",
+              parts: [
+                {
+                  toolCall: {
+                    id: "call-1",
+                    toolType: "GOOGLE_SEARCH_WEB",
+                    args: { queries: ["best ramen nyc"] },
+                  },
+                },
+                {
+                  toolResponse: {
+                    id: "call-1",
+                    toolType: "GOOGLE_SEARCH_WEB",
+                    response: {
+                      search_suggestions: {
+                        htmls: ["<div>chips</div>"],
+                        webSearchQueries: [{ query: "best ramen nyc", uri: "https://www.google.com/search?q=ramen" }],
+                      },
+                    },
+                  },
+                },
+                { text: finalJson },
+              ],
+            },
+          }],
+        })),
+      ]);
+      const result = await runCaptureAgent(
+        { ...env, GEMINI_SEARCH_ENABLED: "true" },
+        userId,
+        { ...input, clientCaptureId: `cap-toolpart-attr-${seq}` },
+        journal,
+      );
+      expect(result).toMatchObject({
+        status: "ok",
+        answer: "Try Ippudo or Ichiran.",
+        search_used: true,
+        search_suggestions_html: "<div>chips</div>",
+      });
+      expect(result.search_source_count).toBeUndefined();
+      expect(store.get("search-nonreplayable")).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("rejects unknown non-MCP tool names and empty transcripts", async () => {
     createRoutingFetch([reply(call("delete_note", { note_id: "1" }))]);
     await expect(runCaptureAgent(env, userId, input)).rejects.toMatchObject({ status: 502, service: "gemini" });

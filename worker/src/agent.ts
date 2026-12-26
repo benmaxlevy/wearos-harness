@@ -23,6 +23,7 @@ import type {
   GeminiContent,
   GeminiGenerateResponse,
   GeminiFunctionDeclaration,
+  GeminiGroundingMetadata,
   GeminiJournalTurn,
   GeminiToolDiscovery,
   GeminiPart,
@@ -206,7 +207,106 @@ function sanitizeKeyList(value: unknown, max = 16): string[] {
   return Object.keys(value).slice(0, max).map((key) => key.slice(0, 64));
 }
 
-function summarizeNestedServerPayload(value: unknown) {
+function hasNonEmptyString(values: unknown): boolean {
+  return Array.isArray(values) && values.some((value) => typeof value === "string" && value.trim().length > 0);
+}
+
+function extractSuggestionsHtml(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    return value.trim() ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    const joined = value
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .join("\n");
+    return joined || undefined;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (typeof record.renderedContent === "string" && record.renderedContent.trim()) {
+      return record.renderedContent;
+    }
+    if (Array.isArray(record.htmls)) {
+      const joined = record.htmls
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .join("\n");
+      if (joined) return joined;
+    }
+  }
+  return undefined;
+}
+
+function extractSearchAttribution(
+  metadata: GeminiGroundingMetadata | undefined,
+  parts: GeminiPart[],
+): { hasQueries: boolean; suggestionsHtml?: string } {
+  let hasQueries = hasNonEmptyString(metadata?.webSearchQueries);
+  let suggestionsHtml =
+    typeof metadata?.searchEntryPoint?.renderedContent === "string" &&
+    metadata.searchEntryPoint.renderedContent.trim()
+      ? metadata.searchEntryPoint.renderedContent
+      : undefined;
+
+  for (const part of parts) {
+    if (!isServerToolPart(part)) continue;
+    if ("toolCall" in part && part.toolCall && typeof part.toolCall === "object" && !Array.isArray(part.toolCall)) {
+      const call = part.toolCall as Record<string, unknown>;
+      const isGoogleSearch = call.toolType === undefined || call.toolType === "GOOGLE_SEARCH_WEB";
+      const args = call.args;
+      if (isGoogleSearch && args && typeof args === "object" && !Array.isArray(args)) {
+        if (hasNonEmptyString((args as Record<string, unknown>).queries)) {
+          hasQueries = true;
+        }
+      }
+    }
+    if (
+      "toolResponse" in part &&
+      part.toolResponse &&
+      typeof part.toolResponse === "object" &&
+      !Array.isArray(part.toolResponse)
+    ) {
+      const resp = part.toolResponse as Record<string, unknown>;
+      const isGoogleSearch = resp.toolType === undefined || resp.toolType === "GOOGLE_SEARCH_WEB";
+      const body = resp.response ?? resp.result;
+      if (isGoogleSearch && body && typeof body === "object" && !Array.isArray(body)) {
+        const searchSuggestions = (body as Record<string, unknown>).search_suggestions;
+        if (searchSuggestions !== undefined) {
+          if (!suggestionsHtml) {
+            suggestionsHtml = extractSuggestionsHtml(searchSuggestions);
+          }
+          if (
+            !hasQueries &&
+            searchSuggestions &&
+            typeof searchSuggestions === "object" &&
+            !Array.isArray(searchSuggestions)
+          ) {
+            const queries = (searchSuggestions as Record<string, unknown>).webSearchQueries;
+            if (
+              Array.isArray(queries) &&
+              queries.some((entry) =>
+                typeof entry === "string"
+                  ? entry.trim().length > 0
+                  : entry &&
+                    typeof entry === "object" &&
+                    typeof (entry as Record<string, unknown>).query === "string" &&
+                    ((entry as Record<string, unknown>).query as string).trim().length > 0,
+              )
+            ) {
+              hasQueries = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    hasQueries,
+    ...(suggestionsHtml ? { suggestionsHtml } : {}),
+  };
+}
+
+function summarizeNestedServerPayload(value: unknown, depth = 0): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
   if (value === null) return { type: "null" as const };
   if (Array.isArray(value)) return { type: "array" as const, length: value.length };
@@ -227,6 +327,10 @@ function summarizeNestedServerPayload(value: unknown) {
             return isUpperCode(err.code) ? err.code : isUpperCode(err.status) ? err.status : undefined;
           })()
         : undefined;
+    const suggestionsSummary =
+      depth === 0 && record.search_suggestions !== undefined
+        ? summarizeNestedServerPayload(record.search_suggestions, depth + 1)
+        : undefined;
     return {
       type: "object" as const,
       keys,
@@ -235,6 +339,7 @@ function summarizeNestedServerPayload(value: unknown) {
       ...(outcomeCode ? { outcomeCode } : {}),
       ...(record.error !== undefined ? { hasError: true } : {}),
       ...(errorCode ? { errorCode } : {}),
+      ...(suggestionsSummary ? { searchSuggestions: suggestionsSummary } : {}),
     };
   }
   if (typeof value === "string") return { type: "string" as const, length: value.length };
@@ -790,12 +895,10 @@ export async function runCaptureAgent(
           if (!searched && journal) await journal.put("search-nonreplayable", true);
           throw new UpstreamError(409, "search_mixed_unavailable");
         }
+        const attribution = extractSearchAttribution(metadata, cleanContent.parts);
         const candidateSuggestions =
-          Array.isArray(metadata?.webSearchQueries) &&
-          metadata.webSearchQueries.some((q) => typeof q === "string" && q.trim()) &&
-          typeof metadata.searchEntryPoint?.renderedContent === "string" &&
-          metadata.searchEntryPoint.renderedContent.trim()
-            ? metadata.searchEntryPoint.renderedContent
+          attribution.hasQueries && attribution.suggestionsHtml
+            ? attribution.suggestionsHtml
             : undefined;
         emitStage("searching_web", "Searching the web...");
         if (!searched && journal) await journal.put("search-nonreplayable", true);
