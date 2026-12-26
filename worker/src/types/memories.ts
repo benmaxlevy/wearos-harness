@@ -17,6 +17,7 @@ export type MemoryMutationIdentity = {
   fingerprint: string;
   notificationEventId?: string;
   extractionClaim?: { jobId: string; leaseToken: string };
+  captureLeaseToken?: string;
 };
 
 export type MemoryInput = {

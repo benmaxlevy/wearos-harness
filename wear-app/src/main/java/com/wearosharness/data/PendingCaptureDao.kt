@@ -24,6 +24,7 @@ interface PendingCaptureDao {
     suspend fun completeBackgroundCapture(ownerUserId: String, clientCaptureId: String, conversationId: String?) {
         val pending = getById(clientCaptureId) ?: return
         if (pending.ownerUserId != ownerUserId) return
+        if (pending.status == CaptureSyncStatus.STOP_PENDING.name) return
         if (conversationId != null) insertUnread(UnreadAnswerEntity(ownerUserId, clientCaptureId, conversationId))
         deleteById(clientCaptureId)
     }
@@ -55,6 +56,17 @@ interface PendingCaptureDao {
         clientCaptureId: String,
         status: String,
         lastError: String?,
+    )
+
+    @Query(
+        "UPDATE pending_captures SET status = :status, lastError = :lastError, transcript = :transcript, " +
+            "connectionId = NULL, connectionName = NULL WHERE clientCaptureId = :clientCaptureId",
+    )
+    suspend fun updateStopPending(
+        clientCaptureId: String,
+        status: String,
+        lastError: String?,
+        transcript: String?,
     )
 
     @Query(

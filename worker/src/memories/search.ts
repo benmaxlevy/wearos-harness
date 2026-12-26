@@ -17,7 +17,7 @@ export async function searchMemories(
     tags.every(tag => memory.tags.some(value => value.toLocaleLowerCase("en-US") === tag));
 
   const vectorPromise = query.trim() && env.MEMORY_VECTORS
-    ? queryMemoryVectors(env.MEMORY_VECTORS, env.GEMINI_API_KEY, userId, query).catch(() => null)
+    ? queryMemoryVectors(env.MEMORY_VECTORS, env.GEMINI_API_KEY, userId, query, 50, env.captureFetch).catch(() => null)
     : Promise.resolve(null);
   const lexical = (await searchMemoryKeywords(env.DB, userId, query, 200, {
     tags, from: options.from, to: options.to,

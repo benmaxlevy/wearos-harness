@@ -1049,6 +1049,8 @@ export type DynamicMcpDispatchOptions = {
   maxCatalogTools?: number;
   maxResultChars?: number;
   nowIso?: string;
+  checkAdmission?: () => Promise<boolean>;
+  leaseToken?: string;
   connectMcpClientFn?: (options: McpClientOptions) => Promise<McpClientSession>;
   getAuthHeadersFn?: (
     db: D1Database,

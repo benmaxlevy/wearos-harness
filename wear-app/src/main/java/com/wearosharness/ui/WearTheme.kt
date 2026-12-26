@@ -1,6 +1,7 @@
 package com.wearosharness.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
@@ -154,7 +155,9 @@ fun WearPillButton(
     showUnreadDot: Boolean = false,
     contentDescriptionOverride: String? = null,
     minHeight: Dp = 40.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.sp,
     contentColor: Color? = null,
+    borderColor: Color? = null,
     leadingContent: (@Composable () -> Unit)? = null,
 ) {
     val bg = if (isPrimary) WearPalette.Primary else WearPalette.Surface
@@ -183,6 +186,13 @@ fun WearPillButton(
                 )
                 .clip(RoundedCornerShape(999.dp))
                 .background(if (enabled) bg else WearPalette.SurfaceAlt)
+                .then(
+                    if (borderColor != null && enabled) {
+                        Modifier.border(1.dp, borderColor, RoundedCornerShape(999.dp))
+                    } else {
+                        Modifier
+                    },
+                )
                 .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
@@ -204,7 +214,7 @@ fun WearPillButton(
                 Text(
                     text = text,
                     color = if (enabled) fg else WearPalette.TextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = fontSize,
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
                 )
@@ -260,36 +270,45 @@ fun WearCircleButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
+    touchTargetSize: Dp = size,
     iconSize: Dp = 22.dp,
     backgroundColor: Color = WearPalette.SurfaceAlt,
     tint: Color = WearPalette.TextPrimary,
     showUnreadDot: Boolean = false,
     overlay: (@Composable BoxScope.() -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
     Box(
         modifier = modifier
-            .size(size)
+            .size(maxOf(size, touchTargetSize))
             .clip(CircleShape)
-            .background(backgroundColor)
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = tint,
-            modifier = Modifier.size(iconSize),
-        )
-        if (showUnreadDot) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(8.dp)
-                    .background(WearPalette.UnreadDot, CircleShape)
-                    .semantics { this.contentDescription = "Unread answer" },
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(backgroundColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(iconSize),
             )
+            if (showUnreadDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(8.dp)
+                        .background(WearPalette.UnreadDot, CircleShape)
+                        .semantics { this.contentDescription = "Unread answer" },
+                )
+            }
+            overlay?.invoke(this)
         }
-        overlay?.invoke(this)
     }
 }

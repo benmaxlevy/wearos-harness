@@ -84,6 +84,22 @@ class InMemoryPendingCaptureDao : PendingCaptureDao {
         rows[clientCaptureId] = existing.copy(status = status, lastError = lastError)
     }
 
+    override suspend fun updateStopPending(
+        clientCaptureId: String,
+        status: String,
+        lastError: String?,
+        transcript: String?,
+    ) {
+        val existing = rows[clientCaptureId] ?: return
+        rows[clientCaptureId] = existing.copy(
+            status = status,
+            lastError = lastError,
+            transcript = transcript,
+            connectionId = null,
+            connectionName = null,
+        )
+    }
+
     override suspend fun updateAuthPaused(
         clientCaptureId: String,
         status: String,

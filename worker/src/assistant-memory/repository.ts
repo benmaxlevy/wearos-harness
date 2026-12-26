@@ -1,5 +1,6 @@
 import { prepareOutboxInsert } from '../outbox';
-import { primaryD1 } from "../db";
+import { admitCaptureWork, primaryD1 } from "../db";
+import { CaptureStoppedError } from "../utils/http";
 import type { MemoryMutationIdentity, MemoryMutationResult } from "../types/memories";
 
 import type { AssistantMemory, AssistantMemoryInput, AssistantMemorySource } from "../types/assistant-memory";
@@ -82,12 +83,13 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   const stmts: D1PreparedStatement[] = [
     db.prepare(`INSERT OR IGNORE INTO assistant_memory_mutation_replay
       (user_id,client_capture_id,step_key,operation,fingerprint,memory_id,version,claim_token)
-      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity} ${identity.extractionClaim ? `AND EXISTS(SELECT 1 FROM outbox WHERE job_id=? AND user_id=? AND job_type='memory.extract' AND dedupe_key=? AND status='processing' AND lease_token=? AND lease_expires_at>?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)` : ''} ${identity.notificationEventId ? `AND EXISTS(SELECT 1 FROM memory_notification_events e JOIN memory_notification_items i ON i.event_id=e.event_id WHERE e.event_id=? AND e.user_id=? AND i.memory_id=? AND e.expires_at>? AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures d WHERE d.user_id=e.user_id AND d.client_capture_id=e.capture_id))` : ''}`).bind(
+      SELECT ?,?,?,?,?,?,?,? WHERE ${condition} ${capacity} ${identity.extractionClaim ? `AND EXISTS(SELECT 1 FROM outbox WHERE job_id=? AND user_id=? AND job_type='memory.extract' AND dedupe_key=? AND status='processing' AND lease_token=? AND lease_expires_at>?) AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)` : ''} ${identity.notificationEventId ? `AND EXISTS(SELECT 1 FROM memory_notification_events e JOIN memory_notification_items i ON i.event_id=e.event_id WHERE e.event_id=? AND e.user_id=? AND i.memory_id=? AND e.expires_at>? AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures d WHERE d.user_id=e.user_id AND d.client_capture_id=e.capture_id))` : ''} ${identity.captureLeaseToken !== undefined ? `AND EXISTS(SELECT 1 FROM capture_state cs WHERE cs.user_id=? AND cs.client_capture_id=? AND cs.lease_token=? AND cs.stop_requested_at IS NULL AND cs.response_json IS NULL)` : ''}`).bind(
       userId, identity.clientCaptureId, identity.stepKey, op, identity.fingerprint, id,
       version, token, userId, id, ...(op === "create" ? [userId, id] : [expected]),
       ...(data?.core ? [userId, id, data.content, CORE_PROFILE_TOKEN_LIMIT] : []),
       ...(identity.extractionClaim ? [identity.extractionClaim.jobId, userId, identity.clientCaptureId, identity.extractionClaim.leaseToken, Date.now(), userId, identity.clientCaptureId] : []),
       ...(identity.notificationEventId ? [identity.notificationEventId, userId, id, Date.now()] : []),
+      ...(identity.captureLeaseToken !== undefined ? [userId, identity.clientCaptureId, identity.captureLeaseToken] : []),
     ),
   ];
   if (!unchanged) {
@@ -124,6 +126,12 @@ async function mutate(db: D1Database, userId: string, id: string, op: Op, expect
   await db.batch(stmts);
   const row = await replay(db, userId, identity);
   if (!row) {
+    if (
+      identity.captureLeaseToken !== undefined &&
+      !(await admitCaptureWork(db, userId, identity.clientCaptureId, identity.captureLeaseToken))
+    ) {
+      throw new CaptureStoppedError();
+    }
     const current = await getAssistantMemory(db, userId, id);
     if (data?.core && ((op === "create" && !current) || (op === "update" && current?.version === expected))) throw new Error(`Core profile exceeds ${CORE_PROFILE_TOKEN_LIMIT} estimated tokens; shorten or unpin a memory`);
     throw new MemoryMutationConflict("Memory not found or version conflict");

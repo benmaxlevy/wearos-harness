@@ -1,5 +1,7 @@
 package com.wearosharness.ui
 
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.layout.onGloballyPositioned
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -33,18 +35,23 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import kotlin.math.hypot
+import kotlin.math.sqrt
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -64,6 +71,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
@@ -78,7 +86,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -256,6 +270,10 @@ class CaptureActivity : ComponentActivity() {
                     },
                     onRelinkWatch = { controller.requestRelink() },
                     onClose = { finish() },
+                    onCancelStreaming = { controller.cancelStreamingCapture() },
+                    onStopCapture = { lifecycleScope.launch { controller.stopActiveCapture() } },
+                    onStopDismiss = { controller.dismissStop() },
+                    onStoppedHistory = { lifecycleScope.launch { controller.openStoppedHistory() } },
                     onAnswerBack = { controller.dismissAnswer() },
                     onHistory = { lifecycleScope.launch { controller.openHistory() } },
                     onHistoryBack = { controller.dismissHistory() },
@@ -648,6 +666,10 @@ private fun CaptureScreenContent(
     onRetryQueued: () -> Unit,
     onRelinkWatch: () -> Unit,
     onClose: () -> Unit,
+    onCancelStreaming: () -> Unit,
+    onStopCapture: () -> Unit,
+    onStopDismiss: () -> Unit,
+    onStoppedHistory: () -> Unit,
     onAnswerBack: () -> Unit,
     onHistory: () -> Unit,
     onHistoryBack: () -> Unit,
@@ -671,6 +693,12 @@ private fun CaptureScreenContent(
         )
         return
     }
+    val readingId = when (state) {
+        is CaptureState.StreamingAnswer -> state.clientCaptureId
+        is CaptureState.Answer -> state.clientCaptureId.ifBlank { state.conversationId.orEmpty() }
+        else -> null
+    }
+    val reading = rememberAnswerReadingState(readingId, state is CaptureState.Answer)
     when (state) {
         is CaptureState.LinkRequired -> LinkWatchScreen(
             state = state,
@@ -715,9 +743,35 @@ private fun CaptureScreenContent(
             onCancel = onCancelRecording,
         )
 
-        is CaptureState.Uploading -> ProgressScreen(label = "Working…")
+        is CaptureState.Uploading -> UploadingStageScreen(
+            state = state,
+            onBack = onCancelStreaming,
+            onStop = onStopCapture,
+        )
 
-        is CaptureState.Answer -> AnswerScreen(state, onAnswerBack, onStartRecording, onVibrate)
+        is CaptureState.StreamingAnswer -> AnswerReadingScreen(
+            streaming = state, answer = null, reading = reading,
+            onBack = onCancelStreaming, onAction = onStopCapture,
+        )
+
+        is CaptureState.Stopping -> StoppingScreen(state = state)
+
+        is CaptureState.StopPending -> StopPendingScreen(
+            state = state,
+            onBack = onStopDismiss,
+        )
+
+        is CaptureState.Stopped -> StoppedScreen(
+            state = state,
+            onHistory = onStoppedHistory,
+            onBack = onStopDismiss,
+        )
+
+        is CaptureState.Answer -> {
+            LaunchedEffect(state.clientCaptureId) { onVibrate(longArrayOf(0, 35)) }
+            AnswerReadingScreen(streaming = null, answer = state, reading = reading,
+                onBack = onAnswerBack, onAction = onStartRecording)
+        }
 
         is CaptureState.Confirmed -> {
             val hapticKey = state.clientCaptureId.ifBlank { state.captureId }
@@ -801,6 +855,7 @@ private fun ReadyScreen(
                 enabled = !state.isSyncingQueued,
                 icon = if (state.isSyncingQueued) null else WearIcons.Sync,
                 contentColor = if (state.isSyncingQueued) null else WearPalette.Warning,
+                borderColor = if (state.isSyncingQueued) null else WearPalette.Warning,
                 leadingContent = if (state.isSyncingQueued) {
                     {
                         CircularProgressIndicator(
@@ -818,7 +873,8 @@ private fun ReadyScreen(
             if (state.queueSyncError != null && !state.isSyncingQueued) {
                 Text(
                     text = state.queueSyncError,
-                    style = MaterialTheme.typography.caption2,
+                    fontSize = (11 * scale).sp,
+                    fontWeight = FontWeight.Medium,
                     color = WearPalette.Warning,
                     textAlign = TextAlign.Center,
                 )
@@ -1035,237 +1091,586 @@ private fun RecordingScreen(
 }
 
 @Composable
-private fun AnswerScreen(
-    state: CaptureState.Answer,
+private fun UploadingStageScreen(
+    state: CaptureState.Uploading,
     onBack: () -> Unit,
-    onMic: () -> Unit,
-    onVibrate: (LongArray) -> Unit,
+    onStop: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
     val scale = rememberWatchScale()
-    val scroll = androidx.compose.runtime.key(state.clientCaptureId) { rememberScrollState() }
-    val scope = rememberCoroutineScope()
-    val focus = remember { FocusRequester() }
-    val isMultiTurn = state.fromHistory && state.historyTurns.size > 1
-    LaunchedEffect(state.clientCaptureId) { onVibrate(longArrayOf(0, 35)); focus.requestFocus() }
-    Box(Modifier.fillMaxSize().background(WearPalette.Background)) {
+    val stageText = state.stageLabel?.takeIf { it.isNotBlank() } ?: "Thinking..."
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WearPalette.Background),
+    ) {
         Column(
-            Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
                 .padding(
-                    start = (32 * scale).dp,
-                    end = (32 * scale).dp,
-                    top = (56 * scale).dp,
-                    bottom = (64 * scale).dp,
-                )
-                .focusRequester(focus)
-                .onRotaryScrollEvent { event ->
-                    scope.launch { scroll.scrollBy(event.verticalScrollPixels) }
-                    true
-                }
-                .focusable()
-                .verticalScroll(scroll),
+                    top = (36 * scale).dp,
+                    start = (28 * scale).dp,
+                    end = (28 * scale).dp,
+                    bottom = (14 * scale).dp,
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = if (isMultiTurn) Arrangement.Top else Arrangement.Center,
         ) {
-            if (state.fromHistory && state.historyTurns.isNotEmpty()) {
-                state.historyTurns.forEachIndexed { index, turn ->
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy((10 * scale).dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size((38 * scale).dp),
+                    indicatorColor = WearPalette.Primary,
+                    trackColor = Color.Transparent,
+                    strokeWidth = 3.dp,
+                )
+                Box(
+                    modifier = if (transcriptText != null) {
+                        Modifier.fillMaxWidth().heightIn(min = (44 * scale).dp)
+                    } else {
+                        Modifier.fillMaxWidth()
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
-                        text = turn.question,
-                        color = WearPalette.Primary,
-                        fontSize = (13 * scale).sp,
+                        text = stageText,
+                        fontSize = (16 * scale).sp,
+                        lineHeight = (22 * scale).sp,
+                        color = WearPalette.TextPrimary,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (!turn.answer.isNullOrBlank()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = turn.answer,
-                            color = WearPalette.TextPrimary,
-                            fontSize = (16 * scale).sp,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (turn.actions.isNotEmpty()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = "✓ " + turn.actions.joinToString { formatActionLine(it) },
-                            color = WearPalette.Success,
-                            fontSize = (13 * scale).sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    val writeMcp = turn.mcpActions.filter { !it.isReadOnly && !it.isError }
-                    if (writeMcp.isNotEmpty()) {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = "✓ " + writeMcp.joinToString { formatActionLine(it) },
-                            color = WearPalette.Success,
-                            fontSize = (13 * scale).sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (turn.errorCode == "write_outcome_unknown" || turn.outcome == "unknown") {
-                        Spacer(Modifier.height((2 * scale).dp))
-                        Text(
-                            text = "Outcome unknown",
-                            color = WearPalette.Warning,
-                            fontSize = (12 * scale).sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    val turnMemoryCount = turn.memoryRecallCount
-                    if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (turnMemoryCount != null && turnMemoryCount > 0) {
-                                ProvenanceBadge(
-                                    icon = WearIcons.Brain,
-                                    contentDescription = "Memories used",
-                                    count = turnMemoryCount,
-                                    iconSize = (14 * scale).dp,
-                                    fontSize = (12 * scale).sp,
-                                )
+                }
+                if (transcriptText != null) {
+                    Text(
+                        text = "“$transcriptText”",
+                        fontSize = (13 * scale).sp,
+                        lineHeight = (18 * scale).sp,
+                        color = WearPalette.TextSecondary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            WearPillButton(
+                text = "Stop",
+                onClick = onStop,
+                minHeight = (44 * scale).dp,
+                fontSize = (15 * scale).sp,
+                contentDescriptionOverride = "Stop response",
+                modifier = Modifier.widthIn(min = (82 * scale).dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StoppingScreen(state: CaptureState.Stopping) {
+    val scale = rememberWatchScale()
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    WearScrollableColumn(
+        horizontalPadding = (28 * scale).dp,
+        verticalPadding = (28 * scale).dp,
+        spacing = (10 * scale).dp,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size((38 * scale).dp),
+            indicatorColor = WearPalette.Primary,
+            trackColor = Color.Transparent,
+            strokeWidth = 3.dp,
+        )
+        Text(
+            text = "Stopping…",
+            fontSize = (16 * scale).sp,
+            lineHeight = (22 * scale).sp,
+            color = WearPalette.TextPrimary,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
+        if (transcriptText != null) {
+            Text(
+                text = "“$transcriptText”",
+                fontSize = (13 * scale).sp,
+                lineHeight = (18 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StopPendingScreen(
+    state: CaptureState.StopPending,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scale = rememberWatchScale()
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    WearScrollableColumn(
+        horizontalPadding = (28 * scale).dp,
+        verticalPadding = (28 * scale).dp,
+        spacing = (8 * scale).dp,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size((38 * scale).dp),
+            indicatorColor = WearPalette.Primary,
+            trackColor = Color.Transparent,
+            strokeWidth = 3.dp,
+        )
+        Text(
+            text = "Stop pending",
+            fontSize = (16 * scale).sp,
+            lineHeight = (22 * scale).sp,
+            color = WearPalette.TextPrimary,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
+        if (transcriptText != null) {
+            Text(
+                text = "“$transcriptText”",
+                fontSize = (13 * scale).sp,
+                lineHeight = (18 * scale).sp,
+                color = WearPalette.TextSecondary,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            text = "Retrying on reconnect",
+            fontSize = (12 * scale).sp,
+            lineHeight = (16 * scale).sp,
+            color = WearPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun StoppedScreen(
+    state: CaptureState.Stopped,
+    onHistory: () -> Unit,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scale = rememberWatchScale()
+    val transcriptText = state.transcript?.takeIf { it.isNotBlank() }
+    val actionSummary = state.actionSummary?.takeIf { it.isNotBlank() }
+    WearScrollableColumn(
+        horizontalPadding = (28 * scale).dp,
+        verticalPadding = (24 * scale).dp,
+        spacing = (10 * scale).dp,
+    ) {
+        if (actionSummary != null) {
+            if (transcriptText != null) {
+                Text(
+                    text = "“$transcriptText”",
+                    fontSize = (13 * scale).sp,
+                    lineHeight = (18 * scale).sp,
+                    color = WearPalette.TextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = STOPPED_DISPLAY_SUMMARY,
+                fontSize = (16 * scale).sp,
+                lineHeight = (22 * scale).sp,
+                color = WearPalette.TextPrimary,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = actionSummary,
+                fontSize = (13 * scale).sp,
+                lineHeight = (18 * scale).sp,
+                color = WearPalette.TextPrimary,
+                textAlign = TextAlign.Center,
+            )
+        } else {
+            Text(
+                text = STOPPED_DISPLAY_SUMMARY,
+                fontSize = (16 * scale).sp,
+                lineHeight = (22 * scale).sp,
+                color = WearPalette.TextPrimary,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            )
+            if (transcriptText != null) {
+                Text(
+                    text = "“$transcriptText”",
+                    fontSize = (13 * scale).sp,
+                    lineHeight = (18 * scale).sp,
+                    color = WearPalette.TextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (state.isOutcomeUnknown) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy((2 * scale).dp),
+            ) {
+                Text(
+                    text = "Outcome unknown",
+                    fontSize = (12 * scale).sp,
+                    fontWeight = FontWeight.Medium,
+                    color = WearPalette.Warning,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = "Check the service before trying again.",
+                    fontSize = (12 * scale).sp,
+                    color = WearPalette.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        Spacer(Modifier.height((2 * scale).dp))
+        WearPillButton(
+            text = "History",
+            onClick = onHistory,
+            minHeight = (44 * scale).dp,
+            fontSize = (15 * scale).sp,
+            contentDescriptionOverride = "History",
+            modifier = Modifier.widthIn(min = (96 * scale).dp),
+        )
+    }
+}
+
+@Composable
+internal fun AnswerReadingScreen(
+    streaming: CaptureState.StreamingAnswer?,
+    answer: CaptureState.Answer?,
+    reading: AnswerReadingState,
+    onBack: () -> Unit,
+    onAction: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val scroll = reading.scroll
+    val focus = remember { FocusRequester() }
+    val finished = answer != null
+    val transcript = (answer?.transcript ?: streaming?.transcript)?.takeIf { it.isNotBlank() }
+    val text = answer?.text ?: streaming?.partialText.orEmpty()
+    val history = answer?.fromHistory == true && answer.historyTurns.isNotEmpty()
+    val anchorText = if (history) {
+        val newest = answer.historyTurns.firstOrNull()
+        if (newest?.outcome == "stopped") STOPPED_DISPLAY_SUMMARY else newest?.answer.orEmpty()
+    } else text
+    SideEffect {
+        if (streaming != null) reading.markStreaming()
+        if (history && answer.historyTurns.firstOrNull()?.let {
+                it.outcome != "stopped" && it.answer.isNullOrBlank()
+            } == true
+        ) {
+            reading.clearAnswerAnchor()
+        }
+        reading.prepareAnchor(transcript, anchorText, finished)
+    }
+    val pulse = rememberInfiniteTransition(label = "stream_live_dot")
+    val dotAlpha by pulse.animateFloat(
+        initialValue = 1f, targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+        label = "stream_live_dot_alpha",
+    )
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(WearPalette.Background).answerReadingInput(reading),
+        contentAlignment = Alignment.Center,
+    ) {
+    LaunchedEffect(reading) { focus.requestFocus() }
+    val minScreenDp = minOf(maxWidth.value, maxHeight.value).coerceAtLeast(180f)
+    val containerHeight = maxHeight
+    val scale = (minScreenDp / 240f).coerceIn(0.8f, 1.35f)
+    val baseWidth = (if (history && !reading.hasStreamed) 170 else 168) * scale
+    val expandedHeight = 147 * scale
+    val viewportCenterOffsetY = -2.5f * scale
+    val safeRadius = minScreenDp / 2f - 1f
+    val maxTopDy = (-viewportCenterOffsetY) + expandedHeight / 2f
+    val width = if (hypot(baseWidth / 2f, maxTopDy) <= safeRadius || maxTopDy >= safeRadius) {
+        baseWidth
+    } else {
+        minOf(baseWidth, 2f * sqrt(safeRadius * safeRadius - maxTopDy * maxTopDy))
+    }
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val answerStyle = MaterialTheme.typography.body1.copy(
+        fontSize = (16 * scale).sp,
+        lineHeight = (21 * scale).sp,
+        letterSpacing = 0.sp,
+    )
+    val questionStyle = MaterialTheme.typography.body1.copy(
+        fontSize = (11 * scale).sp,
+        lineHeight = (14 * scale).sp,
+        letterSpacing = 0.sp,
+    )
+    val widthPx = with(density) { width.dp.roundToPx() }
+    val questionWidthPx = with(density) { minOf(160 * scale, width).dp.roundToPx() }
+    val restViewportHeightPx = with(density) { (105 * scale).dp.roundToPx() }
+    val measured = remember(textMeasurer, text, answerStyle, widthPx) {
+        textMeasurer.measure(
+            text = text,
+            style = answerStyle,
+            constraints = Constraints(maxWidth = widthPx),
+        )
+    }
+    val centerShort = finished && !reading.hasStreamed && transcript == null && !history &&
+        measured.lineCount <= 3 && !measured.hasVisualOverflow &&
+        measured.size.height <= restViewportHeightPx &&
+        answer?.actionSummary == null &&
+        answer?.outcome != "unknown" && answer?.errorCode != "write_outcome_unknown"
+    val questionLineCount = remember(textMeasurer, transcript, questionStyle, questionWidthPx) {
+        if (transcript == null) 0 else textMeasurer.measure(
+            text = "“$transcript”",
+            style = questionStyle,
+            constraints = Constraints(maxWidth = questionWidthPx),
+            maxLines = 2,
+        ).lineCount
+    }
+    val controlsInteractive = reading.isControlsInteractive
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val viewportHeight = if (finished && !reading.controlsVisible) 147 else 105
+        Box(Modifier.offset(y = viewportCenterOffsetY.dp).width(width.dp)
+            .height((viewportHeight * scale).dp).onGloballyPositioned(reading::onViewportPositioned).clipToBounds().testTag("answer_viewport"),
+            contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.width(width.dp).requiredHeight(expandedHeight.dp)
+                .focusRequester(focus).onRotaryScrollEvent { event ->
+                    reading.enqueueRotaryScroll(event.verticalScrollPixels)
+                    true
+                }.focusable().verticalScroll(scroll)
+                .padding(vertical = (21 * scale).dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = if (centerShort) Arrangement.Center else Arrangement.Top,
+        ) {
+            if (!history && transcript != null) {
+                Text(text = "“$transcript”", color = WearPalette.TextSecondary,
+                    style = questionStyle,
+                    textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(minOf(160 * scale, width).dp).testTag("answer_question"))
+                val gap = if (finished && !reading.hasStreamed && questionLineCount == 2 && measured.lineCount > 3) 14 else 8
+                Spacer(Modifier.height((gap * scale).dp))
+            }
+            if (history) {
+                    answer.historyTurns.forEachIndexed { index, turn ->
+                        val turnQuestion = turn.question.takeIf { it.isNotBlank() }
+                        val turnText = when {
+                            turn.outcome == "stopped" -> STOPPED_DISPLAY_SUMMARY
+                            !turn.answer.isNullOrBlank() -> turn.answer
+                            else -> null
+                        }
+                        if (turnQuestion != null) {
+                            Text(
+                                text = "“$turnQuestion”",
+                                color = WearPalette.TextSecondary,
+                                style = questionStyle,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.width(minOf(160 * scale, width).dp).then(
+                                    if (index == 0) Modifier.testTag("answer_question") else Modifier
+                                ),
+                            )
+                        }
+                        if (turnText != null) {
+                            if (turnQuestion != null) {
+                                val gap = if (index == 0 && !reading.hasStreamed) {
+                                    val turnQuestionLines = textMeasurer.measure(
+                                        text = "“$turnQuestion”",
+                                        style = questionStyle,
+                                        constraints = Constraints(maxWidth = questionWidthPx),
+                                        maxLines = 2,
+                                    ).lineCount
+                                    val turnAnswerLines = textMeasurer.measure(
+                                        text = turnText,
+                                        style = answerStyle,
+                                        constraints = Constraints(maxWidth = widthPx),
+                                    ).lineCount
+                                    if (turnQuestionLines == 2 && turnAnswerLines > 3) 14 else 8
+                                } else 8
+                                Spacer(Modifier.height((gap * scale).dp))
                             }
-                            if (turn.searchUsed) {
-                                ProvenanceBadge(
-                                    icon = WearIcons.Language,
-                                    contentDescription = "Web search used",
-                                    count = turn.searchSourceCount,
-                                    iconSize = (14 * scale).dp,
-                                    fontSize = (12 * scale).sp,
+                            Text(
+                                text = turnText,
+                                color = WearPalette.TextPrimary,
+                                style = answerStyle,
+                                modifier = Modifier.fillMaxWidth().then(
+                                    if (index == 0) Modifier.onGloballyPositioned(reading::onAnswerPositioned).testTag("answer_text") else Modifier
+                                ),
+                                onTextLayout = { if (index == 0) reading.onAnswerTextLayout(it) },
+                            )
+                        }
+                        if (turn.actions.isNotEmpty()) {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "✓ " + turn.actions.joinToString { formatActionLine(it) },
+                                color = WearPalette.Success,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        val writeMcp = turn.mcpActions.filter { !it.isReadOnly && !it.isError }
+                        if (writeMcp.isNotEmpty()) {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "✓ " + writeMcp.joinToString { formatActionLine(it) },
+                                color = WearPalette.Success,
+                                fontSize = (13 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (turn.outcome == "stopped" && turn.actions.isEmpty() && writeMcp.isEmpty()) {
+                            formatStoppedActionSummary(turn.actions, turn.mcpActions, turn.confirmedActionCount)?.let { summary ->
+                                Spacer(Modifier.height((2 * scale).dp))
+                                Text(
+                                    text = "✓ $summary",
+                                    color = WearPalette.Success,
+                                    fontSize = (13 * scale).sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                         }
+                        if (turn.errorCode == "write_outcome_unknown" || turn.outcome == "unknown") {
+                            Spacer(Modifier.height((2 * scale).dp))
+                            Text(
+                                text = "Outcome unknown",
+                                color = WearPalette.Warning,
+                                fontSize = (12 * scale).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        val turnMemoryCount = turn.memoryRecallCount
+                        if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (turnMemoryCount != null && turnMemoryCount > 0) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Brain,
+                                        contentDescription = "Memories used",
+                                        count = turnMemoryCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
+                                if (turn.searchUsed) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Language,
+                                        contentDescription = "Web search used",
+                                        count = turn.searchSourceCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
+                            }
+                        }
+                        if (index < answer.historyTurns.lastIndex) {
+                            Spacer(Modifier.height((10 * scale).dp))
+                        }
                     }
-                    if (index < state.historyTurns.lastIndex) {
-                        Spacer(Modifier.height((10 * scale).dp))
-                    }
-                }
             } else {
-                val isMixed = state.actionSummary != null
-                val isShort = state.text.length < 100
-                Text(
-                    text = state.text,
-                    color = WearPalette.TextPrimary,
-                    fontSize = ((if (isMixed) 17 else if (isShort) 19 else 16) * scale).sp,
-                    lineHeight = ((if (isMixed) 20 else if (isShort) 23 else 20) * scale).sp,
-                    textAlign = if (isShort || isMixed) TextAlign.Center else TextAlign.Start,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (state.outcome == "unknown") {
-                    Text(
-                        text = "Outcome unknown",
-                        color = WearPalette.Warning,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (4 * scale).dp),
-                    )
-                    Text(
-                        text = "Check the service before trying again.",
-                        color = WearPalette.TextSecondary,
-                        fontSize = (12 * scale).sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (2 * scale).dp),
-                    )
+                Text(text = text, color = WearPalette.TextPrimary,
+                    style = answerStyle,
+                    textAlign = if (centerShort) TextAlign.Center else TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth().onGloballyPositioned(reading::onAnswerPositioned).testTag("answer_text"),
+                    onTextLayout = reading::onAnswerTextLayout)
+                val outcomeAlign = if (centerShort) TextAlign.Center else TextAlign.Start
+                if (answer?.outcome == "unknown" || answer?.errorCode == "write_outcome_unknown") {
+                    Text("Outcome unknown", color = WearPalette.Warning, fontSize = (13 * scale).sp,
+                        fontWeight = FontWeight.Medium, textAlign = outcomeAlign,
+                        modifier = Modifier.fillMaxWidth().padding(top = (4 * scale).dp))
+                    Text("Check the service before trying again.", color = WearPalette.TextSecondary,
+                        fontSize = (12 * scale).sp, textAlign = outcomeAlign,
+                        modifier = Modifier.fillMaxWidth().padding(top = (2 * scale).dp))
                 }
-                state.actionSummary?.let {
-                    Text(
-                        text = "✓  $it",
-                        color = WearPalette.Success,
-                        fontSize = (13 * scale).sp,
-                        lineHeight = (16 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(top = (4 * scale).dp),
-                    )
+                answer?.actionSummary?.let {
+                    Text("✓  $it", color = WearPalette.Success, fontSize = (13 * scale).sp,
+                        lineHeight = (16 * scale).sp, fontWeight = FontWeight.Medium, textAlign = outcomeAlign,
+                        modifier = Modifier.fillMaxWidth().padding(top = (4 * scale).dp))
                 }
             }
         }
-        if (scroll.maxValue > 0) {
-            val trackHeight = (76 * scale)
-            val thumbHeight = (26 * scale)
-            val fraction = (scroll.value.toFloat() / scroll.maxValue).coerceIn(0f, 1f)
-            Box(
-                Modifier.align(Alignment.CenterEnd)
-                    .padding(end = (18 * scale).dp)
-                    .size(width = 3.dp, height = trackHeight.dp)
-                    .clip(CircleShape)
-                    .background(WearPalette.SurfaceTrack),
-            ) {
-                Box(
-                    Modifier.offset(y = (fraction * (trackHeight - thumbHeight)).dp)
-                        .size(width = 3.dp, height = thumbHeight.dp)
-                        .background(WearPalette.TextSecondary, CircleShape),
-                )
-            }
         }
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(top = (10 * scale).dp),
-            verticalAlignment = Alignment.CenterVertically,
+        val backTouchSize = maxOf(48.dp, (44 * scale).dp)
+        val backTopPadding = ((34 * scale).dp - backTouchSize / 2).coerceAtLeast(0.dp)
+        Box(
+            Modifier.fillMaxSize()
+                .onFocusChanged { if (it.hasFocus) reading.restoreControls() }
+                .graphicsLayer { alpha = reading.controlsAlpha }
+                .testTag("answer_controls"),
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = (16 * scale).dp, end = (6 * scale).dp),
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                val memoryRecallCount = state.memoryRecallCount
-                if (memoryRecallCount != null && memoryRecallCount > 0) {
-                    ProvenanceBadge(
-                        icon = WearIcons.Brain,
-                        contentDescription = "Memories used",
-                        count = memoryRecallCount,
-                        iconSize = (18 * scale).dp,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
+            Row(Modifier.align(Alignment.TopCenter).padding(top = backTopPadding),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterEnd) {
+                    answer?.memoryRecallCount?.takeIf { it > 0 }?.let {
+                        ProvenanceBadge(WearIcons.Brain, "Memories used", it, (18 * scale).dp, (13 * scale).sp, FontWeight.Medium)
+                    }
+                }
+                WearCircleButton(
+                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    onClick = onBack,
+                    enabled = controlsInteractive,
+                    modifier = Modifier.padding(horizontal = (4 * scale).dp),
+                    size = (44 * scale).dp,
+                    touchTargetSize = backTouchSize,
+                    backgroundColor = WearPalette.Surface,
+                )
+                Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterStart) {
+                    if (answer?.searchUsed == true) ProvenanceBadge(WearIcons.Language, "Web search used", answer.searchSourceCount,
+                        (18 * scale).dp, (13 * scale).sp, FontWeight.Medium)
+                    if (!finished) Box(
+                        Modifier.padding(start = (5 * scale).dp).size((6 * scale).dp)
+                            .graphicsLayer { alpha = dotAlpha }
+                            .background(WearPalette.Primary, CircleShape)
+                            .semantics { contentDescription = "Streaming answer" }
                     )
                 }
             }
-            WearCircleButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                onClick = onBack,
-                size = (44 * scale).dp,
-                backgroundColor = WearPalette.Surface,
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = (6 * scale).dp, end = (16 * scale).dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (state.searchUsed) {
-                    ProvenanceBadge(
-                        icon = WearIcons.Language,
-                        contentDescription = "Web search used",
-                        count = state.searchSourceCount,
-                        iconSize = (18 * scale).dp,
-                        fontSize = (13 * scale).sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+            val stopMinHeight = maxOf(48.dp, (44 * scale).dp)
+            val restViewportBottom = containerHeight / 2 + viewportCenterOffsetY.dp + (52.5f * scale).dp
+            val maxStopBottom = (containerHeight - restViewportBottom - stopMinHeight).coerceAtLeast(0.dp)
+            val bottomPadding = if (finished) (2 * scale).dp else minOf((12 * scale).dp, maxStopBottom)
+            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = bottomPadding)) {
+                if (finished) WearCircleButton(WearIcons.Mic, "Reply", onAction,
+                    enabled = controlsInteractive, size = maxOf(48.dp, (54 * scale).dp),
+                    iconSize = (25 * scale).dp, backgroundColor = WearPalette.Primary, tint = WearPalette.OnPrimary)
+                else WearPillButton("Stop", onAction, enabled = controlsInteractive,
+                    minHeight = stopMinHeight, fontSize = (15 * scale).sp,
+                    contentDescriptionOverride = "Stop response", modifier = Modifier.widthIn(min = (82 * scale).dp))
+            }
+            if (scroll.maxValue > 0 && scroll.maxValue < Int.MAX_VALUE) {
+                val trackHeight = 76 * scale
+                val thumbHeight = 26 * scale
+                val fraction = (scroll.value.toFloat() / scroll.maxValue).coerceIn(0f, 1f)
+                Box(Modifier.align(Alignment.CenterEnd).padding(end = (18 * scale).dp)
+                    .size(width = 3.dp, height = trackHeight.dp).clip(CircleShape)
+                    .background(WearPalette.SurfaceTrack).testTag("answer_indicator")) {
+                    Box(Modifier.offset(y = (fraction * (trackHeight - thumbHeight)).dp)
+                        .size(width = 3.dp, height = thumbHeight.dp).background(WearPalette.TextSecondary, CircleShape))
                 }
             }
         }
-        WearCircleButton(
-            icon = WearIcons.Mic,
-            contentDescription = "Reply",
-            onClick = onMic,
-            size = (54 * scale).dp,
-            iconSize = (25 * scale).dp,
-            backgroundColor = WearPalette.Primary,
-            tint = WearPalette.OnPrimary,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (8 * scale).dp),
-        )
+    }
     }
 }
 

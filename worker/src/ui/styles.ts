@@ -599,6 +599,19 @@ export const SHARED_STYLES = `
     padding-left: 12px;
   }
   .turn-answer .turn-role { color: var(--link); }
+  .turn-stopped {
+    border-left: 3px solid var(--border-input);
+    padding-left: 12px;
+  }
+  .turn-stopped .turn-text { color: var(--text-muted); }
+  .turn-warning {
+    padding: 8px 12px;
+    border-radius: 3px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px solid rgba(231, 199, 133, 0.35);
+    font-size: 0.88rem;
+  }
 
   .search-pill {
     display: inline-flex;

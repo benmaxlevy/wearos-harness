@@ -6,7 +6,7 @@ import { getAssistantMemory, searchAssistantMemoryKeywords } from './repository'
 export async function searchAssistantMemories(env: Env, userId: string, query: string, limit = 20) {
   limit = Math.min(100, Math.max(1, limit));
   const vectors = query.trim() && env.MEMORY_VECTORS
-    ? queryAssistantMemoryVectors(env.MEMORY_VECTORS, env.GEMINI_API_KEY, userId, query).catch(() => null)
+    ? queryAssistantMemoryVectors(env.MEMORY_VECTORS, env.GEMINI_API_KEY, userId, query, 50, env.captureFetch).catch(() => null)
     : Promise.resolve(null);
   const lexical = await searchAssistantMemoryKeywords(env.DB, userId, query, 200);
   type Memory = NonNullable<Awaited<ReturnType<typeof getAssistantMemory>>>;

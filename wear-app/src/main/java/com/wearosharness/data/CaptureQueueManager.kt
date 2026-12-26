@@ -3,6 +3,7 @@ package com.wearosharness.data
 import com.wearosharness.auth.DeviceCredentialStore
 import com.wearosharness.auth.StoredDeviceCredential
 import com.wearosharness.network.CaptureApiOutcome
+import com.wearosharness.network.StopCaptureOutcome
 import com.wearosharness.network.WorkerApiClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -112,6 +113,76 @@ class CaptureQueueManager(
 
     suspend fun markUnknownOutcome(clientCaptureId: String, errorMessage: String) {
         dao.updateStatus(clientCaptureId, CaptureSyncStatus.UNKNOWN_OUTCOME.name, errorMessage)
+    }
+
+    suspend fun markStopPending(
+        clientCaptureId: String,
+        ownerUserId: String,
+        audioFilePath: String? = null,
+        mimeType: String = "audio/mp4",
+        recordedAtIso: String = "",
+        timezone: String = "UTC",
+        transcript: String? = null,
+        lastError: String? = "Stop pending",
+    ): PendingCaptureEntity? {
+        val existing = dao.getById(clientCaptureId)
+        if (existing != null && existing.ownerUserId != ownerUserId) {
+            return null
+        }
+        val resolvedTranscript = transcript?.takeIf { it.isNotBlank() } ?: existing?.transcript
+        if (existing != null) {
+            dao.updateStopPending(
+                clientCaptureId = clientCaptureId,
+                status = CaptureSyncStatus.STOP_PENDING.name,
+                lastError = lastError,
+                transcript = resolvedTranscript,
+            )
+        } else {
+            dao.upsert(
+                PendingCaptureEntity(
+                    clientCaptureId = clientCaptureId,
+                    audioFilePath = audioFilePath.orEmpty(),
+                    mimeType = mimeType,
+                    recordedAtIso = recordedAtIso,
+                    timezone = timezone,
+                    ownerUserId = ownerUserId,
+                    status = CaptureSyncStatus.STOP_PENDING.name,
+                    lastError = lastError,
+                    createdAtEpochMs = nowEpochMs(),
+                    transcript = resolvedTranscript,
+                ),
+            )
+        }
+        val pathToDelete = audioFilePath?.takeIf { it.isNotBlank() }
+            ?: existing?.audioFilePath?.takeIf { it.isNotBlank() }
+        if (pathToDelete != null) {
+            deleteAudioFile(pathToDelete)
+        }
+        return dao.getById(clientCaptureId)
+    }
+
+    suspend fun stopPendingForUser(userId: String): List<PendingCaptureEntity> =
+        dao.getByOwnerAndStatuses(userId, listOf(CaptureSyncStatus.STOP_PENDING.name))
+
+    suspend fun recordCompletedStopRace(
+        ownerUserId: String,
+        clientCaptureId: String,
+        conversationId: String?,
+        audioFilePath: String? = null,
+    ) {
+        val pending = dao.getById(clientCaptureId)
+        if (pending != null && pending.ownerUserId != ownerUserId) return
+        if (conversationId != null) {
+            dao.insertUnread(UnreadAnswerEntity(ownerUserId, clientCaptureId, conversationId))
+        }
+        if (pending != null) {
+            dao.deleteById(clientCaptureId)
+        }
+        val pathToDelete = audioFilePath?.takeIf { it.isNotBlank() }
+            ?: pending?.audioFilePath?.takeIf { it.isNotBlank() }
+        if (pathToDelete != null) {
+            deleteAudioFile(pathToDelete)
+        }
     }
 
     suspend fun handleAuthFailureForUser(userId: String) {
@@ -275,15 +346,127 @@ class CaptureQueueManager(
             return QueueSyncOutcome.LinkRequired
         }
 
+        var uploadedCount = 0
+        var failedPermanentCount = 0
+
+        val stopPending = dao.getByOwnerAndStatuses(
+            ownerUserId = credential.userId,
+            statuses = listOf(CaptureSyncStatus.STOP_PENDING.name),
+        )
+        for (item in stopPending) {
+            if (item.ownerUserId != credential.userId) continue
+            when (val stopOutcome = apiClient.stopCapture(credential.deviceToken, item.clientCaptureId)) {
+                is StopCaptureOutcome.Settled -> {
+                    when (val captureOutcome = stopOutcome.outcome) {
+                        is CaptureApiOutcome.Success -> {
+                            val response = captureOutcome.response
+                            if (response.outcome == "stopped") {
+                                dao.deleteById(item.clientCaptureId)
+                                if (item.audioFilePath.isNotBlank()) deleteAudioFile(item.audioFilePath)
+                            } else if (response.outcome == "unknown" || response.errorCode == "write_outcome_unknown") {
+                                markUnknownOutcome(item.clientCaptureId, response.displaySummary)
+                                if (item.audioFilePath.isNotBlank()) deleteAudioFile(item.audioFilePath)
+                                failedPermanentCount++
+                            } else if (response.outcome == "failed") {
+                                markPermanentFailure(
+                                    clientCaptureId = item.clientCaptureId,
+                                    audioFilePath = item.audioFilePath,
+                                    errorMessage = response.displaySummary.ifBlank { "Integration error" },
+                                )
+                                failedPermanentCount++
+                            } else {
+                                val answer = response.answer
+                                val conversationId = response.conversationId
+                                if (!answer.isNullOrBlank() && conversationId.isNullOrBlank()) {
+                                    return QueueSyncOutcome.RetryLater("Answer has no conversation reference", uploadedCount)
+                                }
+                                recordCompletedStopRace(
+                                    ownerUserId = item.ownerUserId,
+                                    clientCaptureId = item.clientCaptureId,
+                                    conversationId = conversationId.takeIf { !answer.isNullOrBlank() },
+                                    audioFilePath = item.audioFilePath,
+                                )
+                                uploadedCount++
+                            }
+                        }
+                        is CaptureApiOutcome.UnauthorizedDevice -> {
+                            handleAuthFailureForUser(credential.userId)
+                            return QueueSyncOutcome.AuthRevoked(uploadedCount)
+                        }
+                        is CaptureApiOutcome.GoogleAuthRequired,
+                        is CaptureApiOutcome.ApprovalRequired -> {
+                            dao.deleteById(item.clientCaptureId)
+                            if (item.audioFilePath.isNotBlank()) deleteAudioFile(item.audioFilePath)
+                            failedPermanentCount++
+                        }
+                        is CaptureApiOutcome.PermanentError -> {
+                            if (captureOutcome.errorCode == "write_outcome_unknown") {
+                                markUnknownOutcome(item.clientCaptureId, captureOutcome.displaySummary)
+                                if (item.audioFilePath.isNotBlank()) deleteAudioFile(item.audioFilePath)
+                            } else {
+                                markPermanentFailure(
+                                    clientCaptureId = item.clientCaptureId,
+                                    audioFilePath = item.audioFilePath,
+                                    errorMessage = captureOutcome.displaySummary,
+                                )
+                            }
+                            failedPermanentCount++
+                        }
+                        is CaptureApiOutcome.RetryableError -> {
+                            dao.updateStatus(
+                                clientCaptureId = item.clientCaptureId,
+                                status = CaptureSyncStatus.STOP_PENDING.name,
+                                lastError = captureOutcome.message,
+                            )
+                            return QueueSyncOutcome.RetryLater(captureOutcome.message, uploadedCount)
+                        }
+                    }
+                }
+                is StopCaptureOutcome.Pending -> {
+                    dao.updateStatus(
+                        clientCaptureId = item.clientCaptureId,
+                        status = CaptureSyncStatus.STOP_PENDING.name,
+                        lastError = "Stop pending",
+                    )
+                    return QueueSyncOutcome.RetryLater("Stop pending", uploadedCount)
+                }
+                is StopCaptureOutcome.RetryableError -> {
+                    dao.updateStatus(
+                        clientCaptureId = item.clientCaptureId,
+                        status = CaptureSyncStatus.STOP_PENDING.name,
+                        lastError = stopOutcome.message,
+                    )
+                    return QueueSyncOutcome.RetryLater(stopOutcome.message, uploadedCount)
+                }
+                is StopCaptureOutcome.Unauthorized -> {
+                    handleAuthFailureForUser(credential.userId)
+                    return QueueSyncOutcome.AuthRevoked(uploadedCount)
+                }
+                is StopCaptureOutcome.NotFound -> {
+                    dao.deleteById(item.clientCaptureId)
+                    if (item.audioFilePath.isNotBlank()) deleteAudioFile(item.audioFilePath)
+                }
+                is StopCaptureOutcome.PermanentError -> {
+                    markPermanentFailure(
+                        clientCaptureId = item.clientCaptureId,
+                        audioFilePath = item.audioFilePath,
+                        errorMessage = stopOutcome.message,
+                    )
+                    failedPermanentCount++
+                }
+            }
+        }
+
         val pending = dao.getByOwnerAndStatuses(
             ownerUserId = credential.userId,
             statuses = listOf(CaptureSyncStatus.QUEUED.name),
         )
 
-        var uploadedCount = 0
-        var failedPermanentCount = 0
-
         for (item in pending) {
+            val latest = dao.getById(item.clientCaptureId)
+            if (latest == null || latest.ownerUserId != credential.userId || latest.status != CaptureSyncStatus.QUEUED.name) {
+                continue
+            }
             val audioBytes = readAudioBytes(item.audioFilePath)
             if (audioBytes == null || audioBytes.isEmpty()) {
                 dao.updateStatus(

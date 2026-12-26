@@ -1,4 +1,4 @@
-import type { CaptureAction } from "./capture";
+import type { CaptureAction, CaptureStreamEvent } from "./capture";
 import type {
   DynamicMcpDispatchOptions,
   DynamicMcpExecutionSummary,
@@ -47,7 +47,7 @@ export type GeminiJournalTurn = {
   lazyLoading?: true;
   discovery?: GeminiToolDiscovery;
 };
-export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript" | "no_integrations";
+export type AgentStatus = "ok" | "target_not_found" | "ambiguous_target" | "empty_transcript" | "no_integrations" | "stopped";
 export type AgentFinalSummary = {
   status: AgentStatus;
   transcript: string;
@@ -68,10 +68,45 @@ export type AgentInput = (
   context?: GeminiContent[];
   clientCaptureId?: string;
   mcpDispatchOptions?: DynamicMcpDispatchOptions;
+  stopSignal?: AbortSignal;
+  checkAdmission?: () => Promise<boolean>;
+  onStreamEvent?: (event: CaptureStreamEvent) => void;
 };
 export type AgentResult = AgentFinalSummary & {
   actions: CaptureAction[];
   mcpActions?: DynamicMcpExecutionSummary[];
   toolSchemaDiagnostics?: ToolSchemaDiagnostic[];
   failure?: unknown;
+};
+
+export type StreamGeminiOptions = {
+  transport?: typeof fetch;
+  onTextDelta?: (text: string) => void;
+  maxStreamBytes?: number;
+  maxFrameBytes?: number;
+};
+
+export type StreamingJsonCandidate =
+  | { type: "transcript"; data: { text: string } }
+  | { type: "answer_delta"; data: { text: string } };
+
+export type StreamingJsonStatus =
+  | "active"
+  | "done"
+  | "unsupported"
+  | "overflowed"
+  | "malformed";
+
+export type StreamingJsonExtractorOptions = {
+  maxBufferChars?: number;
+  maxTranscriptChars?: number;
+  maxTotalChars?: number;
+};
+
+export type StreamingJsonExtractor = {
+  push(chunk: string): StreamingJsonCandidate[];
+  finish(): StreamingJsonCandidate[];
+  readonly status: StreamingJsonStatus;
+  readonly failed: boolean;
+  readonly overflowed: boolean;
 };

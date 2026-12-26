@@ -1,6 +1,8 @@
 import type { OutboxMessage } from "./outbox";
 
 export type Env = {
+  CAPTURE_COORDINATOR?: DurableObjectNamespace;
+  captureFetch?: typeof fetch;
   DB: D1Database;
   FCM_SERVICE_ACCOUNT_JSON?: string;
   FCM_QUEUE?: Queue<OutboxMessage>;
@@ -57,6 +59,7 @@ export type ErrorCode =
   | "legacy_integration_removed"
   | "upstream_error"
   | "ai_rate_limited"
+  | "capture_in_progress"
   | "not_found";
 export type ApiErrorResponse = {
   error: ErrorCode;

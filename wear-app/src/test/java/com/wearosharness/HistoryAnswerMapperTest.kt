@@ -24,4 +24,26 @@ class HistoryAnswerMapperTest {
     @Test fun emptyConversationHasNoAnswer() {
         assertNull(historyAnswer(ConversationDetail("conv", "title", emptyList())))
     }
+
+    @Test fun mapsStoppedTurnWithAndWithoutTranscriptActionsAndUnknownError() {
+        val action = com.wearosharness.network.CaptureActionDto("tasks", "create", "Milk", "t1", "tasks", "Tasks")
+        val noTranscript = ConversationTurn("c1", "", null, "1", emptyList(), false, captureId = "srv-1", outcome = "stopped")
+        val mappedEmpty = historyAnswer(ConversationDetail("conv", "Stopped", listOf(noTranscript)))!!
+        assertEquals("You stopped this response.", mappedEmpty.text)
+        assertNull(mappedEmpty.transcript)
+        assertEquals("stopped", mappedEmpty.outcome)
+        assertNull(mappedEmpty.actionSummary)
+
+        val withActionAndUnknown = ConversationTurn(
+            "c2", "Add milk", null, "2", listOf(action), false,
+            captureId = "srv-2", errorCode = "write_outcome_unknown", outcome = "stopped", confirmedActionCount = 1,
+        )
+        val mappedRich = historyAnswer(ConversationDetail("conv", "Stopped", listOf(noTranscript, withActionAndUnknown)))!!
+        assertEquals("You stopped this response.", mappedRich.text)
+        assertEquals("Add milk", mappedRich.transcript)
+        assertEquals("Milk", mappedRich.actionSummary)
+        assertEquals("write_outcome_unknown", mappedRich.errorCode)
+        assertEquals(1, mappedRich.confirmedActionCount)
+        assertEquals(listOf("c2", "c1"), mappedRich.historyTurns.map { it.clientCaptureId })
+    }
 }

@@ -239,4 +239,19 @@ class WorkerApiClientContractTest {
             assertNull("turn $id searchSourceCount should be null", turns.getValue(id).searchSourceCount)
         }
     }
+
+    @Test fun mapsCaptureInProgressToRetryableAndKeepsBackgroundUpstreamErrorRetryable() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"capture_in_progress","display_summary":"Still working..."}"""))
+        val inProgress = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-26T00:00:00Z", "UTC", "client-busy") as CaptureApiOutcome.RetryableError
+        assertEquals("Still working...", inProgress.message)
+        assertEquals("application/json", server.takeRequest().getHeader("Accept"))
+
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"capture_in_progress"}"""))
+        val fallback = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-26T00:00:00Z", "UTC", "client-busy-2") as CaptureApiOutcome.RetryableError
+        assertEquals("Still working...", fallback.message)
+
+        server.enqueue(MockResponse().setResponseCode(502).setBody("""{"error":"upstream_error","display_summary":"Upstream error"}"""))
+        val upstream = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-26T00:00:00Z", "UTC", "client-502") as CaptureApiOutcome.RetryableError
+        assertEquals("Upstream error", upstream.message)
+    }
 }

@@ -31,6 +31,7 @@ android {
         applicationId = "com.wearosharness"
         minSdk = 30
         targetSdk = 34
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = 1
         versionName = "1.0"
 
@@ -45,6 +46,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (project.findProperty("includeX86_64") == "true") {
+                ndk {
+                    abiFilters += "x86_64"
+                }
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -105,6 +113,13 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

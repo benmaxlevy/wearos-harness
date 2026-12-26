@@ -3,6 +3,7 @@ import type {
   ClaimInvocationResult,
   McpExecutionInvocationRow,
 } from "../types/integrations";
+import { CaptureStoppedError } from "../utils/http";
 import { resolveNowIso } from "./helpers";
 
 /** Reads an invocation row by `(userId, clientCaptureId, stepKey)` from primary D1. */
@@ -92,41 +93,86 @@ export async function createPendingApprovalInvocation(
     materialHash: string;
     argumentsJson: string;
     isReadOnly: boolean;
+    leaseToken?: string;
     nowIso?: string;
   },
 ): Promise<McpExecutionInvocationRow> {
   const now = resolveNowIso(input.nowIso);
+  const insertStmt =
+    input.leaseToken !== undefined
+      ? db
+          .prepare(
+            `INSERT INTO mcp_execution_invocations (
+               invocation_id, user_id, client_capture_id, step_key,
+               connection_id, connection_name, grant_id, catalog_revision,
+               tool_name, material_hash, arguments_json, is_read_only,
+               local_approved, approval_id, elicitation_json,
+               status, result_json, error_code, error_message,
+               created_at, updated_at
+             )
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'pending_approval', NULL, NULL, NULL, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM capture_state cs
+               WHERE cs.user_id = ?
+                 AND cs.client_capture_id = ?
+                 AND cs.lease_token = ?
+                 AND cs.stop_requested_at IS NULL
+                 AND cs.response_json IS NULL
+             )
+             ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
+          )
+          .bind(
+            input.invocationId,
+            input.userId,
+            input.clientCaptureId,
+            input.stepKey,
+            input.connectionId,
+            input.connectionName,
+            input.grantId,
+            input.catalogRevision,
+            input.toolName,
+            input.materialHash,
+            input.argumentsJson,
+            input.isReadOnly ? 1 : 0,
+            input.invocationId,
+            now,
+            now,
+            input.userId,
+            input.clientCaptureId,
+            input.leaseToken,
+          )
+      : db
+          .prepare(
+            `INSERT INTO mcp_execution_invocations (
+               invocation_id, user_id, client_capture_id, step_key,
+               connection_id, connection_name, grant_id, catalog_revision,
+               tool_name, material_hash, arguments_json, is_read_only,
+               local_approved, approval_id, elicitation_json,
+               status, result_json, error_code, error_message,
+               created_at, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'pending_approval', NULL, NULL, NULL, ?, ?)
+             ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
+          )
+          .bind(
+            input.invocationId,
+            input.userId,
+            input.clientCaptureId,
+            input.stepKey,
+            input.connectionId,
+            input.connectionName,
+            input.grantId,
+            input.catalogRevision,
+            input.toolName,
+            input.materialHash,
+            input.argumentsJson,
+            input.isReadOnly ? 1 : 0,
+            input.invocationId,
+            now,
+            now,
+          );
   await db.batch([
-    db
-      .prepare(
-        `INSERT INTO mcp_execution_invocations (
-           invocation_id, user_id, client_capture_id, step_key,
-           connection_id, connection_name, grant_id, catalog_revision,
-           tool_name, material_hash, arguments_json, is_read_only,
-           local_approved, approval_id, elicitation_json,
-           status, result_json, error_code, error_message,
-           created_at, updated_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 'pending_approval', NULL, NULL, NULL, ?, ?)
-         ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
-      )
-      .bind(
-        input.invocationId,
-        input.userId,
-        input.clientCaptureId,
-        input.stepKey,
-        input.connectionId,
-        input.connectionName,
-        input.grantId,
-        input.catalogRevision,
-        input.toolName,
-        input.materialHash,
-        input.argumentsJson,
-        input.isReadOnly ? 1 : 0,
-        input.invocationId,
-        now,
-        now,
-      ),
+    insertStmt,
     db
       .prepare(
         `INSERT OR IGNORE INTO mcp_invocation_approvals (
@@ -145,6 +191,9 @@ export async function createPendingApprovalInvocation(
 
   const row = await getInvocationByStep(db, input.userId, input.clientCaptureId, input.stepKey);
   if (!row) {
+    if (input.leaseToken !== undefined) {
+      throw new CaptureStoppedError();
+    }
     throw new Error("Failed to persist pending MCP invocation");
   }
   return row;
@@ -171,6 +220,7 @@ export async function claimDirectInvocation(
     argumentsJson: string;
     isReadOnly: boolean;
     allowAskPermission?: boolean;
+    leaseToken?: string;
     nowIso?: string;
   },
 ): Promise<ClaimInvocationResult> {
@@ -178,6 +228,41 @@ export async function claimDirectInvocation(
   const permissionClause = input.allowAskPermission
     ? "AND t.permission != 'deny'"
     : "AND t.permission = 'allow'";
+  const captureGuardSql =
+    input.leaseToken !== undefined
+      ? `AND EXISTS (
+         SELECT 1 FROM capture_state cs
+         WHERE cs.user_id = ?
+           AND cs.client_capture_id = ?
+           AND cs.lease_token = ?
+           AND cs.stop_requested_at IS NULL
+           AND cs.response_json IS NULL
+       )`
+      : "";
+  const binds: unknown[] = [
+    input.invocationId,
+    input.userId,
+    input.clientCaptureId,
+    input.stepKey,
+    input.connectionId,
+    input.connectionName,
+    input.grantId,
+    input.catalogRevision,
+    input.toolName,
+    input.materialHash,
+    input.argumentsJson,
+    input.isReadOnly ? 1 : 0,
+    now,
+    now,
+    input.userId,
+    input.connectionId,
+    input.grantId,
+    input.toolName,
+    input.materialHash,
+  ];
+  if (input.leaseToken !== undefined) {
+    binds.push(input.userId, input.clientCaptureId, input.leaseToken);
+  }
   const result = await db
     .prepare(
       `INSERT INTO mcp_execution_invocations (
@@ -204,29 +289,10 @@ export async function claimDirectInvocation(
            ${permissionClause}
            AND t.material_hash = ?
        )
+       ${captureGuardSql}
        ON CONFLICT(user_id, client_capture_id, step_key) DO NOTHING`,
     )
-    .bind(
-      input.invocationId,
-      input.userId,
-      input.clientCaptureId,
-      input.stepKey,
-      input.connectionId,
-      input.connectionName,
-      input.grantId,
-      input.catalogRevision,
-      input.toolName,
-      input.materialHash,
-      input.argumentsJson,
-      input.isReadOnly ? 1 : 0,
-      now,
-      now,
-      input.userId,
-      input.connectionId,
-      input.grantId,
-      input.toolName,
-      input.materialHash,
-    )
+    .bind(...binds)
     .run();
 
   if ((result.meta.changes ?? 0) === 1) {
@@ -253,10 +319,26 @@ export async function claimApprovedInvocation(
     userId: string;
     invocationId: string;
     approvalId: string;
+    leaseToken?: string;
     nowIso?: string;
   },
 ): Promise<ClaimInvocationResult> {
   const now = resolveNowIso(input.nowIso);
+  const captureGuardSql =
+    input.leaseToken !== undefined
+      ? `AND EXISTS (
+           SELECT 1 FROM capture_state cs
+           WHERE cs.user_id = mcp_execution_invocations.user_id
+             AND cs.client_capture_id = mcp_execution_invocations.client_capture_id
+             AND cs.lease_token = ?
+             AND cs.stop_requested_at IS NULL
+             AND cs.response_json IS NULL
+         )`
+      : "";
+  const binds: unknown[] = [now, input.userId, input.invocationId, input.approvalId];
+  if (input.leaseToken !== undefined) {
+    binds.push(input.leaseToken);
+  }
   const result = await db
     .prepare(
       `UPDATE mcp_execution_invocations
@@ -282,9 +364,10 @@ export async function claimApprovedInvocation(
              AND t.present_in_catalog = 1
              AND t.permission != 'deny'
              AND t.material_hash = mcp_execution_invocations.material_hash
-         )`,
+         )
+         ${captureGuardSql}`,
     )
-    .bind(now, input.userId, input.invocationId, input.approvalId)
+    .bind(...binds)
     .run();
 
   if ((result.meta.changes ?? 0) === 1) {
@@ -351,6 +434,65 @@ export async function cancelPendingInvocation(
        WHERE user_id = ?
          AND invocation_id = ?
          AND status = 'pending_approval'`,
+    )
+    .bind(errorCode, errorMessage.slice(0, 300), now, userId, invocationId)
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
+
+/**
+ * Cancels all `pending_approval` invocations for a stopped capture so stale
+ * approval IDs cannot be resubmitted. Never alters claimed, completed, denied,
+ * failed, or unknown_outcome invocations.
+ */
+export async function invalidatePendingApprovalsForCapture(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+  nowIso?: string,
+): Promise<number> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'cancelled',
+           approval_id = NULL,
+           error_code = 'approval_invalidated',
+           error_message = 'Capture was stopped',
+           updated_at = ?
+       WHERE user_id = ?
+         AND client_capture_id = ?
+         AND status = 'pending_approval'`,
+    )
+    .bind(now, userId, clientCaptureId)
+    .run();
+  return result.meta.changes ?? 0;
+}
+
+/**
+ * Cancels a claimed invocation that was definitely NOT sent to the remote MCP
+ * server (e.g., Stop won between claim and `session.callTool`).
+ */
+export async function cancelClaimedUnsentInvocation(
+  db: D1Database,
+  userId: string,
+  invocationId: string,
+  errorCode = "approval_invalidated",
+  errorMessage = "Capture was stopped",
+  nowIso?: string,
+): Promise<boolean> {
+  const now = resolveNowIso(nowIso);
+  const result = await db
+    .prepare(
+      `UPDATE mcp_execution_invocations
+       SET status = 'cancelled',
+           approval_id = NULL,
+           error_code = ?,
+           error_message = ?,
+           updated_at = ?
+       WHERE user_id = ?
+         AND invocation_id = ?
+         AND status = 'claimed'`,
     )
     .bind(errorCode, errorMessage.slice(0, 300), now, userId, invocationId)
     .run();
