@@ -10,8 +10,6 @@ import { escapeHtml, formatTimestampHtml, renderPageShell, type PageNavContext }
 import {
   computeMaxMetric,
   computePageMaxTotal,
-  formatCompactRowCoverage,
-  formatCoverageLabel,
   formatTokenCount,
   isPartialCoverage,
   renderCompactTokenBarHtml,
@@ -184,12 +182,6 @@ function formatBucketTitle(bucket: UsageBucket, groupBy: UsageGroupBy): string {
   return `Week ${formatDateKey(bucket.start, UTC_SHORT_MONTH_DAY)} – ${formatDateKey(bucket.end, UTC_MONTH_DAY_YEAR)}`;
 }
 
-function formatPeriodLabel(start: string, end: string, rangeDays: number, groupBy: UsageGroupBy): string {
-  const dayWord = rangeDays === 1 ? "day" : "days";
-  const groupLabel = groupBy === "week" ? "weekly" : "daily";
-  return `${formatDateKey(start, UTC_MONTH_DAY_YEAR)} – ${formatDateKey(end, UTC_MONTH_DAY_YEAR)} (${rangeDays} ${dayWord}, ${groupLabel})`;
-}
-
 /**
  * Progressive-enhancement script that detects the viewer's IANA time zone when
  * `time_zone` is not yet specified in the URL, redirecting once with `tz_auto=1`.
@@ -233,13 +225,11 @@ function buildChartBars(
     const inputDisplay = formatTokenCount(bucket.input_tokens);
     const outputDisplay = formatTokenCount(bucket.output_tokens);
     const totalDisplay = formatTokenCount(bucket.total_tokens);
-    const coverage = formatCoverageLabel(bucket);
     const metaParts: string[] = [];
     if (bucket.turn_count === 0) {
       metaParts.push("No conversations");
     } else {
       metaParts.push(bucket.turn_count === 1 ? "1 turn" : `${bucket.turn_count} turns`);
-      if (coverage) metaParts.push(coverage);
     }
     if (state.groupBy === "week" && spanDays < 7) {
       metaParts.push(`Partial week (${spanDays} ${spanDays === 1 ? "day" : "days"})`);
@@ -280,11 +270,6 @@ function renderBucketDrilldownHtml(input: {
   const bucketTitle = bucket
     ? formatBucketTitle(bucket, state.groupBy)
     : state.bucketStart;
-  const bucketDays = bucket ? diffDaysInclusive(bucket.start, bucket.end) : 1;
-  const partialWeekNote =
-    state.groupBy === "week" && bucketDays < 7
-      ? `Partial week (${bucketDays} ${bucketDays === 1 ? "day" : "days"})`
-      : undefined;
 
   const clearHref = buildUsageHref(state, { bucketStart: null, cursor: null });
   const returnToHref = buildUsageHref(state);
@@ -296,11 +281,10 @@ function renderBucketDrilldownHtml(input: {
 
   const rowsHtml = rows
     .map((row) => {
-      const coverageNote = formatCompactRowCoverage(row);
       const inputLabel = formatTokenCount(row.input_tokens);
       const outputLabel = formatTokenCount(row.output_tokens);
       const totalLabel = formatTokenCount(row.total_tokens);
-      const barAria = `Input ${inputLabel}, Output ${outputLabel}, Total ${totalLabel} tokens${coverageNote ? ` (${coverageNote})` : ""}`;
+      const barAria = `Input ${inputLabel}, Output ${outputLabel}, Total ${totalLabel} tokens`;
       const detailParams = new URLSearchParams({ tab: "transcript" });
       if (state.series !== "all") {
         detailParams.set("series", state.series);
@@ -311,7 +295,6 @@ function renderBucketDrilldownHtml(input: {
       return `<a class="history-row usage-conv-row" href="${escapeHtml(detailHref)}" data-preserve-series data-sync-return-to-series>
         <div class="history-row-main">
           <strong class="history-row-title">${escapeHtml(row.title || "Conversation")}</strong>
-          ${coverageNote ? `<span class="history-partial-tag">${escapeHtml(coverageNote)}</span>` : ""}
         </div>
         <div class="history-row-tokens">
           <div class="history-token-counts">
@@ -359,7 +342,6 @@ function renderBucketDrilldownHtml(input: {
           output_turn_count: bucket.output_turn_count,
         },
         showTurnCount: true,
-        ...(partialWeekNote ? { extraNote: partialWeekNote } : {}),
       })
     : "";
 
@@ -414,7 +396,6 @@ export function renderUsagePageHtml(input: {
       : "";
 
   const bars = buildChartBars(report, state);
-  const periodLabel = formatPeriodLabel(report.start, report.end, state.rangeDays, state.groupBy);
 
   return renderPageShell({
     title: "Usage · Wear OS Capture",
@@ -468,7 +449,6 @@ export function renderUsagePageHtml(input: {
         ${renderTokenSummaryStripHtml({
           summary: report.summary,
           showTurnCount: true,
-          extraNote: periodLabel,
         })}
 
         ${emptyRangeHtml}

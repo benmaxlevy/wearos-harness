@@ -212,23 +212,16 @@ export function renderTokenSeriesFilterHtml(input: {
   return `<nav class="token-series-filter" aria-label="${escapeHtml(input.label ?? "Token series filter")}">${links}</nav>`;
 }
 
-/** Renders a reusable summary strip of Input, Output, Total, and optional partial coverage status. */
+/** Renders a reusable summary strip of Input, Output, Total, and optional turn count. */
 export function renderTokenSummaryStripHtml(input: {
   summary: TokenUsageSummary;
   showTurnCount?: boolean;
-  extraNote?: string;
 }): string {
-  const coverage = formatCoverageLabel(input.summary);
-  const partial = isPartialCoverage(input.summary);
   const turnStat = input.showTurnCount
     ? `<div class="token-stat">
         <span class="token-stat-label">Turns</span>
         <span class="token-stat-value">${escapeHtml(input.summary.turn_count.toLocaleString("en-US"))}</span>
       </div>`
-    : "";
-  const noteParts = [coverage, input.extraNote].filter((v): v is string => Boolean(v));
-  const noteHtml = noteParts.length
-    ? `<p class="token-coverage-note${partial ? " is-partial" : ""}"${partial ? ' role="status"' : ""}>${escapeHtml(noteParts.join(" · "))}</p>`
     : "";
 
   return `<section class="token-summary-strip" aria-label="Token usage summary">
@@ -247,7 +240,6 @@ export function renderTokenSummaryStripHtml(input: {
       </div>
       ${turnStat}
     </div>
-    ${noteHtml}
   </section>`;
 }
 

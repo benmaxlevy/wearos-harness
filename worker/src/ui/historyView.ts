@@ -13,8 +13,6 @@ import {
   computeCombinedTokens,
   computeMaxMetric,
   computePageMaxTotal,
-  formatCompactRowCoverage,
-  formatCoverageLabel,
   formatTokenCount,
   renderCompactTokenBarHtml,
   renderTokenBarChartHtml,
@@ -106,17 +104,15 @@ export function renderHistoryListHtml(input: {
         row.total_tokens !== undefined
           ? row.total_tokens
           : computeCombinedTokens(inputTokens, outputTokens);
-      const coverageNote = formatCompactRowCoverage(row);
       const inputLabel = formatTokenCount(inputTokens);
       const outputLabel = formatTokenCount(outputTokens);
       const totalLabel = formatTokenCount(totalTokens);
-      const barAria = `Input ${inputLabel}, Output ${outputLabel}, Total ${totalLabel} tokens${coverageNote ? ` (${coverageNote})` : ""}`;
+      const barAria = `Input ${inputLabel}, Output ${outputLabel}, Total ${totalLabel} tokens`;
 
       return `
         <a class="card history-row" href="/setup/history/${encodeURIComponent(row.conversation_id)}">
           <div class="history-row-main">
             <strong class="history-row-title">${escapeHtml(row.title || "Conversation")}</strong>
-            ${coverageNote ? `<span class="history-partial-tag">${escapeHtml(coverageNote)}</span>` : ""}
           </div>
           <div class="history-row-tokens">
             <div class="history-token-counts">
@@ -357,7 +353,6 @@ export function renderHistoryDetailHtml(input: {
         output_tokens: turn.output_tokens,
       })),
     );
-  const coverageLabel = formatCoverageLabel(summary);
 
   const turnsHtml = input.turns
     .map((turn, index) => {
@@ -490,7 +485,7 @@ export function renderHistoryDetailHtml(input: {
         <div class="page-header">
           <div>
             <h1>${escapeHtml(title)}</h1>
-            <p class="subtitle">${escapeHtml(coverageLabel ? `${turnLabel} · ${coverageLabel}` : turnLabel)}</p>
+            <p class="subtitle">${escapeHtml(turnLabel)}</p>
           </div>
         </div>
         ${renderTokenSummaryStripHtml({ summary, showTurnCount: false })}

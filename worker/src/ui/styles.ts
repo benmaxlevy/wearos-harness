@@ -637,10 +637,6 @@ export const SHARED_STYLES = `
   .history-token-count-input { color: var(--token-input); }
   .history-token-count-output { color: var(--token-output); }
   .history-token-count.is-missing { color: var(--text-muted); }
-  .history-partial-tag {
-    font-size: 0.74rem;
-    color: var(--warn-text);
-  }
   .history-row time {
     color: var(--text-muted);
     font-size: 0.84rem;
@@ -736,14 +732,6 @@ export const SHARED_STYLES = `
   .token-stat-output .token-stat-value[data-token-value="value"],
   .token-stat-output .token-stat-value[data-token-value="zero"] { color: var(--token-output); }
   .token-stat-value[data-token-value="missing"] { color: var(--text-muted); }
-  .token-coverage-note {
-    margin: 0;
-    font-size: 0.82rem;
-    color: var(--text-muted);
-  }
-  .token-coverage-note.is-partial {
-    color: var(--warn-text);
-  }
 
   .compact-token-bar {
     height: 8px;

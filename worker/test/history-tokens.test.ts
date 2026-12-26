@@ -442,7 +442,7 @@ describe("WKR-076 history list and per-turn token charts", () => {
     expect(nullPageHtml).not.toContain("NaN");
     expect(nullPageHtml).not.toContain("Infinity");
     expect(nullPageHtml).toContain('data-state="missing"');
-    expect(nullPageHtml).toContain("No token data");
+    expect(nullPageHtml).not.toContain("history-partial-tag");
     expect(nullPageHtml).toContain("In —");
     expect(nullPageHtml).toContain("Out —");
 
@@ -472,7 +472,7 @@ describe("WKR-076 history list and per-turn token charts", () => {
     expect(zeroPageHtml).toContain('data-state="zero"');
     expect(zeroPageHtml).toContain("In 0");
     expect(zeroPageHtml).toContain("Out 0");
-    expect(zeroPageHtml).not.toContain("No token data");
+    expect(zeroPageHtml).not.toContain("history-partial-tag");
   });
 
   it("opens Transcript by default with totals, partial coverage, per-turn counts, and preserved turn metadata", async () => {
@@ -530,11 +530,12 @@ describe("WKR-076 history list and per-turn token charts", () => {
     // Transcript active by default
     expect(html).toMatch(/class="tab-link is-active"[^>]*aria-current="page">Transcript<\/a>/);
     expect(html).toContain(">Tokens</a>");
-    // Totals match API exactly + partial coverage note
+    // Totals match API exactly without noisy coverage disclosures
     expect(html).toContain(">250<");
     expect(html).toContain(">40<");
     expect(html).toContain(">290<");
-    expect(html).toContain("Input: 3/3 turns · Output: 2/3 turns");
+    expect(html).not.toContain("token-coverage-note");
+    expect(html).not.toContain("Input: 3/3 turns · Output: 2/3 turns");
     // Per-turn counts beside each turn, distinguishing missing — vs explicit 0
     expect(html).toContain("In 120");
     expect(html).toContain("Out —");

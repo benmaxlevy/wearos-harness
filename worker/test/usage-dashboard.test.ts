@@ -406,13 +406,14 @@ describe("WKR-077 /setup/usage dashboard", () => {
     expect(sfHtml).toContain("Just after NY spring-forward");
     expect(sfHtml).not.toContain("Just before NY midnight");
 
-    // Verify NY fall-back distinguishes explicit 0 vs missing — and partial coverage
+    // Verify NY fall-back distinguishes explicit 0 vs missing — without repeated coverage disclosures
     const fbHtml = await (
       await webReq("/setup/usage?start=2026-11-01&end=2026-11-01&time_zone=America%2FNew_York&bucket_start=2026-11-01")
     ).text();
     expect(fbHtml).toContain(">170<");
     expect(fbHtml).toContain(">0<");
-    expect(fbHtml).toContain("Input: 2/2 turns · Output: 1/2 turns");
+    expect(fbHtml).not.toContain("token-coverage-note");
+    expect(fbHtml).not.toContain("Input: 2/2 turns · Output: 1/2 turns");
     expect(fbHtml).toContain("Out 0");
     expect(fbHtml).toContain("Out —");
 
@@ -507,7 +508,8 @@ describe("WKR-077 /setup/usage dashboard", () => {
     expect(html).toContain("Zero A");
     expect(html).toContain('data-state="missing"');
     expect(html).toContain('data-state="zero"');
-    expect(html).toContain("No token data");
+    expect(html).not.toContain("history-partial-tag");
+    expect(html).not.toContain("token-coverage-note");
     expect(html).not.toContain("Deleted Secret A");
     expect(html).not.toContain("Private Bob Thread");
     expect(html).not.toContain("9,999");
