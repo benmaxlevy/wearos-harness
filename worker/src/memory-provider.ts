@@ -15,8 +15,8 @@ export async function memoryVectorId(userId: string, memoryId: string, version: 
   return await digest(JSON.stringify([userId, memoryId, version]));
 }
 
-async function embed(apiKey: string, text: string): Promise<number[]> {
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:embedContent`, {
+async function embed(apiKey: string, text: string, transport: typeof fetch = fetch): Promise<number[]> {
+  const response = await transport(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:embedContent`, {
     method: 'POST',
     signal: AbortSignal.timeout(10000),
     headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
@@ -30,8 +30,8 @@ async function embed(apiKey: string, text: string): Promise<number[]> {
   }
   return values as number[];
 }
-export function embedMemoryQuery(apiKey: string, query: string): Promise<number[]> {
-  return embed(apiKey, `task: search result | query: ${query}`);
+export function embedMemoryQuery(apiKey: string, query: string, transport?: typeof fetch): Promise<number[]> {
+  return embed(apiKey, `task: search result | query: ${query}`, transport);
 }
 export function embedMemoryDocument(apiKey: string, memory: Pick<Memory, 'title' | 'content' | 'tags'>): Promise<number[]> {
   return embed(apiKey, `title: ${memory.title || 'none'} | text: ${memory.content}\nTags: ${memory.tags.join(', ')}`);
@@ -43,8 +43,8 @@ export async function upsertMemoryVector(index: Vectorize, apiKey: string, memor
 export async function deleteMemoryVector(index: Vectorize, userId: string, memoryId: string, versions: number[]): Promise<string | null> {
   return versions.length ? (await index.deleteByIds(await Promise.all(versions.map(version => memoryVectorId(userId, memoryId, version))))).mutationId : null;
 }
-export async function queryMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50): Promise<VectorizeMatches> {
-  const values = await embedMemoryQuery(apiKey, query);
+export async function queryMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50, transport?: typeof fetch): Promise<VectorizeMatches> {
+  const values = await embedMemoryQuery(apiKey, query, transport);
   return index.query(values, { namespace: await memoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
 }
 
@@ -62,6 +62,6 @@ export async function upsertAssistantMemoryVector(index: Vectorize, apiKey: stri
 export async function deleteAssistantMemoryVector(index: Vectorize, userId: string, memoryId: string, versions: number[]): Promise<string | null> {
   return versions.length ? (await index.deleteByIds(await Promise.all(versions.map(version => assistantMemoryVectorId(userId, memoryId, version))))).mutationId : null;
 }
-export async function queryAssistantMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50): Promise<VectorizeMatches> {
-  return index.query(await embedMemoryQuery(apiKey, query), { namespace: await assistantMemoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
+export async function queryAssistantMemoryVectors(index: Vectorize, apiKey: string, userId: string, query: string, topK = 50, transport?: typeof fetch): Promise<VectorizeMatches> {
+  return index.query(await embedMemoryQuery(apiKey, query, transport), { namespace: await assistantMemoryNamespace(userId), topK: Math.min(50, Math.max(1, topK)), returnMetadata: 'all' });
 }

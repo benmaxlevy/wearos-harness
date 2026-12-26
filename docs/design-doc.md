@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–13, 15, 17–22 are implemented locally with migrations `0001`–`0018`; no deployment has been performed. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery or live streaming behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks) and [Section 10.6](#106-opt-in-physical-watch-verification-checklist)).
+**Status:** Waves 1–13, 15, 17–23 are implemented locally with migrations `0001`–`0019`; no deployment has been performed. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery, live streaming, or live Stop behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, round-watch prototype rendering, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks), [Section 10.6](#106-opt-in-physical-watch-verification-checklist), and [Section 11.5](#115-automated-verification-vs-manual-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0018`, no KV) · Room (`v4`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0019`, no KV) · Room (`v5`) · Gemini API
 
 ---
 
@@ -526,4 +526,66 @@ Both isolate-local `inFlight` contention and cross-isolate D1 `!claimed` active-
 - [ ] **Disconnect & background recovery:** Start a streaming capture, drop Wi-Fi/Bluetooth mid-flight, confirm the watch queues the capture (`QueuedOffline` / `"Still working…"`), reconnect, and verify `UploadCaptureWorker` (`Accept: application/json`) reconciles the saved result or approval prompt without duplicate writes.
 - [ ] **Cancel & stale callback safety:** Cancel or start a new capture mid-stream and confirm no stale `stage`, `transcript`, or `answer_delta` events overwrite the active UI.
 - [ ] **Long answer readability & scrolling:** Verify rotary and touch scrolling, pulsing indicator visibility, and smooth transition from `StreamingAnswer` to `Answer`.
+
+---
+
+## 11. Wave 23: Stop a Streaming Response
+
+One tap stops an active foreground capture. The watch immediately freezes incoming SSE updates and persists a durable stop intent; the Worker records Stop durably in D1 (`0019_capture_stop.sql`), aborts in-flight Gemini reads where possible, rejects new tool calls after Stop commits, lets already-dispatched writes settle without retries or another model turn, and reports the actual outcome separately alongside `"You stopped this response."`.
+
+### 11.1 `POST /v1/capture/stop` Contract
+
+* **Authentication & request:** Authenticated with existing device credentials (`Authorization: Bearer <token>`). Accepts `Content-Type: application/json` (max `4_096` bytes) with `{ "client_capture_id": "<UUID>" }`, scoped strictly to the authenticated `userId`.
+* **Responses:**
+  | Status | Body | Semantics |
+  | :--- | :--- | :--- |
+  | `202` | `{ "status": "stopping", "client_capture_id": "<UUID>" }` | Stop is durably recorded and finalization is still pending (e.g., active unexpired lease or in-flight write settling). |
+  | `200` | Full `CaptureResponse` (`outcome: "stopped"`, or original completed capture outcome) | Settled authoritative outcome. Grounded stopped replays return `200` (not `409 search_replay_unavailable`). If a capture completed before Stop was recorded, the completed outcome wins unchanged. |
+  | `404` | `{ "error": "context_not_found", "display_summary": "Conversation unavailable" }` | Capture belongs to a deleted conversation or its parent conversation was deleted with no committed side effects. |
+  | `400` | `{ "error": "invalid_request", "display_summary": "Invalid request" }` | Invalid content type, body size/JSON, or non-UUID `client_capture_id`. |
+  | `401` | `{ "error": "unauthorized", ... }` | Missing or invalid device Bearer token. |
+* **Idempotency & replay:** Repeated `POST /v1/capture/stop` requests are safe and return the authoritative settled outcome without uploading audio. Stop before upload inserts a durable tombstone so later `POST /v1/capture` (SSE or JSON) returns `outcome: "stopped"` without invoking Gemini or any tool and without cluttering history.
+
+### 11.2 Server Cutoff & Durable Serialization
+
+* **Schema (`worker/migrations/0019_capture_stop.sql`):** Adds four nullable columns to `capture_state`:
+  * `stop_requested_at TEXT`
+  * `previous_client_capture_id TEXT`
+  * `stopped_transcript TEXT`
+  * `search_source_count INTEGER`
+* **Atomic stop tombstone & completion-first race (`requestCaptureStop` in `worker/src/db.ts`):** Inserts an early-stop tombstone (when no row exists yet) or sets `stop_requested_at = COALESCE(stop_requested_at, now)` on an unsettled row in a single batch. Guards exclude rows with `response_json IS NOT NULL`, grounded completed rows, active history turns, and `deleted_conversation_captures`, so a completed capture always wins over a late Stop.
+* **Work admission & lease guards:** `admitCaptureWork()` performs a primary-pinned D1 check (`lease_token = ? AND stop_requested_at IS NULL AND response_json IS NULL`) before every Gemini request, correction, retry, discovery call, and individual tool dispatch (native Note, Assistant Memory, and MCP), again after awaits and immediately before external dispatch. `saveHistoryTurn()` and `saveCaptureResponse()` enforce the same `lease_token` and `stop_requested_at IS NULL` conditions when `requireNotStopped: true`.
+* **In-flight cancellation & batch cutoff:** When Stop is recorded in the same isolate, `inFlightControllers` aborts the capture's `AbortController` with `CaptureStoppedError`, cancelling the active Gemini SSE reader immediately and suppressing late deltas/tool calls/approval prompts. Across isolates, the configured CAPTURE_COORDINATOR Durable Object serializes Stop and outbound requests by user and capture ID. It checks D1 and starts each Gemini, embedding, MCP or OAuth request before releasing the mutex. Stop can commit while a provider response is pending. The deployment requires the binding and its Wrangler migration. Unbound test environments use direct dispatch. Pending approvals are invalidated via `invalidatePendingApprovalsForCapture()`.
+* **Already-dispatched writes & approval resubmission:** A write that already passed pre-dispatch admission is allowed to settle without a second Gemini turn or automatic retry. Confirmed outcomes (`confirmed_action_count`, `mcp_actions`, `actions`) or uncertain outcomes (`write_outcome_unknown`) are preserved. If Stop wins during an `X-Approval-Id` / `X-Approval-Decision: allow_once` resubmission (e.g., before remote MCP dispatch completes), the pending approval is cancelled with error code `approval_invalidated`, zero remote MCP calls execute, and subsequent retries return `outcome: "stopped"`.
+* **Expired-lease recovery (`claimStopFinalizationLease`):** Once any previous lease is absent or expired (`CAPTURE_LEASE_MS = 60_000 ms`), `POST /v1/capture/stop` or a subsequent `POST /v1/capture` atomically claims a stop finalization lease and settles the capture directly from D1.
+
+### 11.3 Watch Pending State & Offline Reconciliation (`WEAR-023`)
+
+* **Room v5 (`wear-app/src/main/java/com/wearosharness/data/AppDatabase.kt`):** Adds `CaptureSyncStatus.STOP_PENDING` and migrates `pending_captures` from `v4` to `v5` with nullable `transcript TEXT` so early provisional transcripts survive offline restarts.
+* **UI states & Figma references:** Adds a one-tap Stop control to `Uploading` and `StreamingAnswer` throughout foreground SSE capture, including approval resubmission, while keeping Back as navigation. Design references: [Stop during streaming (`65:148`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-148), [Stop sheet/pending (`71:129`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-129), [Stop pending (`71:134`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-134), [Stopped (`71:140`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-140), [No transcript (`71:145`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-145), [Confirmed action (`71:150`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-150), and [History (`71:156`)](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-156).
+* **Immediate freeze & reconciliation loop:** Tapping Stop immediately freezes late SSE events and transitions `Stopping…` → `Stop pending` (on connection loss or exhausted `202` polls) → `Stopped` (or the completed result if it won the race). The stop intent is persisted locally before retrying; on reconnect or process restart, `CaptureQueueManager` retries **only** `POST /v1/capture/stop` while suppressing queued audio uploads and approval retries for that `clientCaptureId`.
+* **Account isolation & callback safety:** `STOP_PENDING` rows remain scoped to the original `ownerUserId` across relink. Duplicate taps, stale callbacks, and newer captures cannot clobber the active screen or trigger cross-account requests.
+
+### 11.4 Stopped Turn & History Semantics
+
+* **Canonical stopped response:** Persists a single terminal `outcome: "stopped"` with `display_summary: "You stopped this response."` (and `undo_available: "unavailable"`), returned via SSE `result` (or SSE `error` with `status: 409` and full `CaptureResponse` in `data.body` when paired with `error: "write_outcome_unknown"`), JSON replay, and `POST /v1/capture/stop` reconciliation.
+* **Transcript & unfinished answer handling:** Preserves the best available transcript (including the early Turn 0 tool-call transcript persisted to `stopped_transcript`). If none arrived, the web history omits the user bubble, uses `"Stopped response"` as the conversation title, and displays `"You stopped this response."` alone. Unfinished `answer` text is discarded (`answer` omitted from API response and forced to `null` by `historyTurn()`). No transcription call is ever made after Stop.
+* **Interrupted finalization recovery:** `reconcileStoppedCaptureEffects()` reconstructs completed MCP invocations, native Note mutations, Assistant Memory mutations, and `claimed`/`unknown_outcome` failures purely from durable D1 tables (`mcp_execution_invocations`, `memory_mutation_replay`, `assistant_memory_mutation_replay`) without invoking Gemini or repeating any tool call.
+* **Both history views:** Watch JSON (`GET /v1/conversations/:conversation_id`) and web HTML (`GET /setup/history/:conversation_id`) display `"You stopped this response."` separately alongside confirmed actions, action counts (`"1 action completed before stop"`), and any `write_outcome_unknown` alert warning (`role="alert"`, `"Outcome unknown; check the integration before retrying"`).
+* **Context & background side effects:** Follow-up turns (`previous_client_capture_id`) exclude unfinished answer text and `"You stopped this response."` from Gemini prompt context, keeping only any non-empty question and recorded actions/integrations. Background memory extraction (`extract: false`) and push notifications (`memory.notify`) are skipped for stopped turns. Original conversation threads are preserved, and thread deletion is respected.
+
+### 11.5 Automated Verification vs Manual Checks
+
+#### Automated Verification (Mocked)
+* Worker unit & integration suites: `worker/test/capture-stop.test.ts` (`WKR-070`), `worker/test/capture-stop-agent.test.ts` (`WKR-071`), `worker/test/capture-stop-history.test.ts` (`WKR-072`), and `worker/test/e2e/migrationRollout.e2e.test.ts` (`0019` rollout).
+* Worker full E2E suite: `worker/test/e2e/stopCapture.e2e.test.ts` (`WKR-073`) covering Stop before upload, Stop during Gemini SSE generation, Stop between calls in a multi-tool batch, Stop during confirmed and uncertain (`write_outcome_unknown`) writes, Stop during approval resubmission (expired-token OAuth refresh race), disconnect + expired-lease recovery, completion-first race, follow-up context exclusion, deleted conversations, and both history views (JSON and HTML).
+* Wear OS unit tests: `wear-app/src/test/java/com/wearosharness/StopCaptureFlowTest.kt`, `WorkerApiClientStreamingTest.kt`, and `HistoryAnswerMapperTest.kt` (`WEAR-023`).
+
+#### Unverified / Opt-In Round-Watch Prototype & Physical Watch Checklist
+> **Not yet verified.** These checks require the round-watch prototype / emulator and a physical Wear OS watch against a deployed Worker with real Gemini/MCP credentials.
+
+- [ ] **Round-watch prototype visual check:** Compare live renders of `Uploading` / `StreamingAnswer` Stop control (`65:148`), `Stop pending` (`71:134`), `Stopped` (`71:140`), no-transcript (`71:145`), confirmed action (`71:150`), and history (`71:156`) on a 240 × 240 round watch viewport and smaller/larger font scales.
+- [ ] **Online Stop latency:** Start a live streaming response on a physical watch, tap Stop mid-generation, and confirm immediate UI freeze, `"Stopping…"` feedback, and settlement to `"You stopped this response."` without leftover partial answer text.
+- [ ] **Offline Stop & restart reconciliation:** Tap Stop while Wi-Fi/Bluetooth is disconnected, confirm `"Stop pending"` persists across app kill/relaunch, reconnect, and verify only `POST /v1/capture/stop` runs with no duplicate audio upload or approval retry.
+- [ ] **In-flight write & completion-first race:** Trigger Stop during a real MCP write and confirm the watch displays the settled actual outcome (or `write_outcome_unknown` warning) separately alongside `"You stopped this response."`, or displays the completed answer if it won first.
 

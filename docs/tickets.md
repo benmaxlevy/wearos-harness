@@ -1821,6 +1821,61 @@ flowchart TD
 - Document the `POST /v1/capture` SSE event protocol, best-effort initial transcription and final reconciliation, live versus buffered eligibility, 30-second `waitUntil` limit and lease recovery (including the grounded `!shouldSave` / `threadDeleted` edge case), `409 capture_in_progress`, and an opt-in physical watch verification checklist in `docs/design-doc.md`. Keep automated test verification clearly separated from live watch/Gemini checks.
 - **Acceptance:** `cd worker && npm run typecheck && npm test` and Wear OS unit tests + debug APK build pass with zero live network calls. Documentation matches implemented contracts and behavior.
 
+## Wave 23 — Stop a streaming response
+
+One tap stops the active capture. The watch freezes the stream immediately. The Worker accepts Stop when it durably records the request. From that point it rejects remaining tool calls, including those in the current turn, and starts no further Gemini requests for this capture. A tool already underway may finish. Show its actual outcome alongside “You stopped this response.”
+
+### `WKR-070` — Durable Stop request and completion race
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-069`
+- Add authenticated `POST /v1/capture/stop` with `{client_capture_id}` and the existing device credentials. Scope the request to the authenticated user. Use D1 to coordinate across isolates. Validate IDs and apply existing capture retention and deletion rules.
+- Return HTTP 202 with `{status:"stopping",client_capture_id}` while finalization is pending. Return the authoritative terminal capture outcome once settled. Repeated requests are safe and can retrieve the result without uploading audio. A completed capture wins over a late Stop.
+- Serialize Stop, work admission and terminal persistence against the same durable state. Handle Stop arriving before upload/claim with a durable marker that prevents later execution. Preserve the original conversation link when known. Guard against stale lease holders and duplicate history rows.
+- **Acceptance:** Exercise early Stop, duplicate requests, cross-isolate races, lost acknowledgments, completion first, expired leases, deleted conversations and user isolation.
+- **Verification:** Implemented in e6cf6e6. The durable Stop suite exercises early and repeated requests, lease recovery, deletion, and user isolation.
+
+
+### `WKR-071` — Stop Gemini and reject undispatched tools
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-070`
+- Check durable admission before each Gemini request, correction, retry, discovery and individual tool dispatch, including native Note/Memory and MCP calls. Check again after awaits and immediately before external work. Coordinate admission with Stop so a stale check cannot authorize a later call. Reject unstarted calls in the same batch and invalidate pending approvals.
+- Interrupt active Gemini reads where possible. Suppress late deltas, tool calls and approval prompts. Never synthesize a replacement answer. Reconcile already-started writes using the existing journal and unknown-outcome safeguards. Do not repeat a write to resolve uncertainty.
+- **Acceptance:** Pause mocked calls at each boundary. Verify zero new requests or dispatches after Stop wins, including replay, approval resubmission and interruption during a batch. Verify a dispatched write can settle without another model turn.
+- **Verification:** Implemented in 4e250d0. The stop-agent suite exercises admission boundaries, interruption, approvals, and already-dispatched writes. The per-capture Durable Object serializes Stop with outbound request starts. A local Workers runtime check confirmed that only the request before Stop reached the mock provider.
+
+
+### `WKR-072` — Stopped turn and history
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-071`
+- Persist one terminal `outcome: "stopped"` for the capture and return it via SSE `result`, JSON replay and Stop reconciliation. Save the best available transcript, including the early tool transcript when necessary. If none arrived, show the stop message alone. Discard unfinished answer text. Do not request transcription after Stop.
+- Show “You stopped this response.” in watch and web history. Preserve confirmed actions, counts and any uncertain write warning separately. Keep the original thread and respect deletion. Exclude unfinished text and the status message from follow-up model context. Skip memory extraction and notifications for the stopped turn.
+- **Acceptance:** Verify history and replay with and without a transcript, partial answer, confirmed actions, uncertain writes and grounded search. Recover interrupted finalization without running the agent again.
+- **Verification:** Implemented in 0799b14. The stop-history suite verifies stopped responses, recovery, history, side effects, and follow-up context.
+
+
+### `WEAR-023` — Stop control and offline reconciliation
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-072`
+- **Design references:** [Stop during streaming](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=65-148), [Stop pending](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-134), [Stopped](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-140), [History](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-156), [No transcript](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-145) and [Confirmed action](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=71-150).
+- Add a one-tap Stop control to `Uploading` and `StreamingAnswer` throughout foreground SSE capture, including approval resubmission. Keep Back as navigation. Use a stable, accessible touch target within the round display. Freeze late events immediately and show “Stopping…” while awaiting confirmation.
+- Persist the stop intent before retrying. On connection loss show “Stop pending” and retry only the Stop endpoint on reconnect, including after restart. Suppress queued audio uploads and approval retries for that capture. Scope retries to the original account. Reconcile a completed result if it won the race.
+- Show the transcript and “You stopped this response.” on confirmation, with any completed or uncertain actions. Clear unfinished text and offer History. Guard against duplicate taps, stale callbacks and newer captures.
+- **Acceptance:** Test online and offline Stop, lost responses, restart, relink, duplicate taps, completion races, history navigation and queue cleanup.
+- **Verification:** Implemented in f2b2309. StopCaptureFlowTest covers offline reconciliation, restart, relink, completion races, and queue handling. Wear unit tests and debug APK build passed. Round-watch and physical-watch checks remain pending.
+
+
+### `WKR-073` — Stop flow verification
+
+- **Status:** `DONE`
+- **Depends on:** `WEAR-023`
+- Verify the complete flow with mocked Gemini and tools. Cover Stop before upload, during generation, between calls, during writes, during approval submission and after disconnect. Check both history views and retry behavior. Document the server cutoff and pending state in `docs/design-doc.md`.
+- **Acceptance:** Worker typecheck and tests, Wear unit tests and debug APK build pass. Verify the round-watch prototype and physical watch behavior separately.
+- **Verification:** Worker typecheck and the full mocked suite passed (50 files, 459 tests). The seven stop end-to-end tests, Wear unit tests, and debug APK build passed. Round-watch and physical-watch checks remain separate and pending.
+
 ## Wave 24 — Reading answers on Wear OS
 
 Show the question once, then let it scroll away. Keep the reader’s place as text arrives and when generation ends. For a long, finished answer, use the space above and below the text while the reader scrolls. Restore the controls without moving the text.

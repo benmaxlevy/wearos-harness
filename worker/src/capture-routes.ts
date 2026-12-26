@@ -29,7 +29,7 @@ import {
   primaryD1,
   putCaptureJournalStep,
   releaseCaptureLease,
-  requestCaptureStop,
+
   saveCaptureResponse,
   saveCaptureStoppedTranscript,
 } from "./db";
@@ -41,6 +41,7 @@ import {
 } from "./history";
 import { McpApprovalRequired } from "./integrations/dispatcher";
 import { hasApprovalForCapture, invalidatePendingApprovalsForCapture } from "./integrations/journal";
+import { recordStop, captureFetch } from "./capture-coordinator";
 import { runCaptureAgent } from "./agent";
 import type { ApprovalDecision } from "./types/mcp";
 import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
@@ -868,7 +869,7 @@ captureRoutes.post("/capture/stop", async (c) => {
   const preSettled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
   if (preSettled) return c.json(preSettled.body, preSettled.status);
 
-  const row = await requestCaptureStop(db, {
+  const row = await recordStop(c.env, {
     userId,
     clientCaptureId,
     captureId: `cap_${crypto.randomUUID()}`,
@@ -1285,7 +1286,7 @@ captureRoutes.post("/capture", async (c) => {
 
       let result;
       try {
-        result = await runCaptureAgent(env, userId, agentInput, journal);
+        result = await runCaptureAgent({ ...env, captureFetch: captureFetch(env, { userId, clientCaptureId: client_capture_id }, leaseToken) }, userId, agentInput, journal);
       } catch (error) {
         if (error instanceof CaptureStoppedError) {
           return await resolveContestedOutcome();

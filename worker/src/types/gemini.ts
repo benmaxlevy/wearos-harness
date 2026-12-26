@@ -80,6 +80,7 @@ export type AgentResult = AgentFinalSummary & {
 };
 
 export type StreamGeminiOptions = {
+  transport?: typeof fetch;
   onTextDelta?: (text: string) => void;
   maxStreamBytes?: number;
   maxFrameBytes?: number;

@@ -1,6 +1,8 @@
 import type { OutboxMessage } from "./outbox";
 
 export type Env = {
+  CAPTURE_COORDINATOR?: DurableObjectNamespace;
+  captureFetch?: typeof fetch;
   DB: D1Database;
   FCM_SERVICE_ACCOUNT_JSON?: string;
   FCM_QUEUE?: Queue<OutboxMessage>;

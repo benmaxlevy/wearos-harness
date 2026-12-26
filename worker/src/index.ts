@@ -131,4 +131,5 @@ app.route("/v1", memoryNotificationRoutes);
 app.route("/v1", historyRoutes);
 app.route("/v1", captureRoutes);
 export { app };
+export { CaptureCoordinator } from "./capture-coordinator";
 export default { fetch: app.fetch, scheduled, queue };

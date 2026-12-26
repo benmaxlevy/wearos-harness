@@ -68,3 +68,11 @@ queue = "wearos-memory-notify"
 queue = "wearos-memory-notify"
 max_batch_size = 1
 max_retries = 10
+
+[[durable_objects.bindings]]
+name = "CAPTURE_COORDINATOR"
+class_name = "CaptureCoordinator"
+
+[[migrations]]
+tag = "capture-coordinator-v1"
+new_sqlite_classes = ["CaptureCoordinator"]

@@ -501,7 +501,7 @@ export async function runCaptureAgent(
         };
         try {
           if (!onStreamEvent) {
-            return await fetchJson<GeminiGenerateResponse>(url, init, "gemini");
+            return await fetchJson<GeminiGenerateResponse>(url, init, "gemini", env.captureFetch);
           }
           bufferedCandidates = [];
           bufferedChars = 0;
@@ -525,6 +525,7 @@ export async function runCaptureAgent(
             }
           };
           const streamed = await streamGeminiGenerateContent(url, init, {
+            transport: env.captureFetch,
             onTextDelta: (delta) => {
               if (signal.aborted || extractor.failed || (!canStreamFinalJson && bufferOverflowed)) return;
               const emitted = extractor.push(delta);
@@ -1012,6 +1013,7 @@ export async function runCaptureAgent(
           decision: journal?.decision,
           options: {
             ...input.mcpDispatchOptions,
+            ...(env.captureFetch && { outbound: { ...input.mcpDispatchOptions?.outbound, baseFetch: env.captureFetch } }),
             timeoutMs: Math.min(configuredTimeout, remainingMs),
             ...(checkAdmissionFn ? { checkAdmission: checkAdmissionFn } : {}),
             ...(effectiveLeaseToken !== undefined ? { leaseToken: effectiveLeaseToken } : {}),

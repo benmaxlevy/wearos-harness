@@ -87,13 +87,14 @@ export async function checkedFetch(
   url: string,
   init: RequestInit | undefined,
   service: string,
+  transport: typeof fetch = fetch,
 ): Promise<Response> {
   if (isAbortStopped(init?.signal)) {
     throw new CaptureStoppedError();
   }
   let response: Response;
   try {
-    response = await fetch(url, init);
+    response = await transport(url, init);
   } catch (error) {
     if (isAbortStopped(init?.signal) || error instanceof CaptureStoppedError) {
       throw new CaptureStoppedError();
@@ -129,8 +130,9 @@ export async function fetchJson<T>(
   url: string,
   init?: RequestInit,
   service = "upstream",
+  transport?: typeof fetch,
 ): Promise<T> {
-  const response = await checkedFetch(url, init, service);
+  const response = await checkedFetch(url, init, service, transport);
   try {
     return JSON.parse(await response.text()) as T;
   } catch {
@@ -298,7 +300,7 @@ export async function streamGeminiGenerateContent(
   }
   const maxStreamBytes = options.maxStreamBytes ?? DEFAULT_MAX_GEMINI_STREAM_BYTES;
   const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_GEMINI_FRAME_BYTES;
-  const response = await checkedFetch(toGeminiStreamUrl(url), init, "gemini");
+  const response = await checkedFetch(toGeminiStreamUrl(url), init, "gemini", options.transport);
   if (isAbortStopped(signal)) {
     await response.body?.cancel().catch(() => {});
     throw new CaptureStoppedError();
