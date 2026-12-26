@@ -1420,9 +1420,10 @@ internal fun AnswerReadingScreen(
     val widthPx = with(density) { width.dp.roundToPx() }
     val questionWidthPx = with(density) { minOf(160 * scale, width).dp.roundToPx() }
     val restViewportHeightPx = with(density) { (105 * scale).dp.roundToPx() }
-    val measured = remember(textMeasurer, text, answerStyle, widthPx) {
+    val formatted = remember(text) { answerMarkdown(text) }
+    val measured = remember(textMeasurer, formatted, answerStyle, widthPx) {
         textMeasurer.measure(
-            text = text,
+            text = formatted,
             style = answerStyle,
             constraints = Constraints(maxWidth = widthPx),
         )
@@ -1486,6 +1487,7 @@ internal fun AnswerReadingScreen(
                             )
                         }
                         if (turnText != null) {
+                            val formattedTurn = remember(turnText) { answerMarkdown(turnText) }
                             if (turnQuestion != null) {
                                 val gap = if (index == 0 && !reading.hasStreamed) {
                                     val turnQuestionLines = textMeasurer.measure(
@@ -1495,7 +1497,7 @@ internal fun AnswerReadingScreen(
                                         maxLines = 2,
                                     ).lineCount
                                     val turnAnswerLines = textMeasurer.measure(
-                                        text = turnText,
+                                        text = formattedTurn,
                                         style = answerStyle,
                                         constraints = Constraints(maxWidth = widthPx),
                                     ).lineCount
@@ -1504,7 +1506,7 @@ internal fun AnswerReadingScreen(
                                 Spacer(Modifier.height((gap * scale).dp))
                             }
                             Text(
-                                text = turnText,
+                                text = formattedTurn,
                                 color = WearPalette.TextPrimary,
                                 style = answerStyle,
                                 modifier = Modifier.fillMaxWidth().then(
@@ -1588,7 +1590,7 @@ internal fun AnswerReadingScreen(
                         }
                     }
             } else {
-                Text(text = text, color = WearPalette.TextPrimary,
+                Text(text = formatted, color = WearPalette.TextPrimary,
                     style = answerStyle,
                     textAlign = if (centerShort) TextAlign.Center else TextAlign.Start,
                     modifier = Modifier.fillMaxWidth().onGloballyPositioned(reading::onAnswerPositioned).testTag("answer_text"),
