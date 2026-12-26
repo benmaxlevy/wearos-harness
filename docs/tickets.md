@@ -1971,7 +1971,7 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 
 ### `WKR-076` — Conversation history and per-turn token charts
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-075`
 - **Files:** `worker/src/setup.ts`, `worker/src/ui/historyView.ts`, shared dashboard styles and relevant Worker tests.
 - **Design references:** [History](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-249), [Transcript](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=90-154), [Tokens](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-id=86-310).

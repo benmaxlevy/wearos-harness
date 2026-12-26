@@ -12,11 +12,13 @@ import {
   revokeDeviceForUser,
   upsertUserByGoogleSub,
 } from "./db";
-import { deleteConversation, getConversation, listConversations } from "./history";
+import { deleteConversation, getConversation } from "./history";
+import { decodeRecentCursor, decodeTokensCursor, listConversationsPage } from "./usage";
 import { listConnections } from "./integrations/registry";
 import { OidcVerificationError, exchangeGoogleSignInCode, verifyGoogleIdToken } from "./oidc";
 import { normalizePairingCode, PAIRING_RATE_WINDOW_MS } from "./pairing";
 import type { AppVariables, Env } from "./types/env";
+import type { ConversationSort, HistoryDetailTab } from "./types/history";
 import type { IntegrationSummaryCounts, McpConnectionView } from "./types/integrations";
 import type { DeviceRow } from "./types/pairing";
 import type {
@@ -38,6 +40,7 @@ import {
   IMPORT_CAPACITY_SCRIPT_CSP_HASH,
   IMPORT_COPY_SCRIPT_CSP_HASH,
 } from "./ui/memoryImportView";
+import { parseSeriesFilter, TOKEN_CHART_SCRIPT_CSP_HASH } from "./ui/tokenChart";
 import { renderSetupViewHtml } from "./ui/setupView";
 import {
   renderHistoryDeleteConfirmHtml,
@@ -122,7 +125,7 @@ export function applySecurityHeaders(c: Context<App>): void {
   c.header("Cache-Control", "no-store");
   c.header(
     "Content-Security-Policy",
-    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH} ${IMPORT_COPY_SCRIPT_CSP_HASH} ${IMPORT_CAPACITY_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; style-src 'unsafe-inline'; script-src ${LOCAL_TIME_SCRIPT_CSP_HASH} ${PAIRING_INPUT_SCRIPT_CSP_HASH} ${IMPORT_COPY_SCRIPT_CSP_HASH} ${IMPORT_CAPACITY_SCRIPT_CSP_HASH} ${TOKEN_CHART_SCRIPT_CSP_HASH}; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   );
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
@@ -626,27 +629,63 @@ async function historySession(c: Context<App>, unauthMessage?: string) {
 export async function handleHistoryList(c: Context<App>): Promise<Response> {
   const auth = await historySession(c);
   if (!auth.session || !auth.db) return auth.response!;
-  let cursor: {updated_at: string; conversation_id: string} | undefined;
-  const raw = c.req.query("cursor");
-  if (raw) {
-    try {
-      const parsed: unknown = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/")));
-      if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || !Number.isFinite(Date.parse(parsed[0])) || typeof parsed[1] !== "string" || !parsed[1]) throw new Error();
-      cursor = {updated_at: parsed[0], conversation_id: parsed[1]};
-    } catch { return renderErrorHtml(c, 400, "Invalid history page.", auth.nav); }
+  const rawSort = c.req.query("sort");
+  const sort: ConversationSort | null =
+    rawSort === undefined || rawSort === "recent"
+      ? "recent"
+      : rawSort === "tokens"
+        ? "tokens"
+        : null;
+  if (!sort) return renderErrorHtml(c, 400, "Invalid sort order.", auth.nav);
+
+  const series = parseSeriesFilter(c.req.query("series"));
+  if (!series) return renderErrorHtml(c, 400, "Invalid series filter.", auth.nav);
+
+  const rawCursor = c.req.query("cursor");
+  const cursor =
+    rawCursor === undefined
+      ? undefined
+      : sort === "recent"
+        ? decodeRecentCursor(rawCursor)
+        : decodeTokensCursor(rawCursor);
+  if (rawCursor !== undefined && !cursor) {
+    return renderErrorHtml(c, 400, "Invalid history page.", auth.nav);
   }
   try {
-    const rows = await listConversations(auth.db, auth.session.user_id, HISTORY_PAGE_SIZE, cursor);
-    const page = rows.slice(0, HISTORY_PAGE_SIZE);
-    const last = page[page.length - 1];
-    const nextCursor = rows.length > HISTORY_PAGE_SIZE && last ? btoa(JSON.stringify([last.updated_at, last.conversation_id])).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"") : null;
-    return c.html(renderHistoryListHtml({ nav: auth.nav, rows: page, nextCursor, hasPrev: Boolean(cursor) }));
+    const page = await listConversationsPage(auth.db, auth.session.user_id, {
+      sort,
+      limit: HISTORY_PAGE_SIZE,
+      cursor: cursor ?? undefined,
+    });
+    return c.html(
+      renderHistoryListHtml({
+        nav: auth.nav,
+        rows: page.conversations,
+        nextCursor: page.next_cursor,
+        hasPrev: Boolean(cursor),
+        sort,
+        series,
+      }),
+    );
   } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }
 
 export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
   const auth = await historySession(c);
   if (!auth.session || !auth.db) return auth.response!;
+  const rawTab = c.req.query("tab");
+  const activeTab: HistoryDetailTab | null =
+    rawTab === undefined || rawTab === "transcript"
+      ? "transcript"
+      : rawTab === "tokens"
+        ? "tokens"
+        : null;
+  if (!activeTab) return renderErrorHtml(c, 400, "Invalid conversation tab.", auth.nav);
+
+  const activeSeries = parseSeriesFilter(c.req.query("series"));
+  if (!activeSeries) return renderErrorHtml(c, 400, "Invalid series filter.", auth.nav);
+
+  const highlightedTurnId = c.req.query("turn");
   try {
     const conversation = await getConversation(auth.db, auth.session.user_id, c.req.param("conversation_id") ?? "");
     if (!conversation) return renderErrorHtml(c, 404, "Conversation not found.", auth.nav);
@@ -655,6 +694,17 @@ export async function handleHistoryDetail(c: Context<App>): Promise<Response> {
       conversationId: conversation.conversation_id,
       title: conversation.title,
       turns: conversation.turns,
+      summary: {
+        input_tokens: conversation.input_tokens,
+        output_tokens: conversation.output_tokens,
+        total_tokens: conversation.total_tokens,
+        turn_count: conversation.turn_count,
+        input_turn_count: conversation.input_turn_count,
+        output_turn_count: conversation.output_turn_count,
+      },
+      activeTab,
+      activeSeries,
+      ...(highlightedTurnId !== undefined ? { highlightedTurnId } : {}),
     }));
   } catch { return renderErrorHtml(c, 503, "History is unavailable. Please try again.", auth.nav); }
 }

@@ -20,6 +20,10 @@ export type ConversationSummaryRow = ConversationRow & TokenUsageSummary;
 
 export type ConversationSort = 'recent' | 'tokens';
 
+export type HistoryDetailTab = 'transcript' | 'tokens';
+
+export type TokenSeriesFilter = 'all' | 'input' | 'output';
+
 export type RecentConversationCursor = {
   sort: 'recent';
   updated_at: string;
