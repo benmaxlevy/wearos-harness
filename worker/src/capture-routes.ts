@@ -1,17 +1,21 @@
 import { Hono, type Context } from "hono";
-import type { ApiErrorResponse, Env, AppVariables } from "./types/env";
+import type { ApiErrorResponse, AppVariables, Env, ErrorCode } from "./types/env";
 import type { AgentInput } from "./types/gemini";
 import {
   STOPPED_DISPLAY_SUMMARY,
   type CaptureAction,
   type CaptureAgentJournal,
   type CaptureApprovalRequiredPayload,
+  type CaptureOp,
   type CaptureResponse,
   type CaptureStateRow,
   type CaptureStopPendingResponse,
   type CaptureStreamEvent,
 } from "./types/capture";
-import type { DynamicMcpExecutionSummary } from "./types/integrations";
+import type {
+  DynamicMcpDispatchResult,
+  DynamicMcpExecutionSummary,
+} from "./types/integrations";
 import { sha256Hex } from "./auth";
 import {
   admitCaptureWork,
@@ -22,6 +26,7 @@ import {
   getCaptureState,
   isCaptureStopRequested,
   markCaptureSearchNonreplayable,
+  primaryD1,
   putCaptureJournalStep,
   releaseCaptureLease,
   requestCaptureStop,
@@ -305,6 +310,9 @@ function savedCaptureOutcome(
   if (isApprovalPayload(prior)) {
     return { kind: "approval", status: 409, body: prior };
   }
+  if (prior.outcome === "stopped") {
+    return { kind: "json", status: 200, body: prior };
+  }
   const status =
     row.response_status === 200 ||
     row.response_status === 400 ||
@@ -376,6 +384,272 @@ async function readSettledOutcome(
   return null;
 }
 
+const UNKNOWN_OUTCOME_MESSAGE = "Outcome unknown; check the integration before retrying";
+const KNOWN_MCP_ERROR_CODES = new Set<ErrorCode>([
+  "approval_denied",
+  "approval_unavailable",
+  "approval_invalidated",
+  "google_policy_block",
+  "tool_denied",
+  "tool_unavailable",
+  "connection_disabled",
+  "connection_authorization_required",
+  "connection_unavailable",
+  "authorization_changed",
+  "invalid_arguments",
+  "request_rejected",
+  "write_outcome_unknown",
+  "undo_unavailable",
+  "legacy_integration_removed",
+]);
+
+function isCaptureOp(value: string): value is CaptureOp {
+  return value === "create" || value === "update" || value === "delete";
+}
+
+function isValidMcpSummary(value: unknown): value is DynamicMcpExecutionSummary {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const s = value as Record<string, unknown>;
+  return (
+    typeof s.invocationId === "string" &&
+    typeof s.connectionId === "string" &&
+    typeof s.connectionName === "string" &&
+    typeof s.toolName === "string" &&
+    typeof s.isReadOnly === "boolean" &&
+    typeof s.isError === "boolean" &&
+    typeof s.summary === "string" &&
+    typeof s.truncated === "boolean" &&
+    s.undoAvailable === false
+  );
+}
+
+type ReconciledStoppedEffects = {
+  actions: CaptureAction[];
+  mcpActions: DynamicMcpExecutionSummary[];
+  unknownFailure?: ApiErrorResponse;
+  failedInvocation?: ApiErrorResponse;
+};
+
+/**
+ * Reconstructs committed side effects and uncertain writes for a stopped capture
+ * purely from durable D1 tables without invoking Gemini or any external tool.
+ */
+async function reconcileStoppedCaptureEffects(
+  db: D1Database,
+  userId: string,
+  clientCaptureId: string,
+): Promise<ReconciledStoppedEffects> {
+  const reader = primaryD1(db);
+  const [mcpRows, noteRows, memoryRows] = await Promise.all([
+    reader
+      .prepare(
+        `SELECT invocation_id, connection_id, connection_name, tool_name,
+                is_read_only, status, result_json, error_code, error_message
+         FROM mcp_execution_invocations
+         WHERE user_id = ? AND client_capture_id = ?
+         ORDER BY created_at, step_key`,
+      )
+      .bind(userId, clientCaptureId)
+      .all<{
+        invocation_id: string;
+        connection_id: string;
+        connection_name: string;
+        tool_name: string;
+        is_read_only: number;
+        status: string;
+        result_json: string | null;
+        error_code: string | null;
+        error_message: string | null;
+      }>(),
+    reader
+      .prepare(
+        `SELECT r.operation, r.memory_id, r.version, m.title
+         FROM memory_mutation_replay r
+         LEFT JOIN memories m
+           ON m.user_id = r.user_id AND m.memory_id = r.memory_id
+         WHERE r.user_id = ? AND r.client_capture_id = ?
+         ORDER BY r.rowid`,
+      )
+      .bind(userId, clientCaptureId)
+      .all<{
+        operation: string;
+        memory_id: string;
+        version: number;
+        title: string | null;
+      }>(),
+    reader
+      .prepare(
+        `SELECT r.operation, r.memory_id, r.version, p.plan, m.content
+         FROM assistant_memory_mutation_replay r
+         LEFT JOIN assistant_memory_plans p
+           ON p.user_id = r.user_id
+          AND p.client_capture_id = r.client_capture_id
+          AND p.step_key = r.step_key
+         LEFT JOIN assistant_memories m
+           ON m.user_id = r.user_id AND m.memory_id = r.memory_id
+         WHERE r.user_id = ? AND r.client_capture_id = ?
+         ORDER BY r.rowid`,
+      )
+      .bind(userId, clientCaptureId)
+      .all<{
+        operation: string;
+        memory_id: string;
+        version: number;
+        plan: string | null;
+        content: string | null;
+      }>(),
+  ]);
+
+  const mcpActions: DynamicMcpExecutionSummary[] = [];
+  let unknownFailure: ApiErrorResponse | undefined;
+  let failedInvocation: ApiErrorResponse | undefined;
+
+  for (const row of mcpRows.results) {
+    if (row.status === "completed") {
+      let summary: DynamicMcpExecutionSummary | undefined;
+      if (row.result_json) {
+        try {
+          const parsed = JSON.parse(row.result_json) as Partial<DynamicMcpDispatchResult>;
+          if (isValidMcpSummary(parsed?.summary)) {
+            summary = parsed.summary;
+          }
+        } catch {
+          /* fall back to row metadata */
+        }
+      }
+      mcpActions.push(
+        summary ?? {
+          invocationId: row.invocation_id,
+          connectionId: row.connection_id,
+          connectionName: row.connection_name,
+          toolName: row.tool_name,
+          isReadOnly: row.is_read_only === 1,
+          isError: false,
+          summary: "",
+          truncated: false,
+          undoAvailable: false,
+        },
+      );
+    } else if (row.status === "claimed" || row.status === "unknown_outcome") {
+      if (!unknownFailure) {
+        unknownFailure = {
+          error: "write_outcome_unknown",
+          display_summary: "Check the integration",
+          message: row.error_message?.trim() || UNKNOWN_OUTCOME_MESSAGE,
+          connection_id: row.connection_id,
+          connection_name: row.connection_name,
+          tool_name: row.tool_name,
+        };
+      }
+    } else if (row.status === "failed" && !failedInvocation) {
+      const code =
+        row.error_code && KNOWN_MCP_ERROR_CODES.has(row.error_code as ErrorCode)
+          ? (row.error_code as ErrorCode)
+          : "upstream_error";
+      failedInvocation = {
+        error: code,
+        display_summary: code === "write_outcome_unknown" ? "Check the integration" : "Integration error",
+        ...(row.error_message?.trim() ? { message: row.error_message.trim() } : {}),
+        connection_id: row.connection_id,
+        connection_name: row.connection_name,
+        tool_name: row.tool_name,
+      };
+    }
+  }
+
+  const actions: CaptureAction[] = [];
+  for (const row of noteRows.results) {
+    if (!isCaptureOp(row.operation)) continue;
+    // Updates that did not change fields keep version 1 on a newly created note.
+    if (row.operation === "update" && row.version <= 1) continue;
+    actions.push({
+      domain: "memory",
+      op: row.operation,
+      title: row.operation === "delete" ? "Note" : (row.title ?? "Note"),
+      external_id: row.memory_id,
+      detail: "",
+      reversible: false,
+    });
+  }
+
+  for (const row of memoryRows.results) {
+    if (!isCaptureOp(row.operation)) continue;
+    let plan: { version?: unknown; detail?: unknown } | null = null;
+    if (row.plan) {
+      try {
+        const parsed: unknown = JSON.parse(row.plan);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          plan = parsed as { version?: unknown; detail?: unknown };
+        }
+      } catch {
+        plan = null;
+      }
+    }
+    if (
+      row.operation === "update" &&
+      typeof plan?.version === "number" &&
+      row.version === plan.version
+    ) {
+      continue;
+    }
+    const detail =
+      typeof plan?.detail === "string"
+        ? plan.detail
+        : (row.content ?? "");
+    actions.push({
+      domain: "assistant-memory",
+      op: row.operation,
+      title: "Memory",
+      external_id: row.memory_id,
+      detail,
+      reversible: false,
+    });
+  }
+
+  return { actions, mcpActions, unknownFailure, failedInvocation };
+}
+
+function mergeMcpActions(
+  reconciled: DynamicMcpExecutionSummary[],
+  passed: DynamicMcpExecutionSummary[],
+): DynamicMcpExecutionSummary[] {
+  const seen = new Set<string>();
+  const merged: DynamicMcpExecutionSummary[] = [];
+  for (const action of reconciled) {
+    if (seen.has(action.invocationId)) continue;
+    seen.add(action.invocationId);
+    merged.push(action);
+  }
+  for (const action of passed) {
+    if (seen.has(action.invocationId)) continue;
+    seen.add(action.invocationId);
+    merged.push(action);
+  }
+  return merged;
+}
+
+function mergeActions(
+  reconciled: CaptureAction[],
+  passed: CaptureAction[],
+): CaptureAction[] {
+  const keyOf = (action: CaptureAction) => `${action.domain}:${action.op}:${action.external_id}`;
+  const seen = new Set<string>();
+  const merged: CaptureAction[] = [];
+  for (const action of passed) {
+    const key = keyOf(action);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(action);
+  }
+  for (const action of reconciled) {
+    const key = keyOf(action);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(action);
+  }
+  return merged;
+}
+
 /**
  * Finalizes a stop-requested capture while holding `leaseToken`.
  * Preserves any known conversation link and guards against deleted conversations and lost races.
@@ -406,25 +680,61 @@ export async function finalizeStoppedCapture(
     () => 0,
   );
 
-  const durable = input.row.previous_client_capture_id
-    ? await getHistoryContext(db, input.userId, input.row.previous_client_capture_id, 1)
-    : null;
+  const [durable, reconciled] = await Promise.all([
+    input.row.previous_client_capture_id
+      ? getHistoryContext(db, input.userId, input.row.previous_client_capture_id, 1)
+      : Promise.resolve(null),
+    reconcileStoppedCaptureEffects(db, input.userId, input.clientCaptureId),
+  ]);
+
   const transcript = input.transcript?.trim()
-    ? input.transcript
-    : (input.row.stopped_transcript ?? "");
-  const actions = input.actions ?? [];
-  const mcpActions = input.mcpActions ?? [];
-  const failure = input.failure === undefined ? undefined : errorResponse(input.failure);
+    ? input.transcript.trim()
+    : (input.row.stopped_transcript?.trim() ?? "");
+  const actions = mergeActions(reconciled.actions, input.actions ?? []);
+  const mcpActions = mergeMcpActions(reconciled.mcpActions, input.mcpActions ?? []);
+  const passedFailure = input.failure === undefined ? undefined : errorResponse(input.failure);
+  const failure =
+    reconciled.unknownFailure ??
+    passedFailure ??
+    reconciled.failedInvocation;
+  const unknownOutcome = failure?.error === "write_outcome_unknown";
   const confirmedActionCount =
     mcpActions.filter((action) => !action.isReadOnly && !action.isError).length + actions.length;
   const searchUsed = input.searchUsed === true || input.row.search_nonreplayable === 1;
   const searchSourceCount = input.searchSourceCount ?? input.row.search_source_count ?? undefined;
-  const shouldSaveHistory = Boolean(
-    durable || transcript.trim().length > 0 || actions.length > 0 || mcpActions.length > 0,
-  );
+
+  const parentDeleted = Boolean(input.row.previous_client_capture_id) && !durable;
+  if (parentDeleted && !actions.length && !mcpActions.length && !unknownOutcome) {
+    return {
+      kind: "json",
+      status: 404,
+      body: { error: "context_not_found", display_summary: "Conversation unavailable" },
+    };
+  }
+
+  const shouldSaveHistory =
+    !parentDeleted &&
+    Boolean(
+      durable ||
+        input.row.fingerprint !== "" ||
+        transcript.length > 0 ||
+        actions.length > 0 ||
+        mcpActions.length > 0 ||
+        searchUsed ||
+        unknownOutcome,
+    );
   const conversationId = shouldSaveHistory
     ? (durable?.conversation_id ?? input.clientCaptureId)
     : undefined;
+  const subtitle = unknownOutcome
+    ? "Check the integration"
+    : failure
+      ? failure.display_summary
+      : confirmedActionCount > 0
+        ? confirmedActionCount === 1
+          ? "1 action completed"
+          : `${confirmedActionCount} actions completed`
+        : "";
   const persistedResponse: CaptureResponse = {
     capture_id: input.row.capture_id,
     client_capture_id: input.clientCaptureId,
@@ -449,7 +759,7 @@ export async function finalizeStoppedCapture(
       ...(failure.tool_name ? { tool_name: failure.tool_name } : {}),
     }),
     display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
-    display_subtitle: failure ? formatDisplaySubtitle(failure.display_summary) : "",
+    display_subtitle: formatDisplaySubtitle(subtitle),
   };
 
   let fallbackToCaptureState = !shouldSaveHistory;
@@ -460,6 +770,7 @@ export async function finalizeStoppedCapture(
       ...(durable && input.row.previous_client_capture_id
         ? { previousClientCaptureId: input.row.previous_client_capture_id }
         : {}),
+      ...(transcript ? {} : { title: "Stopped response" }),
       question: transcript,
       createdAt: nowIso,
       actions,
@@ -484,6 +795,13 @@ export async function finalizeStoppedCapture(
       return null;
     }
     // Our lease is still active, so the parent conversation was deleted concurrently.
+    if (!actions.length && !mcpActions.length && !unknownOutcome) {
+      return {
+        kind: "json",
+        status: 404,
+        body: { error: "context_not_found", display_summary: "Conversation unavailable" },
+      };
+    }
     delete persistedResponse.conversation_id;
     fallbackToCaptureState = true;
   }
@@ -495,6 +813,7 @@ export async function finalizeStoppedCapture(
       responseJson: JSON.stringify(persistedResponse),
       responseStatus: 200,
       expiresAt,
+      searchNonreplayable: searchUsed ? true : undefined,
       searchSourceCount: searchSourceCount ?? null,
       leaseToken: input.leaseToken,
       requireNotStopped: false,
@@ -755,30 +1074,57 @@ captureRoutes.post("/capture", async (c) => {
       return c.json({ error: "context_not_found", display_summary: "Conversation unavailable" }, 404);
     }
     const context: NonNullable<AgentInput["context"]> = durable
-      ? durable.turns.flatMap((turn) => [
-          { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
-          {
-            role: "model" as const,
-            parts: [
-              {
-                text: JSON.stringify({
-                  answer: turn.answer?.slice(0, 2000),
-                  actions: turn.actions.slice(0, 8).map((a) => ({
-                    domain: String(a.domain).slice(0, 40),
-                    op: String(a.op).slice(0, 24),
-                    title: a.title.slice(0, 160),
-                    provider: a.provider?.slice(0, 80),
-                  })),
-                  integrations: turn.mcp_actions?.slice(0, 6).map((a) => ({
-                    provider: a.connectionName.slice(0, 80),
-                    tool: a.toolName.slice(0, 100),
-                    result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed",
-                  })),
-                }),
-              },
-            ],
-          },
-        ])
+      ? durable.turns.flatMap((turn) => {
+          const actions = turn.actions.slice(0, 8).map((a) => ({
+            domain: String(a.domain).slice(0, 40),
+            op: String(a.op).slice(0, 24),
+            title: a.title.slice(0, 160),
+            provider: a.provider?.slice(0, 80),
+          }));
+          const integrations = turn.mcp_actions?.slice(0, 6).map((a) => ({
+            provider: a.connectionName.slice(0, 80),
+            tool: a.toolName.slice(0, 100),
+            result: a.isError ? "failed" : a.isReadOnly ? "read" : "write confirmed",
+          }));
+          if (turn.outcome === "stopped") {
+            const question = turn.question.trim().slice(0, 4000);
+            const hasActions = actions.length > 0 || (integrations?.length ?? 0) > 0;
+            if (!question && !hasActions) return [];
+            const entries: NonNullable<AgentInput["context"]> = [];
+            if (question) {
+              entries.push({ role: "user" as const, parts: [{ text: question }] });
+            }
+            if (hasActions) {
+              entries.push({
+                role: "model" as const,
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      actions,
+                      ...(integrations?.length ? { integrations } : {}),
+                    }),
+                  },
+                ],
+              });
+            }
+            return entries;
+          }
+          return [
+            { role: "user" as const, parts: [{ text: turn.question.slice(0, 4000) }] },
+            {
+              role: "model" as const,
+              parts: [
+                {
+                  text: JSON.stringify({
+                    answer: turn.answer?.slice(0, 2000),
+                    actions,
+                    integrations,
+                  }),
+                },
+              ],
+            },
+          ];
+        })
       : [];
     const { row: saved, claimed } = await claimCaptureState(db, {
       userId,
@@ -849,6 +1195,13 @@ captureRoutes.post("/capture", async (c) => {
         put: async (stepKey: string, value: unknown) => {
           if (stepKey === "search-nonreplayable") {
             groundedDuringRun = true;
+            await markCaptureSearchNonreplayable(db, {
+              userId,
+              clientCaptureId: client_capture_id,
+              blockJson: null,
+              expiresAt: nextExpiry(),
+              leaseToken,
+            }).catch(() => {});
             return;
           }
           await putCaptureJournalStep(db, {

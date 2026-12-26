@@ -392,7 +392,7 @@ export async function runCaptureAgent(
     ...(mcpActions.length ? { mcpActions } : {}),
     ...(recalledMemoryIds.size ? { memory_recall_count: recalledMemoryIds.size } : {}),
     ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
-    ...(searched && sources.size ? { search_used: true, search_source_count: sources.size } : {}),
+    ...(searched ? { search_used: true, ...(sources.size ? { search_source_count: sources.size } : {}) } : {}),
     ...(failure !== undefined ? { failure } : {}),
     display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
     display_subtitle: "",

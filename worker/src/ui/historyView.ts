@@ -72,12 +72,25 @@ export function renderHistoryDetailHtml(input: {
 
   const turnsHtml = input.turns
     .map((turn, index) => {
-      const answerHtml = turn.answer
-        ? `<div class="turn-block turn-answer">
-            <span class="turn-role">Assistant</span>
-            <p class="turn-text">${escapeHtml(turn.answer)}</p>
+      const isStopped = turn.outcome === "stopped";
+      const hasQuestion = turn.question.trim().length > 0;
+      const questionHtml = hasQuestion
+        ? `<div class="turn-block">
+            <span class="turn-role">You (Watch)</span>
+            <p class="turn-text">${escapeHtml(turn.question)}</p>
           </div>`
         : "";
+      const answerHtml = isStopped
+        ? `<div class="turn-block turn-stopped">
+            <span class="turn-role">Assistant</span>
+            <p class="turn-text">You stopped this response.</p>
+          </div>`
+        : turn.answer
+          ? `<div class="turn-block turn-answer">
+              <span class="turn-role">Assistant</span>
+              <p class="turn-text">${escapeHtml(turn.answer)}</p>
+            </div>`
+          : "";
 
       const searchHtml = turn.search_used
         ? `<p class="search-pill">🌐 Searched the web${
@@ -86,6 +99,11 @@ export function renderHistoryDetailHtml(input: {
               : ""
           }</p>`
         : "";
+
+      const confirmedCountHtml =
+        isStopped && (turn.confirmed_action_count ?? 0) > 0
+          ? `<p class="search-pill">${turn.confirmed_action_count} ${turn.confirmed_action_count === 1 ? "action" : "actions"} completed before stop</p>`
+          : "";
 
       const actionsHtml = turn.actions.length
         ? `<div class="actions-box">
@@ -107,21 +125,32 @@ export function renderHistoryDetailHtml(input: {
           }).join("")}</ul></div>`
         : "";
 
+      const errorHtml =
+        turn.error === "write_outcome_unknown"
+          ? `<div class="turn-warning" role="alert">
+              <strong>Outcome unknown; check the integration before retrying</strong>${
+                turn.connection_name || turn.tool_name
+                  ? ` <span>(${escapeHtml([turn.connection_name, turn.tool_name].filter(Boolean).join(" · "))})</span>`
+                  : ""
+              }
+            </div>`
+          : turn.error
+            ? `<p class="search-pill">Outcome: ${escapeHtml(turn.error)}</p>`
+            : "";
+
       return `
         <article class="card turn-card" id="capture-${escapeHtml(turn.client_capture_id)}">
           <div class="turn-meta">
             <span>Turn ${index + 1}</span>
             ${formatTimestampHtml(turn.created_at)}
           </div>
-          <div class="turn-block">
-            <span class="turn-role">You (Watch)</span>
-            <p class="turn-text">${escapeHtml(turn.question)}</p>
-          </div>
+          ${questionHtml}
           ${answerHtml}
           ${searchHtml}
+          ${confirmedCountHtml}
           ${actionsHtml}
           ${mcpActionsHtml}
-          ${turn.error ? `<p class="search-pill">Outcome: ${escapeHtml(turn.error)}</p>` : ""}
+          ${errorHtml}
         </article>`;
     })
     .join("");

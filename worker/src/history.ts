@@ -32,16 +32,22 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
   ) as HistoryTurn["mcp_actions"] : undefined;
   const undoAvailable = ["available", "partial", "unavailable"].includes(String(response.undo_available))
     ? response.undo_available as HistoryTurn["undo_available"] : undefined;
+  const outcome = ["answer", "completed", "partial", "failed", "unknown", "no_changes", "stopped"].includes(String(response.outcome))
+    ? response.outcome as HistoryTurn["outcome"]
+    : undefined;
   return {
     client_capture_id: r.client_capture_id,
     question: r.question,
-    answer: r.answer,
+    answer: outcome === "stopped" ? null : r.answer,
     created_at: r.created_at,
     actions,
     ...(mcpActions ? { mcp_actions: mcpActions } : {}),
     ...(typeof response.capture_id === "string" ? { capture_id: response.capture_id } : {}),
     ...(typeof response.error === "string" ? { error: response.error } : {}),
-    ...(["answer", "completed", "partial", "failed", "unknown", "no_changes", "stopped"].includes(String(response.outcome)) ? { outcome: response.outcome as HistoryTurn["outcome"] } : {}),
+    ...(typeof response.message === "string" && response.message ? { message: response.message } : {}),
+    ...(typeof response.connection_name === "string" && response.connection_name ? { connection_name: response.connection_name } : {}),
+    ...(typeof response.tool_name === "string" && response.tool_name ? { tool_name: response.tool_name } : {}),
+    ...(outcome ? { outcome } : {}),
     ...(undoAvailable ? { undo_available: undoAvailable } : {}),
     ...(typeof response.irreversible_count === "number" && Number.isFinite(response.irreversible_count) ? { irreversible_count: response.irreversible_count } : {}),
     ...(typeof response.confirmed_action_count === "number" && Number.isFinite(response.confirmed_action_count) ? { confirmed_action_count: response.confirmed_action_count } : {}),
@@ -67,15 +73,16 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
   const leaseGuardBinds = [input.userId, input.clientCaptureId, input.leaseToken ?? null, requireNotStopped];
   const statements = [];
   if (!input.previousClientCaptureId) {
+    const conversationTitle = input.question.trim().replace(/\s+/g, ' ').slice(0, 80) || input.title?.trim().slice(0, 80) || '';
     if (hasLeaseGuard) {
       statements.push(db.prepare(
         `INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at)
          SELECT ?,?,?,?,?
          WHERE ${leaseGuardSql}
            AND NOT EXISTS(SELECT 1 FROM deleted_conversation_captures WHERE user_id=? AND client_capture_id=?)`,
-      ).bind(id, input.userId, input.question.trim().replace(/\s+/g, ' ').slice(0, 80), input.createdAt, input.createdAt, ...leaseGuardBinds, input.userId, input.clientCaptureId));
+      ).bind(id, input.userId, conversationTitle, input.createdAt, input.createdAt, ...leaseGuardBinds, input.userId, input.clientCaptureId));
     } else {
-      statements.push(db.prepare(`INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)`).bind(id,input.userId,input.question.trim().replace(/\s+/g,' ').slice(0,80),input.createdAt,input.createdAt));
+      statements.push(db.prepare(`INSERT OR IGNORE INTO conversations(conversation_id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)`).bind(id,input.userId,conversationTitle,input.createdAt,input.createdAt));
     }
   }
   const turnStmtIndex = statements.length;
@@ -133,13 +140,15 @@ export async function saveHistoryTurn(db: D1Database, input: SaveTurn): Promise<
       `UPDATE capture_state
        SET response_json=?,
            response_status=?,
+           search_nonreplayable=CASE WHEN ?=1 THEN 1 ELSE search_nonreplayable END,
+           search_source_count=COALESCE(?, search_source_count),
            expires_at=MAX(expires_at, ?)
        WHERE user_id=? AND client_capture_id=?
          AND lease_token=?
          AND response_json IS NULL
          AND (?=0 OR stop_requested_at IS NULL)
          AND EXISTS(SELECT 1 FROM conversation_turns t JOIN conversations c ON c.conversation_id=t.conversation_id AND c.user_id=t.user_id WHERE t.user_id=? AND t.client_capture_id=? AND c.deleted_at IS NULL)`,
-    ).bind(input.responseJson, input.responseStatus ?? 200, input.expiresAt ?? input.createdAt, input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped, input.userId, input.clientCaptureId));
+    ).bind(input.responseJson, input.responseStatus ?? 200, input.searchUsed ? 1 : 0, input.searchSourceCount ?? null, input.expiresAt ?? input.createdAt, input.userId, input.clientCaptureId, input.leaseToken, requireNotStopped, input.userId, input.clientCaptureId));
   }
   if (input.extract) {
     const outboxCondition = hasLeaseGuard

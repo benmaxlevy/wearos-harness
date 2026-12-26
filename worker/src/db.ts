@@ -706,18 +706,20 @@ export async function saveCaptureResponse(
     expiresAt: string;
     extractionTranscript?: string;
     searchBlockJson?: string;
+    searchNonreplayable?: boolean;
     searchSourceCount?: number | null;
     leaseToken?: string;
     requireNotStopped?: boolean;
   },
 ): Promise<boolean> {
   const requireNotStopped = input.requireNotStopped ? 1 : 0;
+  const markNonreplayable = input.searchBlockJson !== undefined || input.searchNonreplayable === true ? 1 : 0;
   const statement = input.leaseToken !== undefined
     ? db
         .prepare(
           `UPDATE capture_state
            SET extraction_transcript = COALESCE(?, extraction_transcript),
-               search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
+               search_nonreplayable = CASE WHEN ? = 1 THEN 1 ELSE search_nonreplayable END,
                search_block_json = COALESCE(?, search_block_json),
                search_source_count = COALESCE(?, search_source_count),
                response_json = ?,
@@ -731,7 +733,7 @@ export async function saveCaptureResponse(
         )
         .bind(
           input.extractionTranscript ?? null,
-          input.searchBlockJson ?? null,
+          markNonreplayable,
           input.searchBlockJson ?? null,
           input.searchSourceCount ?? null,
           input.responseJson,
@@ -746,7 +748,7 @@ export async function saveCaptureResponse(
         .prepare(
           `UPDATE capture_state
            SET extraction_transcript = COALESCE(?, extraction_transcript),
-               search_nonreplayable = CASE WHEN ? IS NULL THEN search_nonreplayable ELSE 1 END,
+               search_nonreplayable = CASE WHEN ? = 1 THEN 1 ELSE search_nonreplayable END,
                search_block_json = COALESCE(?, search_block_json),
                search_source_count = COALESCE(?, search_source_count),
                response_json = ?,
@@ -756,7 +758,7 @@ export async function saveCaptureResponse(
         )
         .bind(
           input.extractionTranscript ?? null,
-          input.searchBlockJson ?? null,
+          markNonreplayable,
           input.searchBlockJson ?? null,
           input.searchSourceCount ?? null,
           input.responseJson,
