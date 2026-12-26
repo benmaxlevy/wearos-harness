@@ -1,5 +1,6 @@
 package com.wearosharness.ui
 
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -19,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.composed
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -53,6 +55,7 @@ internal class AnswerReadingState(
         private set
 
     fun markStreaming() { hasStreamed = true }
+    private var touchExplorationEnabled = false
     private var fingerDown = false
     private var moved = false
     private var timer: Job? = null
@@ -112,6 +115,11 @@ internal class AnswerReadingState(
         }
     }
 
+    internal fun setTouchExplorationEnabled(enabled: Boolean) {
+        touchExplorationEnabled = enabled
+        if (enabled) restoreControls()
+    }
+
     internal fun setAutoScroll(job: Job?) { autoScroll = job }
 
     internal fun stopAutoScroll() {
@@ -143,7 +151,7 @@ internal class AnswerReadingState(
         if (consumedY == 0f) return
         moved = true
         timer?.cancel()
-        if (finished && scroll.maxValue > 0) controlsVisible = false
+        if (finished && scroll.maxValue > 0 && !touchExplorationEnabled) controlsVisible = false
         following = scroll.value >= scroll.maxValue - 1
         if (!fingerDown) scheduleRestore()
     }
@@ -180,6 +188,10 @@ internal class AnswerReadingState(
 @Composable
 internal fun rememberAnswerReadingState(captureId: Any?, finished: Boolean): AnswerReadingState {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val accessibilityManager = remember(context) {
+        context.getSystemService(AccessibilityManager::class.java)
+    }
     val scroll = androidx.compose.runtime.key(captureId) { rememberScrollState() }
     val reading = remember(captureId, scroll) { AnswerReadingState(scroll, scope) }
     val alpha by animateFloatAsState(
@@ -206,8 +218,16 @@ internal fun rememberAnswerReadingState(captureId: Any?, finished: Boolean): Ans
             }
         }
     }
-    androidx.compose.runtime.DisposableEffect(reading) {
-        onDispose { reading.dispose() }
+    androidx.compose.runtime.DisposableEffect(reading, accessibilityManager) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            reading.setTouchExplorationEnabled(enabled)
+        }
+        reading.setTouchExplorationEnabled(accessibilityManager?.isTouchExplorationEnabled == true)
+        accessibilityManager?.addTouchExplorationStateChangeListener(listener)
+        onDispose {
+            accessibilityManager?.removeTouchExplorationStateChangeListener(listener)
+            reading.dispose()
+        }
     }
     return reading
 }
