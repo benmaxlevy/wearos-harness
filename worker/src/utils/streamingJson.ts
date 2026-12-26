@@ -1,0 +1,367 @@
+export type StreamingJsonCandidate =
+  | { type: "transcript"; data: { text: string } }
+  | { type: "answer_delta"; data: { text: string } };
+
+export type StreamingJsonStatus =
+  | "active"
+  | "done"
+  | "unsupported"
+  | "overflowed"
+  | "malformed";
+
+export type StreamingJsonExtractorOptions = {
+  maxBufferChars?: number;
+  maxTranscriptChars?: number;
+  maxTotalChars?: number;
+};
+
+export type StreamingJsonExtractor = {
+  push(chunk: string): StreamingJsonCandidate[];
+  finish(): StreamingJsonCandidate[];
+  readonly status: StreamingJsonStatus;
+  readonly failed: boolean;
+  readonly overflowed: boolean;
+};
+
+type FieldKey =
+  | "status"
+  | "transcript"
+  | "display_summary"
+  | "display_subtitle"
+  | "answer";
+
+type ParserState =
+  | "before_object"
+  | "expect_first_key"
+  | "expect_next_key"
+  | "expect_colon"
+  | "expect_value"
+  | "in_string"
+  | "expect_comma_or_end"
+  | "done";
+
+type StringTarget = "key" | FieldKey;
+type StringMode = "normal" | "escape" | "unicode";
+
+const EXPECTED_KEYS: readonly FieldKey[] = [
+  "status",
+  "transcript",
+  "display_summary",
+  "display_subtitle",
+  "answer",
+];
+
+const DEFAULT_MAX_BUFFER_CHARS = 65_536;
+const DEFAULT_MAX_TRANSCRIPT_CHARS = 16_384;
+const DEFAULT_MAX_TOTAL_CHARS = 131_072;
+
+const isJsonWhitespace = (ch: string): boolean =>
+  ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+
+const isHexDigit = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x46) ||
+  (code >= 0x61 && code <= 0x66);
+
+export function createStreamingJsonExtractor(
+  options: StreamingJsonExtractorOptions = {},
+): StreamingJsonExtractor {
+  const maxBufferChars = Math.max(1, options.maxBufferChars ?? DEFAULT_MAX_BUFFER_CHARS);
+  const maxTranscriptChars = Math.max(
+    1,
+    Math.min(options.maxTranscriptChars ?? DEFAULT_MAX_TRANSCRIPT_CHARS, maxBufferChars),
+  );
+  const maxTotalChars = Math.max(1, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
+
+  let status: StreamingJsonStatus = "active";
+  let state: ParserState = "before_object";
+  let stringTarget: StringTarget = "key";
+  let stringMode: StringMode = "normal";
+  let keyIndex = 0;
+  let totalChars = 0;
+
+  let keyBuffer = "";
+  let transcriptBuffer = "";
+  let unicodeHex = "";
+  let pendingSurrogate: { code: number; escaped: boolean } | null = null;
+  let answerDelta = "";
+
+  const fail = (nextStatus: "unsupported" | "overflowed" | "malformed") => {
+    status = nextStatus;
+    keyBuffer = "";
+    transcriptBuffer = "";
+    unicodeHex = "";
+    pendingSurrogate = null;
+    answerDelta = "";
+  };
+
+  const appendStringUnit = (text: string): boolean => {
+    switch (stringTarget) {
+      case "key":
+        if (keyBuffer.length + text.length > maxBufferChars) {
+          fail("overflowed");
+          return false;
+        }
+        keyBuffer += text;
+        return true;
+      case "transcript":
+        if (transcriptBuffer.length + text.length > maxTranscriptChars) {
+          fail("overflowed");
+          return false;
+        }
+        transcriptBuffer += text;
+        return true;
+      case "answer":
+        answerDelta += text;
+        return true;
+      default:
+        return true;
+    }
+  };
+
+  const appendCodeUnit = (code: number, escaped: boolean): boolean => {
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (pendingSurrogate !== null) {
+        fail("malformed");
+        return false;
+      }
+      pendingSurrogate = { code, escaped };
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      if (pendingSurrogate === null || pendingSurrogate.escaped !== escaped) {
+        fail("malformed");
+        return false;
+      }
+      const combined = String.fromCharCode(pendingSurrogate.code, code);
+      pendingSurrogate = null;
+      return appendStringUnit(combined);
+    }
+    if (pendingSurrogate !== null) {
+      fail("malformed");
+      return false;
+    }
+    return appendStringUnit(String.fromCharCode(code));
+  };
+
+  const handleStringChar = (ch: string, emitted: StreamingJsonCandidate[]): void => {
+    if (stringMode === "unicode") {
+      if (!isHexDigit(ch.charCodeAt(0))) {
+        fail("malformed");
+        return;
+      }
+      unicodeHex += ch;
+      if (unicodeHex.length === 4) {
+        const code = Number.parseInt(unicodeHex, 16);
+        unicodeHex = "";
+        stringMode = "normal";
+        appendCodeUnit(code, true);
+      }
+      return;
+    }
+
+    if (stringMode === "escape") {
+      if (ch === "u") {
+        stringMode = "unicode";
+        unicodeHex = "";
+        return;
+      }
+      if (pendingSurrogate !== null) {
+        fail("malformed");
+        return;
+      }
+      stringMode = "normal";
+      switch (ch) {
+        case '"':
+          appendStringUnit('"');
+          return;
+        case "\\":
+          appendStringUnit("\\");
+          return;
+        case "/":
+          appendStringUnit("/");
+          return;
+        case "b":
+          appendStringUnit("\b");
+          return;
+        case "f":
+          appendStringUnit("\f");
+          return;
+        case "n":
+          appendStringUnit("\n");
+          return;
+        case "r":
+          appendStringUnit("\r");
+          return;
+        case "t":
+          appendStringUnit("\t");
+          return;
+        default:
+          fail("malformed");
+          return;
+      }
+    }
+
+    if (ch === "\\") {
+      if (pendingSurrogate !== null && !pendingSurrogate.escaped) {
+        fail("malformed");
+        return;
+      }
+      stringMode = "escape";
+      return;
+    }
+
+    if (ch === '"') {
+      if (pendingSurrogate !== null) {
+        fail("malformed");
+        return;
+      }
+      if (stringTarget === "key") {
+        const matchedIndex = EXPECTED_KEYS.indexOf(keyBuffer as FieldKey, keyIndex);
+        if (matchedIndex === -1) {
+          fail("unsupported");
+          return;
+        }
+        keyIndex = matchedIndex;
+        keyBuffer = "";
+        state = "expect_colon";
+        return;
+      }
+      if (stringTarget === "transcript") {
+        emitted.push({ type: "transcript", data: { text: transcriptBuffer } });
+        transcriptBuffer = "";
+      } else if (stringTarget === "answer" && answerDelta.length > 0) {
+        emitted.push({ type: "answer_delta", data: { text: answerDelta } });
+        answerDelta = "";
+      }
+      state = "expect_comma_or_end";
+      return;
+    }
+
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) {
+      fail("malformed");
+      return;
+    }
+    appendCodeUnit(code, false);
+  };
+
+  return {
+    push(chunk: string): StreamingJsonCandidate[] {
+      if (status !== "active" || chunk.length === 0) return [];
+      const emitted: StreamingJsonCandidate[] = [];
+
+      for (let i = 0; i < chunk.length; i++) {
+        if (status !== "active") break;
+        totalChars += 1;
+        if (totalChars > maxTotalChars) {
+          fail("overflowed");
+          break;
+        }
+        const ch = chunk[i]!;
+
+        if (state === "in_string") {
+          handleStringChar(ch, emitted);
+          continue;
+        }
+
+        if (isJsonWhitespace(ch)) continue;
+
+        switch (state) {
+          case "before_object":
+            if (ch === "{") {
+              state = "expect_first_key";
+            } else {
+              fail("unsupported");
+            }
+            break;
+          case "expect_first_key":
+            if (ch === '"') {
+              stringTarget = "key";
+              stringMode = "normal";
+              state = "in_string";
+            } else if (ch === "}") {
+              state = "done";
+            } else {
+              fail("malformed");
+            }
+            break;
+          case "expect_next_key":
+            if (ch === '"') {
+              stringTarget = "key";
+              stringMode = "normal";
+              state = "in_string";
+            } else {
+              fail("malformed");
+            }
+            break;
+          case "expect_colon":
+            if (ch === ":") {
+              state = "expect_value";
+            } else {
+              fail("malformed");
+            }
+            break;
+          case "expect_value":
+            if (ch === '"') {
+              const target = EXPECTED_KEYS[keyIndex];
+              if (!target) {
+                fail("unsupported");
+                break;
+              }
+              stringTarget = target;
+              stringMode = "normal";
+              state = "in_string";
+            } else {
+              fail("unsupported");
+            }
+            break;
+          case "expect_comma_or_end":
+            if (ch === ",") {
+              keyIndex += 1;
+              if (keyIndex >= EXPECTED_KEYS.length) {
+                fail("unsupported");
+              } else {
+                state = "expect_next_key";
+              }
+            } else if (ch === "}") {
+              state = "done";
+            } else {
+              fail("malformed");
+            }
+            break;
+          case "done":
+            fail("malformed");
+            break;
+        }
+      }
+
+      if (status === "active" && answerDelta.length > 0) {
+        emitted.push({ type: "answer_delta", data: { text: answerDelta } });
+        answerDelta = "";
+      }
+      return emitted;
+    },
+
+    finish(): StreamingJsonCandidate[] {
+      if (status === "active") {
+        if (pendingSurrogate !== null || state !== "done") {
+          fail("malformed");
+        } else {
+          status = "done";
+        }
+      }
+      return [];
+    },
+
+    get status(): StreamingJsonStatus {
+      return status;
+    },
+    get failed(): boolean {
+      return status === "unsupported" || status === "overflowed" || status === "malformed";
+    },
+    get overflowed(): boolean {
+      return status === "overflowed";
+    },
+  };
+}

@@ -57,6 +57,7 @@ export type ErrorCode =
   | "legacy_integration_removed"
   | "upstream_error"
   | "ai_rate_limited"
+  | "capture_in_progress"
   | "not_found";
 export type ApiErrorResponse = {
   error: ErrorCode;

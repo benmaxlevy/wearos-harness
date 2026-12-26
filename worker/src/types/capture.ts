@@ -1,5 +1,5 @@
-import type { ErrorCode } from "./env";
-import type { DynamicMcpExecutionSummary } from "./integrations";
+import type { ApiErrorResponse, ErrorCode } from "./env";
+import type { DynamicMcpApprovalPrompt, DynamicMcpExecutionSummary } from "./integrations";
 import type { ApprovalDecision } from "./mcp";
 
 export type GoogleBackend = "mcp" | "rest";
@@ -26,6 +26,41 @@ export type CaptureStateRow = {
   created_at: string;
   expires_at: string;
 };
+export type CaptureStreamStage =
+  | "analyzing"
+  | "loading_tools"
+  | "running_tool"
+  | "searching_web"
+  | "generating";
+
+export type CaptureStreamStagePayload = {
+  stage: CaptureStreamStage;
+  label: string;
+};
+
+export type CaptureStreamTextPayload = {
+  text: string;
+};
+
+export type CaptureApprovalRequiredPayload = Partial<CaptureResponse> & {
+  error: "approval_required";
+  display_summary: string;
+  approval: DynamicMcpApprovalPrompt;
+};
+
+export type CaptureStreamErrorPayload = {
+  status: number;
+  body: ApiErrorResponse | CaptureResponse;
+};
+
+export type CaptureStreamEvent =
+  | { type: "stage"; data: CaptureStreamStagePayload }
+  | { type: "transcript"; data: CaptureStreamTextPayload }
+  | { type: "answer_delta"; data: CaptureStreamTextPayload }
+  | { type: "result"; data: CaptureResponse }
+  | { type: "approval_required"; data: CaptureApprovalRequiredPayload }
+  | { type: "error"; data: CaptureStreamErrorPayload };
+
 export type CaptureAgentJournal = {
   decision?: ApprovalDecision;
   get<T>(stepKey: string): Promise<T | null>;

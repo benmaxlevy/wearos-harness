@@ -1,4 +1,4 @@
-import type { CaptureAction } from "./capture";
+import type { CaptureAction, CaptureStreamEvent } from "./capture";
 import type {
   DynamicMcpDispatchOptions,
   DynamicMcpExecutionSummary,
@@ -68,6 +68,7 @@ export type AgentInput = (
   context?: GeminiContent[];
   clientCaptureId?: string;
   mcpDispatchOptions?: DynamicMcpDispatchOptions;
+  onStreamEvent?: (event: CaptureStreamEvent) => void;
 };
 export type AgentResult = AgentFinalSummary & {
   actions: CaptureAction[];

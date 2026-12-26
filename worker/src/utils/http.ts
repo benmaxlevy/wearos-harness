@@ -1,3 +1,24 @@
+import type { CaptureStreamEvent } from "../types/capture";
+import type {
+  GeminiContent,
+  GeminiGenerateResponse,
+  GeminiGroundingMetadata,
+  GeminiPart,
+} from "../types/gemini";
+
+const DEFAULT_MAX_GEMINI_STREAM_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_GEMINI_FRAME_BYTES = 512 * 1024;
+
+export type StreamGeminiOptions = {
+  onTextDelta?: (text: string) => void;
+  maxStreamBytes?: number;
+  maxFrameBytes?: number;
+};
+
+export function formatSseEvent(event: CaptureStreamEvent): string {
+  return `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
+}
+
 export class UpstreamError extends Error {
   constructor(
     public readonly status: number,
@@ -74,4 +95,295 @@ export function jsonRequest(body: unknown, token?: string): RequestInit {
 
 export function bearerHeaders(token: string): Headers {
   return new Headers({ Authorization: `Bearer ${token}` });
+}
+
+type MergedCandidate = {
+  content: GeminiContent;
+  finishReason?: string;
+  groundingMetadata?: GeminiGroundingMetadata;
+};
+
+const isTextPart = (part: GeminiPart): part is Extract<GeminiPart, { text: string }> =>
+  "text" in part && typeof part.text === "string";
+
+function toGeminiStreamUrl(url: string): string {
+  if (url.includes(":streamGenerateContent")) return url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith(":generateContent")) {
+      parsed.pathname =
+        parsed.pathname.slice(0, -":generateContent".length) + ":streamGenerateContent";
+      parsed.searchParams.set("alt", "sse");
+      return parsed.toString();
+    }
+  } catch {
+    // Keep non-URL strings untouched.
+  }
+  return url;
+}
+
+function mergeGroundingMetadata(
+  target: GeminiGroundingMetadata | undefined,
+  incoming: GeminiGroundingMetadata | undefined,
+): GeminiGroundingMetadata | undefined {
+  if (!incoming) return target;
+  if (!target) {
+    return {
+      ...(incoming.webSearchQueries ? { webSearchQueries: [...incoming.webSearchQueries] } : {}),
+      ...(incoming.searchEntryPoint ? { searchEntryPoint: incoming.searchEntryPoint } : {}),
+      ...(incoming.groundingChunks ? { groundingChunks: [...incoming.groundingChunks] } : {}),
+      ...(incoming.groundingSupports ? { groundingSupports: [...incoming.groundingSupports] } : {}),
+    };
+  }
+  const webSearchQueries =
+    target.webSearchQueries || incoming.webSearchQueries
+      ? [...new Set([...(target.webSearchQueries ?? []), ...(incoming.webSearchQueries ?? [])])]
+      : undefined;
+  const searchEntryPoint = incoming.searchEntryPoint?.renderedContent
+    ? incoming.searchEntryPoint
+    : (target.searchEntryPoint ?? incoming.searchEntryPoint);
+  const groundingChunks =
+    target.groundingChunks || incoming.groundingChunks
+      ? [...(target.groundingChunks ?? []), ...(incoming.groundingChunks ?? [])]
+      : undefined;
+  const groundingSupports =
+    target.groundingSupports || incoming.groundingSupports
+      ? [...(target.groundingSupports ?? []), ...(incoming.groundingSupports ?? [])]
+      : undefined;
+  return {
+    ...(webSearchQueries ? { webSearchQueries } : {}),
+    ...(searchEntryPoint ? { searchEntryPoint } : {}),
+    ...(groundingChunks ? { groundingChunks } : {}),
+    ...(groundingSupports ? { groundingSupports } : {}),
+  };
+}
+
+function mergeGeminiChunk(
+  candidates: MergedCandidate[],
+  promptTokenCount: { value?: number },
+  chunk: GeminiGenerateResponse,
+  onTextDelta?: (text: string) => void,
+): void {
+  const incomingTokens = chunk.usageMetadata?.promptTokenCount;
+  if (typeof incomingTokens === "number" && Number.isFinite(incomingTokens)) {
+    promptTokenCount.value =
+      promptTokenCount.value === undefined
+        ? incomingTokens
+        : Math.max(promptTokenCount.value, incomingTokens);
+  }
+  if (!Array.isArray(chunk.candidates)) return;
+
+  for (let i = 0; i < chunk.candidates.length; i++) {
+    const incoming = chunk.candidates[i];
+    if (!incoming || typeof incoming !== "object") continue;
+
+    let target = candidates[i];
+    if (!target) {
+      target = { content: { parts: [] } };
+      candidates[i] = target;
+    }
+    if (incoming.finishReason !== undefined) {
+      target.finishReason = incoming.finishReason;
+    }
+    if (incoming.groundingMetadata) {
+      target.groundingMetadata = mergeGroundingMetadata(
+        target.groundingMetadata,
+        incoming.groundingMetadata,
+      );
+    }
+    if (incoming.content?.role !== undefined) {
+      target.content.role = incoming.content.role;
+    }
+    const parts = incoming.content?.parts;
+    if (!Array.isArray(parts)) continue;
+
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (isTextPart(part)) {
+        if (i === 0 && part.thought !== true && part.text.length > 0) {
+          onTextDelta?.(part.text);
+        }
+        const prev = target.content.parts[target.content.parts.length - 1];
+        if (
+          prev &&
+          isTextPart(prev) &&
+          Boolean(prev.thought) === Boolean(part.thought) &&
+          !prev.thoughtSignature
+        ) {
+          prev.text += part.text;
+          if (part.thoughtSignature !== undefined) {
+            prev.thoughtSignature = part.thoughtSignature;
+          }
+        } else {
+          target.content.parts.push({ ...part });
+        }
+      } else {
+        target.content.parts.push(part);
+      }
+    }
+  }
+}
+
+export async function streamGeminiGenerateContent(
+  url: string,
+  init?: RequestInit,
+  options: StreamGeminiOptions = {},
+): Promise<GeminiGenerateResponse> {
+  const maxStreamBytes = options.maxStreamBytes ?? DEFAULT_MAX_GEMINI_STREAM_BYTES;
+  const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_GEMINI_FRAME_BYTES;
+  const response = await checkedFetch(toGeminiStreamUrl(url), init, "gemini");
+  if (!response.body) {
+    throw new UpstreamError(502, "gemini", "missing_body");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const candidates: MergedCandidate[] = [];
+  const promptTokenCount: { value?: number } = {};
+
+  let totalBytes = 0;
+  let frameBytes = 0;
+  let lineBuffer = "";
+  let dataLines: string[] = [];
+  let pendingCr = false;
+  let doneSentinel = false;
+  let streamEnded = false;
+
+  const dispatchFrame = () => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n");
+    dataLines = [];
+    frameBytes = 0;
+    if (payload === "[DONE]" || payload.trim() === "[DONE]") {
+      doneSentinel = true;
+      return;
+    }
+    let chunk: unknown;
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      throw new UpstreamError(502, "gemini", "invalid_json");
+    }
+    if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) {
+      throw new UpstreamError(502, "gemini", "invalid_json");
+    }
+    mergeGeminiChunk(
+      candidates,
+      promptTokenCount,
+      chunk as GeminiGenerateResponse,
+      options.onTextDelta,
+    );
+  };
+
+  const handleLine = (line: string) => {
+    if (doneSentinel) return;
+    if (line === "") {
+      dispatchFrame();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") {
+      frameBytes += value.length + 1;
+      if (frameBytes > maxFrameBytes) {
+        throw new UpstreamError(502, "gemini", "frame_too_large");
+      }
+      dataLines.push(value);
+    }
+  };
+
+  const feedText = (text: string) => {
+    let start = 0;
+    if (pendingCr) {
+      pendingCr = false;
+      if (text.length > 0 && text[0] === "\n") {
+        start = 1;
+      }
+    }
+    while (start < text.length && !doneSentinel) {
+      let breakIndex = -1;
+      for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === "\r" || ch === "\n") {
+          breakIndex = i;
+          break;
+        }
+      }
+      if (breakIndex === -1) {
+        lineBuffer += text.slice(start);
+        if (lineBuffer.length + frameBytes > maxFrameBytes) {
+          throw new UpstreamError(502, "gemini", "frame_too_large");
+        }
+        return;
+      }
+      const line = lineBuffer + text.slice(start, breakIndex);
+      if (line.length + frameBytes > maxFrameBytes) {
+        throw new UpstreamError(502, "gemini", "frame_too_large");
+      }
+      lineBuffer = "";
+      handleLine(line);
+      if (text[breakIndex] === "\r") {
+        if (breakIndex + 1 >= text.length) {
+          pendingCr = true;
+          start = text.length;
+        } else if (text[breakIndex + 1] === "\n") {
+          start = breakIndex + 2;
+        } else {
+          start = breakIndex + 1;
+        }
+      } else {
+        start = breakIndex + 1;
+      }
+    }
+  };
+
+  try {
+    while (!doneSentinel) {
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await reader.read();
+      } catch {
+        throw new UpstreamError(
+          502,
+          "gemini",
+          init?.signal?.reason?.name === "TimeoutError" ? "timeout" : "network_failure",
+        );
+      }
+      if (readResult.done) {
+        streamEnded = true;
+        break;
+      }
+      totalBytes += readResult.value.byteLength;
+      if (totalBytes > maxStreamBytes) {
+        throw new UpstreamError(502, "gemini", "stream_too_large");
+      }
+      feedText(decoder.decode(readResult.value, { stream: true }));
+    }
+
+    if (!doneSentinel) {
+      const tail = decoder.decode();
+      if (tail.length > 0) feedText(tail);
+      if (!doneSentinel && lineBuffer.length > 0) {
+        const line = lineBuffer;
+        lineBuffer = "";
+        handleLine(line);
+      }
+      if (!doneSentinel) dispatchFrame();
+    }
+  } finally {
+    if (!streamEnded) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+
+  return {
+    ...(candidates.length ? { candidates } : {}),
+    ...(promptTokenCount.value !== undefined
+      ? { usageMetadata: { promptTokenCount: promptTokenCount.value } }
+      : {}),
+  };
 }
