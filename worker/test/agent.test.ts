@@ -764,7 +764,7 @@ describe("capture agent (pure dynamic MCP)", () => {
       expect((geminiBodies[1]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(false);
       expect(geminiBodies[1]!.toolConfig).toBeUndefined();
       expect(JSON.stringify(geminiBodies[1]!.systemInstruction)).toContain(
-        "Your previous response mixed web search with function calls, which is not allowed in the same turn. Perform any needed function calls first and only use web search in a later final answer turn.",
+        "The previous response was rejected. Use only the tools available this turn and wait for required results before taking dependent actions.",
       );
       expect((geminiBodies[2]!.tools as Record<string, unknown>[]).some((tool) => "googleSearch" in tool)).toBe(true);
       expect((geminiBodies[2]!.toolConfig as { includeServerSideToolInvocations: boolean }).includeServerSideToolInvocations).toBe(true);

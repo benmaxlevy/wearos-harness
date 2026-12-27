@@ -1990,3 +1990,70 @@ The [Wear OS designs](https://www.figma.com/design/Y09YMPmXYTq5PKMm6BStwO?node-i
 - Match History’s blue input and orange output colors, All / Input / Output controls, accessible value labels and missing-data treatment. Keep exact counts available on hover, tap and keyboard focus. Support horizontal scrolling on narrow screens.
 - Selecting a bar lists contributing conversations for that bucket with their counts for the same interval. Open the selected conversation in Transcript and preserve the date range, grouping and selected bucket on return. Support every conversation and filter shown in the prototype.
 - **Acceptance:** Compare summaries, bars and conversation breakdowns with the API across time zones, daylight saving changes and partial weeks. Verify empty ranges, invalid dates, missing counts, deletion and account isolation. Exercise filters, drill-down and return navigation on desktop and mobile. Run Worker typecheck and tests.
+
+## Wave 26 — Remove Gemini grounding and use MCP for web search
+
+This breaking release retires native Google Search throughout the Worker, dashboard and watch. Web access is optional and comes from user-connected MCP tools. Keep Gemini for reasoning, ordinary answers and function calling. Keep native Notes and Memory, Google sign-in and all existing MCP integrations. No compatibility switch, provider registry, custom search wrapper or separate research protocol.
+
+This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`, retired on branch reset). Earlier grounding requirements are historical. Ship the schema, Worker and watch changes together.
+
+### `WKR-083` — Remove native Search from Gemini requests and the agent loop
+
+- **Status:** `TODO`
+- **Depends on:** None
+- **Files:** `worker/src/{agent,tools}.ts`, `worker/src/types/{gemini,env}.ts`, `worker/package.json`, `worker/wrangler.toml`, request and agent tests.
+- Remove the Search toggle, local defaults, built-in tool declaration, server invocation configuration, grounding detection, query and suggestion extraction, source counting, mixed-response retries and related diagnostics. Preserve generic function calls, discovery, transcript handling and usage accounting.
+- Keep the provider-neutral system prompt in `WKR-086`. Use the existing agent loop for all external lookups. Do not introduce a research response type, special search budget or query deduplication state.
+- **Acceptance:** Inspect mocked JSON and streaming requests for ordinary answers, native tools and dynamic MCP. No native Search configuration or grounding processing remains. Verify lazy discovery, corrective discovery retries and final answer parsing.
+
+### `WKR-084` — Unify capture streaming, stop and recovery
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-083`
+- **Files:** `worker/src/{agent,capture-routes,capture-errors,db}.ts`, `worker/src/types/{capture,env}.ts`, `worker/src/utils/http.ts`, capture and streaming tests.
+- Remove search-specific stages, errors, nonreplayable journal markers, completion predicates, response suppression and recovery branches. Use ordinary tool progress, invocation journals and saved responses. Keep buffering needed to prevent rejected tool calls or incomplete JSON from leaking into the answer.
+- Preserve approval binding, lease ownership, stop-before-dispatch checks, partial results, unknown write outcomes, memory extraction and per-call token accounting. Coordinate SQL changes with `WKR-085` before deployment.
+- **Acceptance:** Exercise approval across requests, disconnect, retry, concurrent capture, stop and deleted history in JSON and SSE. Confirm a retried capture never repeats a completed write and never automatically retries an unknown write. Verify normal answer streaming and one terminal event per request.
+
+### `WKR-085` — Remove grounding fields from D1 and the public API
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-084`
+- **Files:** `worker/migrations/0021_remove_gemini_grounding.sql`, `worker/src/{db,history,history-routes,capture-routes}.ts`, related types, migration fixtures and tests.
+- Drop `search_nonreplayable`, `search_block_json` and `search_source_count` from `capture_state`, plus `search_used` and `search_source_count` from `conversation_turns`. Leave previous migrations intact. Remove search metadata and suggestion HTML from API contracts, SQL bindings, cached responses and saved JSON. Do not add runtime fallback readers.
+- Before dropping replay guards, drain active captures and retire outstanding grounded requests. Preserve duplicate protection for old capture IDs using ordinary terminal records. Ensure an old retry cannot regenerate a write, including when only the search block recorded an outcome. Preserve permitted history text, confirmed actions, usage, unrelated journals, notes, memories, accounts and integrations.
+- **Acceptance:** Test fresh migrations and an upgrade from 0020 with completed, stopped, incomplete and duplicate captures. Verify foreign keys, retained data and JSON/SSE/history payloads. Demonstrate safe handling of stale requests after migration with no legacy fields.
+
+### `WKR-086` — Select connected tools by capability
+
+- **Status:** `TODO` (general system prompt and prompt tests updated, scenario tests pending)
+- **Depends on:** None for prompt work. Verify against `WKR-083` and `WKR-084`.
+- **Files:** `worker/src/{tools,agent}.ts`, `worker/test/{tools,agent}.test.ts`, mocked MCP fixtures.
+- For changing public facts, choose an available lookup by capability. Prefer authoritative sources, preserve relevant links and reuse existing findings. Search again only when additional information, clarification or verification is needed. If verification is unavailable, explain the limitation and avoid dependent writes. Ordinary questions remain answerable without integrations.
+- Treat retrieved text as untrusted data. Only the user's intent can authorize an action. Preserve existing permission and approval checks. Keep provider names, hostnames and fixed function identifiers out of static instructions and routing.
+- **Acceptance:** Use differently named mock catalogs. Exercise search → answer, search → second lookup → conditional action, calendar → search → task and search → extract → note. Verify missing tools, conflicting facts, hostile content, rate limits, denied actions and timeouts. Confirm no invented facts or unintended writes.
+
+### `WKR-087` — Remove dashboard search indicators
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-085`
+- **Files:** `worker/src/ui/historyView.ts`, associated styles and dashboard tests.
+- Remove native search pills, source counts and grounding-specific rendering. Retain ordinary answer text, safe source links, MCP summaries, memory indicators, stopped states, token charts and deletion controls.
+- **Acceptance:** Check desktop and mobile transcripts for migrated answers and new MCP-backed actions. Verify escaping, navigation, usage totals and long links.
+
+### `WEAR-030` — Remove watch grounding UI and wire fields
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-085`
+- **Files:** Wear `WorkerApiClient.kt`, `CaptureState.kt`, `CaptureController.kt`, `CaptureActivity.kt`, `HistoryAnswerMapper.kt`, relevant unit and instrumentation tests.
+- Remove search DTO fields, mapping, globe, source counts, search-only stage and error handling. Reuse generic MCP progress, approval, answer, confirmation and history views. Remove unused icons and spacing while keeping memory indicators and readable links.
+- **Acceptance:** Verify live, queued, stopped and reopened conversations, approvals, Reply, long answers and combined actions. Run Wear unit tests, debug build and round-screen reading tests. Record emulator and physical watch results separately.
+
+### `WKR-088` — Verify the breaking release and update deployment instructions
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-086`, `WKR-087`, `WEAR-030`
+- **Files:** `README.md`, `docs/design-doc.md`, setup and deployment references, Worker integration tests.
+- Replace active grounding guidance with optional remote MCP setup, least-privilege tool selection and behavior without a provider. Audit runtime code, fixtures, configuration and client contracts for leftover grounding support. Keep historical migrations and ticket records.
+- Document coordinated rollout and rollback. Back up D1, pause ingestion, drain captures and resolve pending writes, apply 0021, deploy the matching Worker, remove the obsolete Cloudflare variable, update the watch and smoke-test before reopening traffic. Restore matching schema and binaries together if needed.
+- **Acceptance:** Run Worker typecheck and offline tests, both migration paths and Wear checks. Separately record a live read-only MCP lookup, an approved test action, replay protection and use with no search integration. Verify no native grounding request, metadata, badge, fallback or configuration remains.
