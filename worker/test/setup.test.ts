@@ -553,7 +553,7 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
     expect(await missingCookie.text()).toContain("Missing browser sign-in cookie (setup_oauth_tx)");
   });
 
-  it("serves account-scoped paginated web history with escaped text, search count, and CSRF deletion", async () => {
+  it("serves account-scoped paginated web history with escaped text and CSRF deletion", async () => {
     const { saveHistoryTurn } = await import("../src/history");
 
     // Unauthenticated web requests redirect on GET and fail 401 on POST
@@ -597,8 +597,6 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
         answer: i === 21 ? "Sunny <b>today</b>" : `Answer ${i}`,
         createdAt: `2026-12-${String(i).padStart(2, "0")}T12:00:00.000Z`,
         actions: i === 21 ? [{ domain: "tasks", op: "create", title: "Buy milk", external_id: "t1", detail: "Added <Buy milk>" }] : [],
-        searchUsed: i === 21 ? true : i === 20 ? true : undefined,
-        searchSourceCount: i === 21 ? 6 : undefined,
       });
     }
     await saveHistoryTurn(db, {
@@ -638,21 +636,15 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
 
     expect((await req("/setup/history?cursor=bad", {}, owner.jar)).status).toBe(400);
 
-    // Detail view renders escaped turns, search attribution with count, and actions
+    // Detail view renders escaped turns and actions
     const detail = await req("/setup/history/conv-21", {}, owner.jar);
     expect(detail.status).toBe(200);
     const detailHtml = await detail.text();
     expect(detailHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt; Weather?");
     expect(detailHtml).toContain("Sunny &lt;b&gt;today&lt;/b&gt;");
-    expect(detailHtml).toContain("Searched the web · 6 sources");
     expect(detailHtml).toContain("Added &lt;Buy milk&gt;");
     expect(detailHtml).toContain("And tomorrow?");
     expect(detailHtml).toContain("Rainy");
-
-    // Search attribution without source count omits count
-    const detailNoCount = await (await req("/setup/history/conv-20", {}, owner.jar)).text();
-    expect(detailNoCount).toContain("Searched the web");
-    expect(detailNoCount).not.toContain("sources");
 
     // Account isolation on detail and delete
     expect((await req("/setup/history/other-secret", {}, owner.jar)).status).toBe(404);

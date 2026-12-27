@@ -380,17 +380,9 @@ export function renderHistoryDetailHtml(input: {
             </div>`
           : "";
 
-      const searchHtml = turn.search_used
-        ? `<p class="search-pill">🌐 Searched the web${
-            turn.search_source_count !== undefined
-              ? ` · ${turn.search_source_count} ${turn.search_source_count === 1 ? "source" : "sources"}`
-              : ""
-          }</p>`
-        : "";
-
       const confirmedCountHtml =
         isStopped && (turn.confirmed_action_count ?? 0) > 0
-          ? `<p class="search-pill">${turn.confirmed_action_count} ${turn.confirmed_action_count === 1 ? "action" : "actions"} completed before stop</p>`
+          ? `<p class="outcome-pill">${turn.confirmed_action_count} ${turn.confirmed_action_count === 1 ? "action" : "actions"} completed before stop</p>`
           : "";
 
       const actionsHtml = turn.actions.length
@@ -423,7 +415,7 @@ export function renderHistoryDetailHtml(input: {
               }
             </div>`
           : turn.error
-            ? `<p class="search-pill">Outcome: ${escapeHtml(turn.error)}</p>`
+            ? `<p class="outcome-pill">Outcome: ${escapeHtml(turn.error)}</p>`
             : "";
 
       return `
@@ -439,7 +431,6 @@ export function renderHistoryDetailHtml(input: {
           </div>
           ${questionHtml}
           ${answerHtml}
-          ${searchHtml}
           ${confirmedCountHtml}
           ${actionsHtml}
           ${mcpActionsHtml}

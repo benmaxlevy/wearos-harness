@@ -1135,7 +1135,7 @@ export const SHARED_STYLES = `
     font-size: 0.88rem;
   }
 
-  .search-pill {
+  .outcome-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
