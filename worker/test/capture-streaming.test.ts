@@ -452,8 +452,6 @@ describe("idempotent replay", () => {
                             client_capture_id: savedReplayId,
                             capture_id: "cap_saved_err",
                             fingerprint: savedFp,
-                            search_nonreplayable: 0,
-                            search_block_json: null,
                             response_json: JSON.stringify(savedErrorPayload),
                             response_status: 429,
                             prompt_tokens: null,
@@ -493,44 +491,6 @@ describe("idempotent replay", () => {
     }
   });
 
-  it("replays search_nonreplayable 409 as a single terminal error event", async () => {
-    const searchId = "660e8400-e29b-41d4-a716-446655440022";
-    vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-      status: "ok",
-      transcript: baseBody.transcript,
-      actions: [],
-      display_summary: "Search done",
-      display_subtitle: "",
-      search_used: true,
-      search_source_count: 1,
-      search_suggestions_html: "<div>ephemeral</div>",
-    });
-    const first = await postCapture(
-      { ...baseBody, client_capture_id: searchId },
-      { Accept: "application/json" },
-    );
-    expect(first.status).toBe(201);
-
-    const sseReplay = await postCapture(
-      { ...baseBody, client_capture_id: searchId },
-      { Accept: "text/event-stream" },
-    );
-    assertSseHeaders(sseReplay);
-    const frames = parseSseFrames(await sseReplay.text());
-    expect(frames).toHaveLength(1);
-    expect(frames[0]?.event).toBe("error");
-    expect(frames[0]?.data).toMatchObject({
-      status: 409,
-      body: {
-        error: "search_replay_unavailable",
-        display_summary: "Search result expired",
-        actions: [],
-      },
-    });
-  });
-});
-
-describe("approval_required and error terminal events", () => {
   it("emits approval_required for thrown and partial McpApprovalRequired and replays saved approval", async () => {
     const directId = "660e8400-e29b-41d4-a716-446655440030";
     vi.mocked(runCaptureAgent).mockRejectedValueOnce(new McpApprovalRequired(sampleApprovalPrompt));
@@ -604,8 +564,8 @@ describe("approval_required and error terminal events", () => {
     const nowIso = new Date().toISOString();
     await db
       .prepare(
-        `INSERT INTO capture_state(user_id,client_capture_id,capture_id,fingerprint,search_nonreplayable,response_json,response_status,created_at,expires_at)
-         VALUES('alice',?,'cap_saved_approval',?,0,?,409,?,?)`,
+        `INSERT INTO capture_state(user_id,client_capture_id,capture_id,fingerprint,response_json,response_status,created_at,expires_at)
+         VALUES('alice',?,'cap_saved_approval',?,?,409,?,?)`,
       )
       .bind(
         replayId,

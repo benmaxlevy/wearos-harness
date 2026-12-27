@@ -25,7 +25,6 @@ import {
   getCaptureJournalStep,
   getCaptureState,
   isCaptureStopRequested,
-  markCaptureSearchNonreplayable,
   primaryD1,
   putCaptureJournalStep,
   releaseCaptureLease,
@@ -329,33 +328,8 @@ function savedCaptureOutcome(
   return { kind: "json", status, body: prior };
 }
 
-function searchReplayOutcome(
-  row: { search_block_json: string | null },
-): CaptureOutcomeResult {
-  let blocked: Record<string, unknown> = {};
-  if (row.search_block_json) {
-    try {
-      const parsed: unknown = JSON.parse(row.search_block_json);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        blocked = parsed as Record<string, unknown>;
-      }
-    } catch {
-      /* ignore malformed block metadata */
-    }
-  }
-  return {
-    kind: "json",
-    status: 409,
-    body: { error: "search_replay_unavailable", display_summary: "Search result expired", ...blocked },
-  };
-}
-
 function approvalNotFound(c: Context<App>) {
   return c.json({ error: "not_found", display_summary: "Approval not found" }, 404);
-}
-
-function isGroundedCompletedRow(row: CaptureStateRow | null): row is CaptureStateRow {
-  return Boolean(row && row.search_nonreplayable === 1 && row.search_block_json);
 }
 
 async function readSettledOutcome(
@@ -378,9 +352,6 @@ async function readSettledOutcome(
   const row = await getCaptureState(db, userId, clientCaptureId, nowIso);
   if (row?.response_json) {
     return savedCaptureOutcome(row);
-  }
-  if (isGroundedCompletedRow(row)) {
-    return searchReplayOutcome(row);
   }
   return null;
 }
@@ -666,8 +637,6 @@ export async function finalizeStoppedCapture(
     mcpActions?: DynamicMcpExecutionSummary[];
     transcript?: string;
     failure?: unknown;
-    searchUsed?: boolean;
-    searchSourceCount?: number;
     nowIso?: string;
     expiresAt?: string;
   },
@@ -701,8 +670,6 @@ export async function finalizeStoppedCapture(
   const unknownOutcome = failure?.error === "write_outcome_unknown";
   const confirmedActionCount =
     mcpActions.filter((action) => !action.isReadOnly && !action.isError).length + actions.length;
-  const searchUsed = input.searchUsed === true || input.row.search_nonreplayable === 1;
-  const searchSourceCount = input.searchSourceCount ?? input.row.search_source_count ?? undefined;
 
   const parentDeleted = Boolean(input.row.previous_client_capture_id) && !durable;
   if (parentDeleted && !actions.length && !mcpActions.length && !unknownOutcome) {
@@ -721,7 +688,6 @@ export async function finalizeStoppedCapture(
         transcript.length > 0 ||
         actions.length > 0 ||
         mcpActions.length > 0 ||
-        searchUsed ||
         unknownOutcome,
     );
   const conversationId = shouldSaveHistory
@@ -746,12 +712,6 @@ export async function finalizeStoppedCapture(
     undo_available: "unavailable",
     confirmed_action_count: confirmedActionCount,
     outcome: "stopped",
-    ...(searchUsed
-      ? {
-          search_used: true,
-          ...(searchSourceCount ? { search_source_count: searchSourceCount } : {}),
-        }
-      : {}),
     ...(failure && {
       error: failure.error,
       ...(failure.message ? { message: failure.message } : {}),
@@ -775,8 +735,6 @@ export async function finalizeStoppedCapture(
       question: transcript,
       createdAt: nowIso,
       actions,
-      searchUsed: searchUsed ? true : undefined,
-      searchSourceCount,
       fingerprint: input.row.fingerprint || undefined,
       responseJson: JSON.stringify(persistedResponse),
       responseStatus: 200,
@@ -814,8 +772,6 @@ export async function finalizeStoppedCapture(
       responseJson: JSON.stringify(persistedResponse),
       responseStatus: 200,
       expiresAt,
-      searchNonreplayable: searchUsed ? true : undefined,
-      searchSourceCount: searchSourceCount ?? null,
       leaseToken: input.leaseToken,
       requireNotStopped: false,
     });
@@ -948,21 +904,10 @@ captureRoutes.post("/capture", async (c) => {
   const leaseToken = crypto.randomUUID();
   let leaseAcquired = false;
   let captureStopped = false;
-  let groundedDuringRun = false;
-  let canRetryGroundedCompletion = false;
   let handedOff = false;
 
   const finalizeCaptureLease = async () => {
     if (!leaseAcquired) return;
-    if (!captureStopped && groundedDuringRun && !canRetryGroundedCompletion) {
-      await markCaptureSearchNonreplayable(db, {
-        userId,
-        clientCaptureId: client_capture_id,
-        blockJson: null,
-        expiresAt: nextExpiry(),
-        leaseToken,
-      }).catch(() => {});
-    }
     if (env.MEMORY_INDEX_QUEUE || env.MEMORY_EXTRACT_QUEUE) {
       try {
         executionCtx?.waitUntil(publishOutbox(env, { userId }).catch(() => {}));
@@ -1061,10 +1006,6 @@ captureRoutes.post("/capture", async (c) => {
       if (existingState.fingerprint !== fingerprint) return invalid();
       return respondWithOutcome(c, wantsSse, savedCaptureOutcome(existingState));
     }
-    if (existingState?.search_nonreplayable === 1 && existingState.search_block_json) {
-      if (existingState.fingerprint !== fingerprint) return invalid();
-      return respondWithOutcome(c, wantsSse, searchReplayOutcome(existingState));
-    }
     if (decision && !(await hasApprovalForCapture(db, userId, client_capture_id, decision.id))) {
       return approvalNotFound(c);
     }
@@ -1151,9 +1092,6 @@ captureRoutes.post("/capture", async (c) => {
     leaseAcquired = true;
     const stopController = new AbortController();
     inFlightControllers.set(lockKey, stopController);
-    if (saved.search_nonreplayable === 1) {
-      return respondWithOutcome(c, wantsSse, searchReplayOutcome(saved));
-    }
 
     const resolvedInput = input;
     const executeCaptureAttempt = async (
@@ -1187,24 +1125,9 @@ captureRoutes.post("/capture", async (c) => {
         leaseToken,
         checkAdmission,
         get: async <T>(stepKey: string) => {
-          if (stepKey === "search-nonreplayable") {
-            const row = await getCaptureState(db, userId, client_capture_id, new Date().toISOString());
-            return (row?.search_nonreplayable === 1 ? true : null) as T | null;
-          }
           return getCaptureJournalStep<T>(db, userId, client_capture_id, stepKey, new Date().toISOString());
         },
         put: async (stepKey: string, value: unknown) => {
-          if (stepKey === "search-nonreplayable") {
-            groundedDuringRun = true;
-            await markCaptureSearchNonreplayable(db, {
-              userId,
-              clientCaptureId: client_capture_id,
-              blockJson: null,
-              expiresAt: nextExpiry(),
-              leaseToken,
-            }).catch(() => {});
-            return;
-          }
           await putCaptureJournalStep(db, {
             userId,
             clientCaptureId: client_capture_id,
@@ -1233,8 +1156,6 @@ captureRoutes.post("/capture", async (c) => {
         actions?: CaptureAction[];
         mcpActions?: DynamicMcpExecutionSummary[];
         failure?: unknown;
-        searchUsed?: boolean;
-        searchSourceCount?: number;
       }): Promise<CaptureOutcomeResult> => {
         captureStopped = true;
         if (pendingTranscriptSave) {
@@ -1269,8 +1190,6 @@ captureRoutes.post("/capture", async (c) => {
             mcpActions: stoppedData?.mcpActions,
             transcript: stoppedData?.transcript,
             failure: stoppedData?.failure,
-            searchUsed: stoppedData?.searchUsed,
-            searchSourceCount: stoppedData?.searchSourceCount,
             nowIso: checkIso,
             expiresAt: checkExpiresAt,
           });
@@ -1324,8 +1243,6 @@ captureRoutes.post("/capture", async (c) => {
           actions: result.actions,
           mcpActions: result.mcpActions,
           failure,
-          searchUsed: result.search_used,
-          searchSourceCount: result.search_source_count,
         });
       }
       if (result.status === "empty_transcript")
@@ -1406,7 +1323,7 @@ captureRoutes.post("/capture", async (c) => {
         !awaitingAuthorization &&
         (!!result.answer || !!durable || !!result.mcpActions?.length || !!result.actions.length);
       const conversationId = shouldSave ? (durable?.conversation_id ?? client_capture_id) : undefined;
-      const persistedResponse: CaptureResponse = {
+      const response: CaptureResponse = {
         capture_id: saved.capture_id,
         client_capture_id,
         ...(conversationId ? { conversation_id: conversationId } : {}),
@@ -1417,12 +1334,6 @@ captureRoutes.post("/capture", async (c) => {
         confirmed_action_count: confirmedActionCount,
         outcome,
         ...(result.answer ? { answer: result.answer } : {}),
-        ...(result.search_used
-          ? {
-              search_used: true,
-              ...(result.search_source_count ? { search_source_count: result.search_source_count } : {}),
-            }
-          : {}),
         ...(result.memory_recall_count ? { memory_recall_count: result.memory_recall_count } : {}),
         ...(failure && {
           error: failure.error,
@@ -1436,24 +1347,12 @@ captureRoutes.post("/capture", async (c) => {
           outcome === "partial" ? failure?.display_summary ?? "Integration error" : result.display_subtitle,
         ),
       };
-      const response: CaptureResponse = {
-        ...persistedResponse,
-        ...(result.search_used && result.search_suggestions_html
-          ? { search_suggestions_html: result.search_suggestions_html }
-          : {}),
-      };
       if (awaitingAuthorization) {
         return { kind: "json", status: 403, body: response };
       }
-      const searchBlockJson = result.search_used ? JSON.stringify({
-        capture_id: saved.capture_id,
-        actions: result.actions,
-        ...(result.mcpActions?.length ? { mcp_actions: result.mcpActions } : {}),
-      }) : undefined;
       const extract = result.status === "ok" && result.failure === undefined &&
         result.transcript.trim().length > 0 &&
         !result.actions.some((action) => action.domain === "assistant-memory");
-      canRetryGroundedCompletion = extract && Boolean(searchBlockJson);
       let threadDeleted = false;
       if (shouldSave) {
         const storedId = await saveHistoryTurn(db, {
@@ -1466,12 +1365,9 @@ captureRoutes.post("/capture", async (c) => {
           answer: result.answer,
           createdAt: new Date().toISOString(),
           actions: result.actions,
-          searchUsed: result.search_used,
-          searchSourceCount: result.search_source_count,
           fingerprint,
-          responseJson: JSON.stringify(persistedResponse),
+          responseJson: JSON.stringify(response),
           extract,
-          searchBlockJson,
           leaseToken,
           requireNotStopped: true,
         });
@@ -1483,8 +1379,6 @@ captureRoutes.post("/capture", async (c) => {
               actions: result.actions,
               mcpActions: result.mcpActions,
               failure: result.failure,
-              searchUsed: result.search_used,
-              searchSourceCount: result.search_source_count,
             });
           }
           if (durable) {
@@ -1496,7 +1390,6 @@ captureRoutes.post("/capture", async (c) => {
               };
             }
             delete response.conversation_id;
-            delete persistedResponse.conversation_id;
             threadDeleted = true;
           }
         }
@@ -1505,11 +1398,9 @@ captureRoutes.post("/capture", async (c) => {
         const savedOk = await saveCaptureResponse(db, {
           userId,
           clientCaptureId: client_capture_id,
-          responseJson: result.search_used ? null : JSON.stringify(persistedResponse),
-          responseStatus: result.search_used ? null : failure ? failureStatus(failure.error) : 200,
+          responseJson: JSON.stringify(response),
+          responseStatus: failure ? failureStatus(failure.error) : 200,
           expiresAt: nextExpiry(),
-          searchBlockJson,
-          searchSourceCount: result.search_source_count ?? null,
           ...(extract && !threadDeleted ? { extractionTranscript: result.transcript } : {}),
           leaseToken,
           requireNotStopped: true,
@@ -1520,8 +1411,6 @@ captureRoutes.post("/capture", async (c) => {
             actions: result.actions,
             mcpActions: result.mcpActions,
             failure: result.failure,
-            searchUsed: result.search_used,
-            searchSourceCount: result.search_source_count,
           });
         }
       }

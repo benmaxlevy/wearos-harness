@@ -12,9 +12,6 @@ const displayErrors = {
   ai_rate_limited: "AI rate limit reached",
   capture_in_progress: "Still working...",
   answer_unavailable: "Could not finish answer",
-  search_replay_unavailable: "Search result expired",
-  search_mixed_unavailable: "Try search and action separately",
-  search_attribution_unavailable: "Search unavailable",
   tool_denied: "Tool is disabled",
   approval_invalidated: "Approval expired",
   connection_authorization_required: "Reconnect integration",
@@ -44,10 +41,7 @@ export function errorResponse(error: unknown): ApiErrorResponse {
   }
   const code =
     error instanceof UpstreamError &&
-    (error.service === "search_replay_unavailable" ||
-      error.service === "search_attribution_unavailable" ||
-      error.service === "search_mixed_unavailable" ||
-      error.service === "answer_unavailable")
+    error.service === "answer_unavailable"
       ? error.service
       : "upstream_error";
   return { error: code, display_summary: displayErrors[code] };
@@ -67,8 +61,6 @@ export function failureStatus(code: ApiErrorResponse["error"]): 400 | 403 | 409 
   )
     return 403;
   if (
-    code === "search_mixed_unavailable" ||
-    code === "search_replay_unavailable" ||
     code === "approval_unavailable" ||
     code === "write_outcome_unknown" ||
     code === "approval_invalidated" ||

@@ -61,7 +61,6 @@ function modelTurn(
   parts: unknown[],
   extra?: {
     finishReason?: string;
-    groundingMetadata?: Record<string, unknown>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
@@ -70,7 +69,6 @@ function modelTurn(
       {
         content: { role: "model", parts },
         ...(extra?.finishReason ? { finishReason: extra.finishReason } : {}),
-        ...(extra?.groundingMetadata ? { groundingMetadata: extra.groundingMetadata } : {}),
       },
     ],
     ...(extra?.usageMetadata ? { usageMetadata: extra.usageMetadata } : {}),
@@ -220,7 +218,6 @@ beforeEach(async () => {
     DB: db,
     GEMINI_API_KEY: "test-gemini-key",
     GEMINI_MODEL: "gemini-test",
-    GEMINI_SEARCH_ENABLED: "false",
     GOOGLE_CLIENT_ID: "test-client-id",
     GOOGLE_CLIENT_SECRET: "test-client-secret",
     INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
@@ -406,42 +403,6 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       {
         kind: "text",
         transcript: "Schedule and note",
-        recordedAt: NOW,
-        timezone: "UTC",
-        clientCaptureId: captureId,
-      },
-      journal,
-    );
-
-    expect(res.status).toBe("stopped");
-    expect(fetchCalls).toBe(1);
-    expect(puts).toEqual([]);
-  });
-
-  it("4b. stops before mixed-search correction and performs 0 correction calls", async () => {
-    const captureId = "880e8400-e29b-41d4-a716-446655440005";
-    env = { ...env, GEMINI_SEARCH_ENABLED: "true" };
-    const { leaseToken } = await seedClaimedCapture(captureId);
-    let fetchCalls = 0;
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      fetchCalls++;
-      await triggerStopInDb(captureId);
-      return jsonResponse(
-        modelTurn(
-          [{ functionCall: { name: "memory_add", args: { title: "X", content: "Y", tags: [] } } }],
-          { groundingMetadata: { webSearchQueries: ["weather"] } },
-        ),
-      );
-    });
-
-    const { journal, puts } = makeMemoryJournal({ leaseToken });
-    const res = await runCaptureAgent(
-      env,
-      userId,
-      {
-        kind: "text",
-        transcript: "Check weather and save note",
         recordedAt: NOW,
         timezone: "UTC",
         clientCaptureId: captureId,

@@ -95,7 +95,6 @@ function geminiChunk(
   parts: unknown[],
   extra?: {
     finishReason?: string;
-    groundingMetadata?: Record<string, unknown>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
@@ -104,7 +103,6 @@ function geminiChunk(
       {
         content: { role: "model", parts },
         ...(extra?.finishReason ? { finishReason: extra.finishReason } : {}),
-        ...(extra?.groundingMetadata ? { groundingMetadata: extra.groundingMetadata } : {}),
       },
     ],
     ...(extra?.usageMetadata ? { usageMetadata: extra.usageMetadata } : {}),
@@ -1160,10 +1158,10 @@ describe("Wave 23 stop capture E2E", () => {
       .prepare(
         `INSERT INTO capture_state (
            user_id, client_capture_id, capture_id, fingerprint,
-           search_nonreplayable, search_block_json, response_json, response_status,
+           response_json, response_status,
            in_flight_until, lease_token, created_at, expires_at,
-           stop_requested_at, previous_client_capture_id, stopped_transcript, search_source_count
-         ) VALUES (?, ?, 'cap_rec_1', 'fp_rec_1', 0, NULL, NULL, NULL, ?, 'dead_lease', ?, ?, ?, NULL, ?, NULL)`,
+           stop_requested_at, previous_client_capture_id, stopped_transcript
+         ) VALUES (?, ?, 'cap_rec_1', 'fp_rec_1', NULL, NULL, ?, 'dead_lease', ?, ?, ?, NULL, ?)`,
       )
       .bind(
         userId,

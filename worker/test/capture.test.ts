@@ -395,37 +395,6 @@ it("limits a chain of follow-ups to four recent exchanges", async () => {
   expect(vi.mocked(runCaptureAgent).mock.calls[5]?.[2].context).toHaveLength(8);
 });
 
-it("returns live search attribution without persisting grounded suggestions in D1", async () => {
-  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "",
-    answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>",
-  });
-  const response = await post();
-  expect(response.status).toBe(201);
-  expect(await response.json()).toMatchObject({
-    answer: "grounded answer", search_used: true, search_source_count: 2, search_suggestions_html: "<div>suggestion</div>",
-  });
-  const row = await getCaptureState(db, "alice", id, new Date().toISOString());
-  expect(row?.search_nonreplayable).toBe(1);
-  expect(row?.response_json).toBeNull();
-  const replay = await post();
-  expect(replay.status).toBe(200);
-  const replayBody = (await replay.json()) as Record<string, unknown>;
-  expect(replayBody).toMatchObject({ answer: "grounded answer", search_used: true, search_source_count: 2 });
-  expect(replayBody.search_suggestions_html).toBeUndefined();
-  expect(runCaptureAgent).toHaveBeenCalledOnce();
-
-  const nonHistoryId = "550e8400-e29b-41d4-a716-446655440020";
-  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: "ok", transcript: "question", actions: [], display_summary: "Answer", display_subtitle: "",
-    search_used: true, search_source_count: 1, search_suggestions_html: "<div>ephemeral</div>",
-  });
-  expect((await post({ ...body, client_capture_id: nonHistoryId }, { "Idempotency-Key": nonHistoryId })).status).toBe(201);
-  const retry = await post({ ...body, client_capture_id: nonHistoryId }, { "Idempotency-Key": nonHistoryId });
-  expect(retry.status).toBe(409);
-  expect(await retry.json()).toMatchObject({ error: "search_replay_unavailable", actions: [] });
-});
-
 it("enforces cross-isolate D1 leases, takes over expired leases, and extends parent expiry for journal steps", async () => {
   const leaseCapId = "550e8400-e29b-41d4-a716-446655440030";
   const fp = await sha256Hex(JSON.stringify([body.recorded_at, body.timezone, "text", body.transcript, ""]));
@@ -490,7 +459,7 @@ it("does not create capture_state when rejecting unknown approval IDs or missing
   expect(runCaptureAgent).not.toHaveBeenCalled();
 });
 
-it("returns 409 search_replay_unavailable with mcp_actions on retry after grounded follow-up thread is deleted", async () => {
+it("replays confirmed actions when a follow-up thread is deleted during execution", async () => {
   const rootId = "550e8400-e29b-41d4-a716-446655440040";
   const followId = "550e8400-e29b-41d4-a716-446655440041";
   const summary = {
@@ -523,10 +492,7 @@ it("returns 409 search_replay_unavailable with mcp_actions on retry after ground
       mcpActions: [summary],
       display_summary: "Done",
       display_subtitle: "",
-      answer: "Grounded follow-up",
-      search_used: true,
-      search_source_count: 1,
-      search_suggestions_html: "<div>ephemeral</div>",
+      answer: "Follow-up answer",
     };
   });
   const first = await post(
@@ -538,9 +504,8 @@ it("returns 409 search_replay_unavailable with mcp_actions on retry after ground
     { ...body, client_capture_id: followId, previous_client_capture_id: rootId, transcript: "Follow up" },
     { "Idempotency-Key": followId },
   );
-  expect(retry.status).toBe(409);
+  expect(retry.status).toBe(200);
   expect(await retry.json()).toMatchObject({
-    error: "search_replay_unavailable",
     mcp_actions: [summary],
   });
   expect(runCaptureAgent).toHaveBeenCalledTimes(2);
@@ -615,8 +580,8 @@ it("triggers background memory extraction only for eligible ok captures and neve
   expect((await sendWithCtx({ ...body, client_capture_id: okId })).status).toBe(200);
   expect(await extractionCount()).toBe(1);
 
-  // Search-grounded ok capture triggers extraction, but its history replay skips extraction.
-  const searchId = "550e8400-e29b-41d4-a716-446655440501";
+  // Ordinary answer triggers extraction, but its history replay skips extraction.
+  const answerId = "550e8400-e29b-41d4-a716-446655440501";
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
     status: "ok",
     transcript: "what is the weather in Tokyo?",
@@ -624,14 +589,11 @@ it("triggers background memory extraction only for eligible ok captures and neve
     display_summary: "Weather",
     display_subtitle: "",
     answer: "Sunny",
-    search_used: true,
-    search_source_count: 1,
-    search_suggestions_html: "<div>suggest</div>",
   });
-  expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(201);
+  expect((await sendWithCtx({ ...body, client_capture_id: answerId })).status).toBe(201);
   expect(await extractionCount()).toBe(2);
   // Replay via priorResponse skips extraction.
-  expect((await sendWithCtx({ ...body, client_capture_id: searchId })).status).toBe(200);
+  expect((await sendWithCtx({ ...body, client_capture_id: answerId })).status).toBe(200);
   expect(await extractionCount()).toBe(2);
 
   // Non-assistant-memory actions still trigger extraction.
@@ -861,8 +823,6 @@ it("triggers background memory extraction only for eligible ok captures and neve
                           client_capture_id: savedReplayId,
                           capture_id: "cap_saved_replay",
                           fingerprint: savedFp,
-                          search_nonreplayable: 0,
-                          search_block_json: null,
                           response_json: JSON.stringify(savedPayload),
                           response_status: 200,
                           prompt_tokens: null,

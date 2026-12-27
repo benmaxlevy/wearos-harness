@@ -12,15 +12,13 @@ export type CaptureOutcome = "answer" | "completed" | "partial" | "failed" | "un
 export const STOPPED_DISPLAY_SUMMARY = "You stopped this response.";
 export type CaptureStopPendingResponse = { status: "stopping"; client_capture_id: string };
 export type CaptureAction = { domain: SinkDomain; op: CaptureOp; title: string; external_id: string; backend?: GoogleBackend; detail: string; provider?: string; connection_id?: string; connection_name?: string; reversible?: boolean; undo_reason?: string };
-export type CaptureResponse = { capture_id: string; client_capture_id: string; conversation_id?: string; transcript: string; actions: CaptureAction[]; mcp_actions?: DynamicMcpExecutionSummary[]; undo_available?: UndoAvailability; irreversible_count?: number; confirmed_action_count?: number; outcome?: CaptureOutcome; answer?: string; search_used?: boolean; search_source_count?: number; search_suggestions_html?: string; memory_recall_count?: number; error?: ErrorCode; message?: string; connection_id?: string; connection_name?: string; tool_name?: string; display_summary: string; display_subtitle: string };
+export type CaptureResponse = { capture_id: string; client_capture_id: string; conversation_id?: string; transcript: string; actions: CaptureAction[]; mcp_actions?: DynamicMcpExecutionSummary[]; undo_available?: UndoAvailability; irreversible_count?: number; confirmed_action_count?: number; outcome?: CaptureOutcome; answer?: string; memory_recall_count?: number; error?: ErrorCode; message?: string; connection_id?: string; connection_name?: string; tool_name?: string; display_summary: string; display_subtitle: string };
 export type HealthResponse = { status: "ok" };
 export type CaptureStateRow = {
   user_id: string;
   client_capture_id: string;
   capture_id: string;
   fingerprint: string;
-  search_nonreplayable: number;
-  search_block_json: string | null;
   response_json: string | null;
   response_status: number | null;
   prompt_tokens: number | null;
@@ -32,13 +30,11 @@ export type CaptureStateRow = {
   stop_requested_at: string | null;
   previous_client_capture_id: string | null;
   stopped_transcript: string | null;
-  search_source_count: number | null;
 };
 export type CaptureStreamStage =
   | "analyzing"
   | "loading_tools"
   | "running_tool"
-  | "searching_web"
   | "generating";
 
 export type CaptureStreamStagePayload = {

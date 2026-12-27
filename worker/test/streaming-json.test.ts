@@ -401,35 +401,6 @@ describe("streamGeminiGenerateContent", () => {
     expect(result.candidates?.[0]?.finishReason).toBe("STOP");
   });
 
-  it("merges groundingMetadata across chunks without dropping earlier data", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          sseStreamFromChunks([
-            'data: {"candidates":[{"content":{"parts":[{"text":"A"}]},"groundingMetadata":{"webSearchQueries":["weather sf","sf rain"],"groundingChunks":[{"web":{"uri":"https://a.example"}}],"groundingSupports":[{"segment":{"text":"A"}}]}}]}\n\n',
-            'data: {"candidates":[{"content":{"parts":[{"text":"B"}]},"groundingMetadata":{"webSearchQueries":["sf rain","tomorrow"],"searchEntryPoint":{"renderedContent":"<div>search</div>"},"groundingChunks":[{"web":{"uri":"https://b.example"}}],"groundingSupports":[{"segment":{"text":"B"}}]}}]}\n\n',
-            'data: {"candidates":[{"content":{"parts":[{"text":"C"}]},"groundingMetadata":{"searchEntryPoint":{"renderedContent":"   "}},"finishReason":"STOP"}]}\n\n',
-          ]),
-        ),
-      ),
-    );
-
-    const result = await streamGeminiGenerateContent("https://example.test/stream");
-    expect(result.candidates?.[0]?.groundingMetadata).toEqual({
-      webSearchQueries: ["weather sf", "sf rain", "tomorrow"],
-      searchEntryPoint: { renderedContent: "<div>search</div>" },
-      groundingChunks: [
-        { web: { uri: "https://a.example" } },
-        { web: { uri: "https://b.example" } },
-      ],
-      groundingSupports: [
-        { segment: { text: "A" } },
-        { segment: { text: "B" } },
-      ],
-    });
-  });
-
   it("preserves UpstreamError classification for non-2xx, fetch timeout/network, and stream read failures", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.stubGlobal(

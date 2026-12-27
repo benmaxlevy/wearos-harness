@@ -87,7 +87,6 @@ function geminiChunk(
   parts: unknown[],
   extra?: {
     finishReason?: string;
-    groundingMetadata?: Record<string, unknown>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   },
 ) {
@@ -96,7 +95,6 @@ function geminiChunk(
       {
         content: { role: "model", parts },
         ...(extra?.finishReason ? { finishReason: extra.finishReason } : {}),
-        ...(extra?.groundingMetadata ? { groundingMetadata: extra.groundingMetadata } : {}),
       },
     ],
     ...(extra?.usageMetadata ? { usageMetadata: extra.usageMetadata } : {}),
@@ -664,7 +662,7 @@ it("streams audio capture end-to-end with early transcript before paused tool co
   expect(fetchMock).toHaveBeenCalled();
 });
 
-it("falls back cleanly to final JSON transcript for direct answers, search-only turns, and invalid/missing injected metadata", async () => {
+it("falls back cleanly to final JSON transcript for direct answers and invalid/missing injected metadata", async () => {
   const { fn } = await connectGoogle(userId);
   const listEventsFn = fn("list_events");
 
@@ -696,48 +694,7 @@ it("falls back cleanly to final JSON transcript for direct answers, search-only 
     expect(events.at(-1)?.event).toBe("result");
   }
 
-  // 2. Search-only turn
-  env = { ...env, GEMINI_SEARCH_ENABLED: "true" };
-  const searchId = nextCaptureId();
-  installFetchRouter({
-    gemini: () =>
-      geminiSseResponse([
-        geminiChunk(
-          [
-            {
-              text: finalJsonText({
-                transcript: "Weather in Boston?",
-                display_summary: "Weather",
-                answer: "Sunny and 70 degrees.",
-              }),
-            },
-          ],
-          {
-            groundingMetadata: {
-              webSearchQueries: ["Boston weather"],
-              groundingChunks: [{ web: { uri: "https://example.com/weather" } }],
-              searchEntryPoint: { renderedContent: "<div>Search chips</div>" },
-            },
-          },
-        ),
-      ]),
-  });
-  {
-    const { ctx, flush } = createMockExecutionCtx();
-    const res = await sendAudio(searchId, { accept: "text/event-stream", ctx });
-    assertSseHeaders(res);
-    const events = await createIncrementalSseReader(res).readAll();
-    await flush();
-    expect(events.some((e) => e.event === "stage" && (e.data as { stage: string }).stage === "searching_web")).toBe(true);
-    expect(events.filter((e) => e.event === "transcript")).toEqual([
-      { event: "transcript", data: { text: "Weather in Boston?" } },
-    ]);
-    expect((events.at(-1)?.data as CaptureResponse).search_used).toBe(true);
-    expect((events.at(-1)?.data as CaptureResponse).search_source_count).toBe(1);
-  }
-
   // 3. Missing/invalid/oversized injected metadata on Turn 0 load_tools
-  env = { ...env, GEMINI_SEARCH_ENABLED: "false" };
   for (const badTranscript of [undefined, "   ", "x".repeat(16_385)]) {
     const badMetaId = nextCaptureId();
     const toolStarted = createDeferred();
@@ -1396,49 +1353,7 @@ it("matches JSON failure payloads for partial writes, unknown outcomes, and auth
   });
 }, 15_000);
 
-it("returns search_used without source count when attribution is missing, and blocks bad partial text on late functionCall", async () => {
-  env = { ...env, GEMINI_SEARCH_ENABLED: "true" };
-
-  // 1. Grounded search missing searchEntryPoint returns answer with search_used and no source count/suggestions
-  installFetchRouter({
-    gemini: () =>
-      geminiSseResponse([
-        geminiChunk(
-          [
-            {
-              text: finalJsonText({
-                transcript: "Latest news?",
-                display_summary: "News",
-                answer: "HEADLINES_WITHOUT_SUGGESTIONS",
-              }),
-            },
-          ],
-          {
-            groundingMetadata: {
-              webSearchQueries: ["latest news"],
-              groundingChunks: [{ web: { uri: "https://example.com/news" } }],
-            },
-          },
-        ),
-      ]),
-  });
-  {
-    const { ctx, flush } = createMockExecutionCtx();
-    const res = await sendAudio(nextCaptureId(), { accept: "text/event-stream", ctx });
-    const events = await createIncrementalSseReader(res).readAll();
-    await flush();
-    expect(events.at(-1)).toMatchObject({
-      event: "result",
-      data: {
-        answer: "HEADLINES_WITHOUT_SUGGESTIONS",
-        search_used: true,
-      },
-    });
-    const body = events.at(-1)?.data as Record<string, unknown>;
-    expect(body.search_source_count).toBeUndefined();
-    expect(body.search_suggestions_html).toBeUndefined();
-  }
-
+it("blocks bad partial text on late functionCall", async () => {
   // 2. Late functionCall after plausible answer-looking JSON prefix
   let lateCallIdx = 0;
   installFetchRouter({
@@ -1492,43 +1407,6 @@ it("returns search_used without source count when attribution is missing, and bl
     expect(events.at(-1)?.event).toBe("result");
   }
 
-  // 3. Late missing attribution after complete answer-looking JSON text chunk
-  installFetchRouter({
-    gemini: () =>
-      geminiSseResponse([
-        geminiChunk([
-          {
-            text: finalJsonText({
-              transcript: "Score?",
-              display_summary: "Score",
-              answer: "LATE_UNATTRIBUTED_ANSWER",
-            }),
-          },
-        ]),
-        geminiChunk([], {
-          groundingMetadata: {
-            webSearchQueries: ["live score"],
-            groundingChunks: [{ web: { uri: "https://example.com/score" } }],
-          },
-        }),
-      ]),
-  });
-  {
-    const { ctx, flush } = createMockExecutionCtx();
-    const res = await sendAudio(nextCaptureId(), { accept: "text/event-stream", ctx });
-    const events = await createIncrementalSseReader(res).readAll();
-    await flush();
-    expect(events.at(-1)).toMatchObject({
-      event: "result",
-      data: {
-        answer: "LATE_UNATTRIBUTED_ANSWER",
-        search_used: true,
-      },
-    });
-    const body = events.at(-1)?.data as Record<string, unknown>;
-    expect(body.search_source_count).toBeUndefined();
-    expect(body.search_suggestions_html).toBeUndefined();
-  }
 });
 
 it("buffers answer_delta until EOF on tool-enabled turns and falls back silently on unexpected JSON key order", async () => {

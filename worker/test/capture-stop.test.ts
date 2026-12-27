@@ -362,7 +362,7 @@ describe("WKR-070 durable Stop request and completion race", () => {
     expect(await isCaptureStopRequested(db, "alice", capId)).toBe(false);
   });
 
-  it("lets completed captures (history, non-history, grounded) win over late Stop", async () => {
+  it("lets completed captures (history and non-history) win over late Stop", async () => {
     // 1. History capture
     const capRes = await postCapture(baseBody);
     expect(capRes.status).toBe(201);
@@ -389,24 +389,7 @@ describe("WKR-070 durable Stop request and completion race", () => {
     expect(await lateStop2.json()).toEqual(nonHistoryCompleted);
     expect(await isCaptureStopRequested(db, "alice", capId2)).toBe(false);
 
-    // 3. Grounded non-history capture (response_json IS NULL, search_block_json IS NOT NULL)
-    vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-      status: "ok",
-      transcript: "weather?",
-      actions: [],
-      search_used: true,
-      search_source_count: 2,
-      display_summary: "Grounded",
-      display_subtitle: "",
-    });
-    const groundedRes = await postCapture({ ...baseBody, client_capture_id: capId3 });
-    expect(groundedRes.status).toBe(201);
-    const lateStop3 = await postStop({ client_capture_id: capId3 });
-    expect(lateStop3.status).toBe(409);
-    expect(await lateStop3.json()).toMatchObject({ error: "search_replay_unavailable" });
-    expect(await isCaptureStopRequested(db, "alice", capId3)).toBe(false);
   });
-
   it("serializes completion race and prevents stale lease holders from writing history or responses", async () => {
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 60_000).toISOString();

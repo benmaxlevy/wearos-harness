@@ -2,7 +2,6 @@ import type { CaptureStreamEvent } from "../types/capture";
 import type {
   GeminiContent,
   GeminiGenerateResponse,
-  GeminiGroundingMetadata,
   GeminiPart,
   GeminiUsageMetadata,
   StreamGeminiOptions,
@@ -162,7 +161,6 @@ export function bearerHeaders(token: string): Headers {
 type MergedCandidate = {
   content: GeminiContent;
   finishReason?: string;
-  groundingMetadata?: GeminiGroundingMetadata;
 };
 
 const isTextPart = (part: GeminiPart): part is Extract<GeminiPart, { text: string }> =>
@@ -182,44 +180,6 @@ function toGeminiStreamUrl(url: string): string {
     // Keep non-URL strings untouched.
   }
   return url;
-}
-
-function mergeGroundingMetadata(
-  target: GeminiGroundingMetadata | undefined,
-  incoming: GeminiGroundingMetadata | undefined,
-): GeminiGroundingMetadata | undefined {
-  if (!incoming) return target;
-  if (!target) {
-    return {
-      ...(incoming.webSearchQueries ? { webSearchQueries: [...incoming.webSearchQueries] } : {}),
-      ...(incoming.searchEntryPoint ? { searchEntryPoint: incoming.searchEntryPoint } : {}),
-      ...(incoming.groundingChunks ? { groundingChunks: [...incoming.groundingChunks] } : {}),
-      ...(incoming.groundingSupports ? { groundingSupports: [...incoming.groundingSupports] } : {}),
-    };
-  }
-  const webSearchQueries =
-    target.webSearchQueries || incoming.webSearchQueries
-      ? [...new Set([...(target.webSearchQueries ?? []), ...(incoming.webSearchQueries ?? [])])]
-      : undefined;
-  const searchEntryPoint = incoming.searchEntryPoint?.renderedContent?.trim()
-    ? incoming.searchEntryPoint
-    : (target.searchEntryPoint?.renderedContent?.trim()
-        ? target.searchEntryPoint
-        : (target.searchEntryPoint ?? incoming.searchEntryPoint));
-  const groundingChunks =
-    target.groundingChunks || incoming.groundingChunks
-      ? [...(target.groundingChunks ?? []), ...(incoming.groundingChunks ?? [])]
-      : undefined;
-  const groundingSupports =
-    target.groundingSupports || incoming.groundingSupports
-      ? [...(target.groundingSupports ?? []), ...(incoming.groundingSupports ?? [])]
-      : undefined;
-  return {
-    ...(webSearchQueries ? { webSearchQueries } : {}),
-    ...(searchEntryPoint ? { searchEntryPoint } : {}),
-    ...(groundingChunks ? { groundingChunks } : {}),
-    ...(groundingSupports ? { groundingSupports } : {}),
-  };
 }
 
 export function isValidTokenCount(value: unknown): value is number {
@@ -281,12 +241,6 @@ function mergeGeminiChunk(
     }
     if (incoming.finishReason !== undefined) {
       target.finishReason = incoming.finishReason;
-    }
-    if (incoming.groundingMetadata) {
-      target.groundingMetadata = mergeGroundingMetadata(
-        target.groundingMetadata,
-        incoming.groundingMetadata,
-      );
     }
     if (incoming.content?.role !== undefined) {
       target.content.role = incoming.content.role;

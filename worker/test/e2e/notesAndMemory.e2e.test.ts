@@ -340,7 +340,6 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
       MEMORY_EXTRACT_QUEUE: extractQueue.queue,
       GEMINI_API_KEY: "test-gemini-key",
       GEMINI_MODEL: "gemini-test-model",
-      GEMINI_SEARCH_ENABLED: "false",
       GOOGLE_CLIENT_ID: "test-google-client",
       GOOGLE_CLIENT_SECRET: "test-google-secret",
       MEMORY_VECTORS: vectorMock.index,
@@ -1026,9 +1025,8 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     );
   });
 
-  it("returns grounded search answers immediately before queue extraction, indexing, and recall without replay duplication", async () => {
+  it("returns answers immediately before queue extraction, indexing, and recall without replay duplication", async () => {
     const alice = await seedUser("alice");
-    env.GEMINI_SEARCH_ENABLED = "true";
 
     let releaseExtraction!: () => void;
     let extractionStarted!: () => void;
@@ -1059,11 +1057,6 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
                 },
               ],
             },
-            groundingMetadata: {
-              webSearchQueries: ["peanut free thai dish"],
-              groundingChunks: [{ web: { uri: "https://example.com/thai-dishes" } }],
-              searchEntryPoint: { renderedContent: "<div>Search</div>" },
-            },
           },
         ],
       }),
@@ -1083,10 +1076,8 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect(res.status).toBe(201);
     const body = (await res.json()) as CaptureResponse;
 
-    // Grounded answer returned immediately before background extraction resolves
+    // Answer returned immediately before background extraction resolves
     expect(body.outcome).toBe("answer");
-    expect(body.search_used).toBe(true);
-    expect(body.search_source_count).toBe(1);
     expect(body.answer).toBe("Ask for Pad See Ew without peanuts or crushed peanut garnish.");
     expect(body.actions).toEqual([]);
     expect(capTasks).toHaveLength(1);
@@ -1170,7 +1161,7 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect(JSON.stringify(recallTurn.body.contents)).toContain(`"semanticCandidateIds":["${extracted.memoryId}"]`);
     expect(followUpBody.memory_recall_count).toBe(1);
 
-    // Replaying the original grounded capture does not re-extract or duplicate the memory
+    // Replaying the original capture does not re-extract or duplicate the memory
     const requestsBeforeReplay = geminiRequests.length;
     const replayRes = await captureAudio(
       alice.deviceToken,
@@ -1180,7 +1171,6 @@ describe("Notes and Assistant Memory E2E (migrations 0001-0015)", () => {
     expect(replayRes.status).toBe(200);
     const replayBody = (await replayRes.json()) as CaptureResponse;
     expect(replayBody.capture_id).toBe(body.capture_id);
-    expect(replayBody.search_used).toBe(true);
     expect(geminiRequests).toHaveLength(requestsBeforeReplay);
     expect(await listAssistantMemories(db, "alice", 10)).toHaveLength(1);
   });

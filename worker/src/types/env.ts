@@ -10,7 +10,6 @@ export type Env = {
   MEMORY_INDEX_QUEUE?: Queue<OutboxMessage>;
   MEMORY_EXTRACT_QUEUE?: Queue<OutboxMessage>;
   GEMINI_MODEL: string;
-  GEMINI_SEARCH_ENABLED?: string;
   GOOGLE_SIGNIN_REDIRECT_URI?: string;
   ENROLLMENT_MODE?: string;
   ALLOWED_GOOGLE_SUBS?: string;
@@ -41,9 +40,6 @@ export type ErrorCode =
   | "approval_unavailable"
   | "google_policy_block"
   | "write_outcome_unknown"
-  | "search_mixed_unavailable"
-  | "search_replay_unavailable"
-  | "search_attribution_unavailable"
   | "answer_unavailable"
   | "context_not_found"
   | "tool_denied"

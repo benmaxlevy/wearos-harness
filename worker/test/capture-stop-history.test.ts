@@ -480,59 +480,6 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
     expect(forcedHtml).not.toContain("Leaked partial draft");
   });
 
-  it("preserves grounded search metadata on stopped turn and replays 200 stopped instead of 409 search_replay_unavailable", async () => {
-    vi.mocked(runCaptureAgent).mockImplementationOnce(async (_env, _userId, _input, journal) => {
-      await journal?.put("search-nonreplayable", true);
-      await requestCaptureStop(db, {
-        userId: "alice",
-        clientCaptureId: id1,
-        captureId: "cap_g",
-        nowIso: new Date().toISOString(),
-        expiresAt: "2099-01-01T00:00:00.000Z",
-      });
-      return {
-        status: "stopped",
-        transcript: "Latest train times",
-        actions: [],
-        search_used: true,
-        search_source_count: 4,
-        search_suggestions_html: "<div>ephemeral google html</div>",
-        display_summary: STOPPED_DISPLAY_SUMMARY,
-        display_subtitle: "",
-      };
-    });
-
-    const live = await postCapture(basePayload(id1, { transcript: "Latest train times" }));
-    expect(live.status).toBe(200);
-    const body = (await live.json()) as CaptureResponse;
-    expect(body).toMatchObject({
-      client_capture_id: id1,
-      conversation_id: id1,
-      outcome: "stopped",
-      search_used: true,
-      search_source_count: 4,
-      display_summary: STOPPED_DISPLAY_SUMMARY,
-    });
-    expect(body.search_suggestions_html).toBeUndefined();
-    expect(body.answer).toBeUndefined();
-
-    // Replay and Stop return 200 outcome: "stopped", NOT 409 search_replay_unavailable
-    const replay = await postCapture(basePayload(id1, { transcript: "Latest train times" }));
-    expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual(body);
-    const stopReplay = await postStop(id1);
-    expect(stopReplay.status).toBe(200);
-    expect(await stopReplay.json()).toEqual(body);
-
-    const htmlRes = await app.request(`/setup/history/${id1}`, {
-      headers: { Cookie: "setup_session=alice-session" },
-    }, env);
-    const html = await htmlRes.text();
-    expect(html).toContain("Searched the web · 4 sources");
-    expect(html).toContain("You stopped this response.");
-    expect(html).not.toContain("ephemeral google html");
-  });
-
   it("excludes unfinished answer and stop status message from follow-up model context while retaining confirmed actions", async () => {
     // Turn 1: normal answer
     vi.mocked(runCaptureAgent).mockResolvedValueOnce({
@@ -716,7 +663,7 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
     expect(await getConversation(db, "alice", id1)).toBeNull();
   });
 
-  it("recovers interrupted finalization from D1 without running Gemini, preserving notes, assistant memories, MCP actions, unknown write, grounded search, and cancelling pending approvals", async () => {
+  it("recovers interrupted finalization from D1 without running Gemini, preserving notes, assistant memories, MCP actions, unknown write, and cancelling pending approvals", async () => {
     const nowIso = "2026-12-26T04:00:00.000Z";
     await claimCaptureState(db, {
       userId: "alice",
@@ -729,12 +676,6 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
     await saveCaptureStoppedTranscript(db, "alice", id1, "Recovered utterance", "crashed-lease");
-    await db
-      .prepare("UPDATE capture_state SET search_nonreplayable = 1, search_source_count = 3 WHERE user_id = 'alice' AND client_capture_id = ?")
-      .bind(id1)
-      .run();
-
-    // Native Notes: create (included), update v2 (included), unchanged update v1 (excluded), delete (included)
     await db
       .prepare(
         `INSERT INTO memories(user_id,memory_id,title,content,tags_json,created_at,updated_at,recorded_at,source_capture_id,version)
@@ -832,8 +773,6 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
       conversation_id: id1,
       transcript: "Recovered utterance",
       outcome: "stopped",
-      search_used: true,
-      search_source_count: 3,
       confirmed_action_count: 6, // 3 notes + 2 assistant memories + 1 completed MCP write
       error: "write_outcome_unknown",
       connection_id: "conn_3",
@@ -866,45 +805,4 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
     expect(await countPushOutbox()).toBe(0);
   });
 
-  it("persists search_nonreplayable immediately on journal.put so crash recovery keeps search_used: true", async () => {
-    vi.mocked(runCaptureAgent).mockImplementationOnce(async (_env, _userId, _input, journal) => {
-      await journal?.put("search-nonreplayable", true);
-      // Verify D1 already recorded search_nonreplayable = 1 BEFORE the turn settles
-      const mid = await db
-        .prepare("SELECT search_nonreplayable FROM capture_state WHERE user_id = 'alice' AND client_capture_id = ?")
-        .bind(id1)
-        .first<{ search_nonreplayable: number }>();
-      expect(mid?.search_nonreplayable).toBe(1);
-
-      await requestCaptureStop(db, {
-        userId: "alice",
-        clientCaptureId: id1,
-        captureId: "cap_mid_search",
-        nowIso: new Date().toISOString(),
-        expiresAt: "2099-01-01T00:00:00.000Z",
-      });
-      return {
-        status: "stopped",
-        transcript: "Check weather",
-        actions: [],
-        display_summary: STOPPED_DISPLAY_SUMMARY,
-        display_subtitle: "",
-      };
-    });
-
-    const res = await postCapture(basePayload(id1, { transcript: "Check weather" }));
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as CaptureResponse;
-    expect(body).toMatchObject({
-      outcome: "stopped",
-      search_used: true,
-      display_summary: STOPPED_DISPLAY_SUMMARY,
-    });
-    expect(body.search_source_count).toBeUndefined();
-
-    // Replay still returns 200 stopped, NOT 409 search_replay_unavailable
-    const replay = await postCapture(basePayload(id1, { transcript: "Check weather" }));
-    expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual(body);
-  });
 });
