@@ -17,11 +17,14 @@ import {
   updateOAuthProfile,
 } from "../src/integrations/registry";
 import {
+  MAX_DESCRIPTION_CHARS,
+  MAX_SCHEMA_BYTES,
+  MAX_SCHEMA_NODES,
   buildDynamicToolCatalog,
   buildGeminiFunctionName,
   buildRedactedApprovalPreview,
-  convertMcpInputSchemaToGemini,
   formatBoundedToolResult,
+  sanitizeMcpInputSchemaForGemini,
   validateMcpArguments,
 } from "../src/integrations/schema";
 import { claimCaptureState, putCaptureJournalStep } from "../src/db";
@@ -219,44 +222,49 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     expect(longName).toMatch(/^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/);
   });
 
-  it("converts supported constructs and excludes unsupported schemas with clear diagnostics", async () => {
+  it("emits parametersJsonSchema for supported JSON Schema constructs and excludes invalid schemas with clear diagnostics", async () => {
     const conn = await createConnection(db, userId, {
       name: "DiagServer",
       endpointUrl: "https://diag.example/mcp",
       authMode: "none",
     });
+    const validNestedSchema = {
+      type: "object",
+      $defs: {
+        tag: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+      },
+      properties: {
+        name: { type: "string", nullable: true },
+        count: { type: "integer" },
+        score: { type: "number" },
+        active: { type: "boolean" },
+        mode: { type: "string", enum: ["fast", "deep"] },
+        tags: { type: "array", items: { $ref: "#/$defs/tag" } },
+      },
+      required: ["count", "tags"],
+    };
     await saveConnectionCatalog(db, userId, conn.id, {
       tools: [
         {
           name: "valid_nested",
           description: "Nested schema",
-          inputSchema: {
-            type: "object",
-            $defs: {
-              tag: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
-            },
-            properties: {
-              name: { type: ["string", "null"] },
-              count: { type: "integer" },
-              score: { type: "number" },
-              active: { type: "boolean" },
-              mode: { type: "string", enum: ["fast", "deep"] },
-              tags: { type: "array", items: { $ref: "#/$defs/tag" } },
-            },
-            required: ["count", "tags"],
-          },
+          inputSchema: validNestedSchema,
         },
         {
-          name: "bad_oneof",
+          name: "valid_oneof",
           inputSchema: { type: "object", properties: { x: { oneOf: [{ type: "string" }, { type: "number" }] } } },
         },
         {
-          name: "bad_anyof",
+          name: "valid_anyof",
           inputSchema: { type: "object", properties: { x: { anyOf: [{ type: "string" }, { type: "boolean" }] } } },
         },
         {
-          name: "bad_allof",
+          name: "valid_allof",
           inputSchema: { type: "object", properties: { x: { allOf: [{ type: "object", properties: { a: { type: "string" } } }] } } },
+        },
+        {
+          name: "valid_union",
+          inputSchema: { type: "object", properties: { val: { type: ["string", "number"] } } },
         },
         {
           name: "bad_circular",
@@ -271,8 +279,16 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
           inputSchema: { type: "object", properties: { ext: { $ref: "https://evil.example/schema.json" } } },
         },
         {
-          name: "bad_union",
-          inputSchema: { type: "object", properties: { val: { type: ["string", "number"] } } },
+          name: "bad_unresolved_ref",
+          inputSchema: { type: "object", properties: { miss: { $ref: "#/$defs/does_not_exist" } } },
+        },
+        {
+          name: "bad_root_type",
+          inputSchema: { type: "string" },
+        },
+        {
+          name: "bad_root_oneof",
+          inputSchema: { oneOf: [{ type: "object", properties: { a: { type: "string" } } }] },
         },
         {
           name: "bad_depth",
@@ -293,7 +309,17 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
                             properties: {
                               e: {
                                 type: "object",
-                                properties: { f: { type: "object", properties: { g: { type: "string" } } } },
+                                properties: {
+                                  f: {
+                                    type: "object",
+                                    properties: {
+                                      g: {
+                                        type: "object",
+                                        properties: { h: { type: "object", properties: { i: { type: "string" } } } },
+                                      },
+                                    },
+                                  },
+                                },
                               },
                             },
                           },
@@ -312,24 +338,298 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
 
     const rows = await listEnabledCatalogToolsForUser(db, userId);
     const catalog = await buildDynamicToolCatalog(rows);
-    expect(catalog.declarations).toHaveLength(1);
-    expect(catalog.declarations[0]?.parameters?.properties?.name?.nullable).toBe(true);
-    expect(catalog.declarations[0]?.parameters?.properties?.tags?.items?.type).toBe("OBJECT");
-    expect(catalog.declarations[0]?.description).toContain("Untrusted description");
+    expect(catalog.declarations).toHaveLength(5);
+    for (const decl of catalog.declarations) {
+      expect(decl.parameters).toBeUndefined();
+      expect(decl.parametersJsonSchema).toBeDefined();
+    }
+    const validDecl = catalog.declarations.find((d) =>
+      catalog.byFunctionName.get(d.name)?.toolName === "valid_nested"
+    )!;
+    const validProps = validDecl.parametersJsonSchema.properties as Record<string, Record<string, unknown>>;
+    expect(validProps.name).toEqual({ type: ["string", "null"] });
+    expect((validProps.tags!.items as Record<string, unknown>).$ref).toBe("#/$defs/tag");
+    expect(validDecl.description).toContain("Untrusted description");
+
+    // Original binding.inputSchema is NEVER mutated (retains OpenAPI nullable: true).
+    const binding = catalog.byFunctionName.get(validDecl.name)!;
+    expect((binding.inputSchema.properties as Record<string, Record<string, unknown>>).name!.nullable).toBe(true);
+    expect((binding.inputSchema.properties as Record<string, Record<string, unknown>>).name!.type).toBe("string");
 
     const reasons = new Map(catalog.diagnostics.map((d) => [d.toolName, d.reason]));
-    expect(reasons.get("bad_oneof")).toBe("unsupported_combinator");
-    expect(reasons.get("bad_anyof")).toBe("unsupported_combinator");
-    expect(reasons.get("bad_allof")).toBe("unsupported_combinator");
     expect(reasons.get("bad_circular")).toBe("circular_ref");
     expect(reasons.get("bad_external_ref")).toBe("external_ref_unsupported");
-    expect(reasons.get("bad_union")).toBe("unsupported_type_union");
+    expect(reasons.get("bad_unresolved_ref")).toBe("unresolved_ref");
+    expect(reasons.get("bad_root_type")).toBe("unsupported_root_schema");
+    expect(reasons.get("bad_root_oneof")).toBe("unsupported_root_schema");
     expect(reasons.get("bad_depth")).toBe("max_depth_exceeded");
 
     // Dynamic catalog cap produces catalog_limit_exceeded diagnostic.
     const capped = await buildDynamicToolCatalog(rows, 0);
     expect(capped.declarations).toHaveLength(0);
     expect(capped.diagnostics.some((d) => d.reason === "catalog_limit_exceeded")).toBe(true);
+  });
+
+  it("sanitizes JSON Schema 2020-12 constructs, normalizes nullable, strips unsafe keys, and enforces bounds", () => {
+    // 1. Empty root normalizes cleanly.
+    expect(sanitizeMcpInputSchemaForGemini({})).toEqual({
+      ok: true,
+      value: { type: "object", properties: {} },
+    });
+
+    // 2. Root with properties and no type gets type: "object".
+    expect(sanitizeMcpInputSchemaForGemini({ properties: { q: { type: "string" } } })).toEqual({
+      ok: true,
+      value: { type: "object", properties: { q: { type: "string" } } },
+    });
+
+    // 3. Tavily-style property anyOf + null, non-string enums, tuples, prefixItems, boolean schemas, maps, combinators.
+    const richSchema: Record<string, unknown> = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      $id: "https://example.com/tool.json",
+      $anchor: "root",
+      $dynamicAnchor: "dyn",
+      $dynamicRef: "#dyn",
+      $vocabulary: { "https://json-schema.org/draft/2020-12/vocab/core": true },
+      $comment: "internal note",
+      type: "object",
+      title: `  Title\u0000\nwith\tcontrols ${"x".repeat(MAX_DESCRIPTION_CHARS + 20)}`,
+      description: `  Root\u0007desc ${"y".repeat(MAX_DESCRIPTION_CHARS + 20)}`,
+      $defs: {
+        filter: {
+          type: "object",
+          title: "Filter\u0001Title",
+          description: "Filter\u0002Desc",
+          properties: {
+            k: { type: "string", const: "exact", minLength: 1, maxLength: 10 },
+          },
+        },
+        count: { type: "integer" },
+        chained: { $ref: "#/$defs/filter" },
+      },
+      definitions: {
+        legacy: { type: "string", description: "Legacy\u000bDef" },
+      },
+      properties: {
+        topic: {
+          anyOf: [{ type: "string", enum: ["general", "news", "finance"] }, { type: "null" }],
+          default: null,
+        },
+        priority: { type: "integer", enum: [1, 2, 3], minimum: 1, maximum: 3 },
+        flag: { type: "boolean", enum: [true, false] },
+        mixed: { enum: ["auto", 1, false, null, { a: 1 }] },
+        pair: {
+          type: "array",
+          prefixItems: [{ type: "string", description: "First\u000cItem" }, { type: "number", exclusiveMinimum: 0 }],
+          items: false,
+          minItems: 2,
+          maxItems: 2,
+          uniqueItems: true,
+        },
+        draft7Tuple: {
+          type: "array",
+          items: [{ type: "string" }, { type: "integer", multipleOf: 2 }],
+        },
+        scores: {
+          type: "object",
+          additionalProperties: { type: "number", description: "Map\u000dVal" },
+          patternProperties: { "^x_": { type: "string", title: "Pat\u000eTitle" } },
+          propertyNames: { minLength: 1, description: "Prop\u000fName" },
+          minProperties: 1,
+          maxProperties: 5,
+        },
+        cond: {
+          if: { properties: { mode: { const: "a" } }, description: "If\u0001" },
+          then: { required: ["x"], description: "Then\u0002" },
+          else: { not: { required: ["y"], description: "Not\u0003" }, description: "Else\u0004" },
+          allOf: [{ type: "object", description: "All\u0005" }],
+          oneOf: [{ type: "object", required: ["a"], description: "One\u0006" }],
+          dependentRequired: { a: ["b"] },
+          dependentSchemas: { a: { properties: { b: { type: "string", description: "Dep\u0007" } } } },
+          dependencies: { c: ["d"], e: { properties: { f: { type: "string", description: "LegacyDep\u0008" } } } },
+          contains: { type: "number", description: "Contains\u000b" },
+          minContains: 1,
+          maxContains: 3,
+          unevaluatedProperties: false,
+          unevaluatedItems: false,
+        },
+        withRefSibling: {
+          $ref: "#/$defs/count",
+          description: "Ref\u0000Desc",
+          minimum: 0,
+        },
+        nullableString: { type: "string", nullable: true, enum: ["a", "b"] },
+        nullableUnion: { type: ["integer", "string"], nullable: true },
+        nullableRef: { $ref: "#/$defs/filter", nullable: true, description: "Optional filter", minimum: 0 },
+        nullableAnyOf: { anyOf: [{ type: "string" }, { type: "number" }], nullable: true },
+        nullableOneOf: { oneOf: [{ type: "string" }, { type: "boolean" }], nullable: true },
+        nullableAny: { nullable: true, description: "Any nullable" },
+        redundantTypeAnyOf: {
+          type: ["string", "null"],
+          anyOf: [{ type: "string" }, { type: "null" }],
+        },
+        redundantTypeNullableAnyOf: {
+          type: "string",
+          nullable: true,
+          anyOf: [{ type: "string" }, { type: "null" }],
+        },
+        objectConstraintAnyOf: {
+          type: "object",
+          properties: { a: { type: "string" }, b: { type: "string" } },
+          anyOf: [{ required: ["a"] }, { required: ["b"] }],
+        },
+        // Literal properties named "description", "title", "nullable" must NOT be mangled.
+        description: { type: "string", description: "Item description" },
+        title: { type: "string" },
+        nullable: { type: "boolean" },
+      },
+    };
+    const snapshot = structuredClone(richSchema);
+    const res = sanitizeMcpInputSchemaForGemini(richSchema);
+    expect(res.ok).toBe(true);
+    expect(richSchema).toEqual(snapshot);
+    if (!res.ok) return;
+
+    const out = res.value;
+    // Meta keywords stripped.
+    for (const meta of ["$schema", "$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$vocabulary", "$comment"]) {
+      expect(Object.hasOwn(out, meta)).toBe(false);
+    }
+    // Root title/description sanitized and truncated.
+    expect(String(out.title).length).toBeLessThanOrEqual(MAX_DESCRIPTION_CHARS);
+    expect(String(out.title)).not.toMatch(/[\u0000-\u001f]/);
+    expect(String(out.description).length).toBeLessThanOrEqual(MAX_DESCRIPTION_CHARS);
+    expect(String(out.description)).not.toMatch(/[\u0000-\u001f]/);
+
+    const props = out.properties as Record<string, Record<string, unknown>>;
+    expect(props.priority!.enum).toEqual([1, 2, 3]);
+    expect(props.flag!.enum).toEqual([true, false]);
+    expect(props.mixed!.enum).toEqual(["auto", 1, false, null, { a: 1 }]);
+    expect(props.pair!.items).toBe(false);
+    expect((props.pair!.prefixItems as Record<string, unknown>[])[0]!.description).toBe("First Item");
+    expect(Array.isArray(props.draft7Tuple!.items)).toBe(true);
+    expect((props.scores!.additionalProperties as Record<string, unknown>).description).toBe("Map Val");
+    expect((props.scores!.propertyNames as Record<string, unknown>).description).toBe("Prop Name");
+    expect(props.withRefSibling).toEqual({ $ref: "#/$defs/count", description: "Ref Desc", minimum: 0 });
+    expect(props.nullableString).toEqual({ type: ["string", "null"], enum: ["a", "b", null] });
+    expect(props.nullableUnion).toEqual({ type: ["integer", "string", "null"] });
+    expect(props.nullableRef).toEqual({
+      description: "Optional filter",
+      anyOf: [{ $ref: "#/$defs/filter", minimum: 0 }, { type: "null" }],
+    });
+    expect(props.nullableAnyOf).toEqual({ anyOf: [{ type: "string" }, { type: "number" }, { type: "null" }] });
+    expect(props.nullableOneOf).toEqual({ oneOf: [{ type: "string" }, { type: "boolean" }, { type: "null" }] });
+    expect(props.nullableAny).toEqual({ description: "Any nullable" });
+    expect(props.redundantTypeAnyOf).toEqual({ anyOf: [{ type: "string" }, { type: "null" }] });
+    expect(props.redundantTypeNullableAnyOf).toEqual({ anyOf: [{ type: "string" }, { type: "null" }] });
+    expect(props.objectConstraintAnyOf!.type).toBe("object");
+    expect(props.description).toEqual({ type: "string", description: "Item description" });
+    expect(props.title).toEqual({ type: "string" });
+    expect(props.nullable).toEqual({ type: "boolean" });
+
+    // Nested $defs/definitions/cond descriptions sanitized.
+    const defs = out.$defs as Record<string, Record<string, unknown>>;
+    expect(defs.filter!.title).toBe("Filter Title");
+    expect(defs.filter!.description).toBe("Filter Desc");
+    expect((out.definitions as Record<string, Record<string, unknown>>).legacy!.description).toBe("Legacy Def");
+    const cond = props.cond!;
+    expect((cond.if as Record<string, unknown>).description).toBe("If");
+    expect((cond.then as Record<string, unknown>).description).toBe("Then");
+    expect((cond.else as Record<string, unknown>).description).toBe("Else");
+    expect(((cond.else as Record<string, unknown>).not as Record<string, unknown>).description).toBe("Not");
+    expect((cond.contains as Record<string, unknown>).description).toBe("Contains");
+
+    // 4. Prototype-pollution keys are stripped everywhere.
+    const protoSchema = JSON.parse(
+      '{"type":"object","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"properties":{"__proto__":{"type":"string"},"ok":{"type":"object","default":{"__proto__":{"x":1},"safe":true}}}}',
+    ) as Record<string, unknown>;
+    const protoRes = sanitizeMcpInputSchemaForGemini(protoSchema);
+    expect(protoRes.ok).toBe(true);
+    if (protoRes.ok) {
+      expect(Object.hasOwn(protoRes.value, "__proto__")).toBe(false);
+      expect(Object.hasOwn(protoRes.value, "constructor")).toBe(false);
+      expect(Object.hasOwn(protoRes.value, "prototype")).toBe(false);
+      const pProps = protoRes.value.properties as Record<string, Record<string, unknown>>;
+      expect(Object.hasOwn(pProps, "__proto__")).toBe(false);
+      expect(Object.hasOwn(pProps.ok!.default as Record<string, unknown>, "__proto__")).toBe(false);
+      expect((pProps.ok!.default as Record<string, unknown>).safe).toBe(true);
+    }
+
+    // 5. Valid chained root $ref passes.
+    expect(
+      sanitizeMcpInputSchemaForGemini({
+        $ref: "#/$defs/Alias",
+        $defs: {
+          Alias: { $ref: "#/$defs/Args" },
+          Args: { type: "object", properties: { q: { type: "string" } } },
+        },
+      }).ok,
+    ).toBe(true);
+
+    // 6. Disjoint sibling type + anyOf/oneOf rejected.
+    const disjoint = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { x: { type: "string", anyOf: [{ type: "integer" }] } },
+    });
+    expect(disjoint.ok).toBe(false);
+    if (!disjoint.ok) expect(disjoint.failure.reason).toBe("invalid_schema_node");
+
+    // 7. Root rejections.
+    for (const badRoot of [
+      { type: ["object", "null"] },
+      { type: "array", items: { type: "string" } },
+      { oneOf: [{ type: "object" }] },
+      { $ref: "#/$defs/notObj", $defs: { notObj: { type: "string" } } },
+    ]) {
+      const r = sanitizeMcpInputSchemaForGemini(badRoot);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.failure.reason).toBe("unsupported_root_schema");
+    }
+
+    // 8. Unreferenced bad/circular $ref inside $defs is rejected.
+    const unrefExt = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      $defs: { unused: { $ref: "https://evil.example/x.json" } },
+      properties: { a: { type: "string" } },
+    });
+    expect(unrefExt.ok).toBe(false);
+    if (!unrefExt.ok) expect(unrefExt.failure.reason).toBe("external_ref_unsupported");
+
+    const unrefCycle = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      $defs: {
+        a: { type: "object", properties: { b: { $ref: "#/$defs/b" } } },
+        b: { type: "object", properties: { a: { $ref: "#/$defs/a" } } },
+      },
+      properties: { x: { type: "string" } },
+    });
+    expect(unrefCycle.ok).toBe(false);
+    if (!unrefCycle.ok) expect(unrefCycle.failure.reason).toBe("circular_ref");
+
+    // 9. $ref targeting prototype key is rejected.
+    const protoRef = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { x: { $ref: "#/$defs/__proto__" } },
+    });
+    expect(protoRef.ok).toBe(false);
+    if (!protoRef.ok) expect(protoRef.failure.reason).toBe("external_ref_unsupported");
+
+    // 10. Node cap and serialized byte cap enforce schema_too_large.
+    const manyProps: Record<string, unknown> = {};
+    for (let i = 0; i < MAX_SCHEMA_NODES; i++) {
+      manyProps[`p${i}`] = { type: "string" };
+    }
+    const tooManyNodes = sanitizeMcpInputSchemaForGemini({ type: "object", properties: manyProps });
+    expect(tooManyNodes.ok).toBe(false);
+    if (!tooManyNodes.ok) expect(tooManyNodes.failure.reason).toBe("schema_too_large");
+
+    const hugeEnum = Array.from({ length: 120 }, (_, i) => `val_${i}_${"a".repeat(Math.ceil(MAX_SCHEMA_BYTES / 100))}`);
+    const tooManyBytes = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { k: { type: "string", enum: hugeEnum } },
+    });
+    expect(tooManyBytes.ok).toBe(false);
+    if (!tooManyBytes.ok) expect(tooManyBytes.failure.reason).toBe("schema_too_large");
   });
 
   it("validates nested arguments strictly against the original MCP schema", () => {
@@ -417,33 +717,37 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         type: "object",
         properties: { s: { type: "string", pattern } },
       };
-      expect(convertMcpInputSchemaToGemini(schemaWithPattern).ok).toBe(true);
+      expect(sanitizeMcpInputSchemaForGemini(schemaWithPattern).ok).toBe(true);
       expect(validateMcpArguments(schemaWithPattern, { s: "anything" }).ok).toBe(true);
     }
-    // Unsupported 2020-12 keywords and $ref siblings are rejected cleanly.
-    for (const keyword of [
-      "prefixItems",
-      "dependentRequired",
-      "unevaluatedProperties",
-      "unevaluatedItems",
-      "contains",
-      "propertyNames",
-    ]) {
-      const res = convertMcpInputSchemaToGemini({
+    // JSON Schema 2020-12 keywords are accepted by parametersJsonSchema sanitization.
+    expect(
+      sanitizeMcpInputSchemaForGemini({
         type: "object",
-        properties: { x: { type: "array", items: { type: "string" }, [keyword]: true } },
-      });
-      expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.failure.reason).toBe("unsupported_combinator");
-    }
+        properties: {
+          x: {
+            type: "array",
+            prefixItems: [{ type: "string" }],
+            items: { type: "string" },
+            contains: { type: "string" },
+            unevaluatedItems: false,
+          },
+          obj: {
+            type: "object",
+            dependentRequired: { a: ["b"] },
+            unevaluatedProperties: false,
+            propertyNames: { minLength: 1 },
+          },
+        },
+      }).ok,
+    ).toBe(true);
+    // 2020-12 $ref validation siblings are allowed by sanitization (co-evaluation lands in WKR-091).
     const refSiblingSchema = {
       type: "object",
       $defs: { count: { type: "integer" } },
       properties: { n: { $ref: "#/$defs/count", minimum: 1 } },
     };
-    const refSiblingConv = convertMcpInputSchemaToGemini(refSiblingSchema);
-    expect(refSiblingConv.ok).toBe(false);
-    if (!refSiblingConv.ok) expect(refSiblingConv.failure.reason).toBe("unsupported_combinator");
+    expect(sanitizeMcpInputSchemaForGemini(refSiblingSchema).ok).toBe(true);
     expect(validateMcpArguments(refSiblingSchema, { n: 5 }).ok).toBe(false);
     // Annotation siblings like readOnly/deprecated alongside $ref (used by Google Tasks MCP) are accepted.
     const refAnnotationSchema = {
@@ -454,19 +758,34 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         legacy: { $ref: "#/$defs/attachment", deprecated: true },
       },
     };
-    expect(convertMcpInputSchemaToGemini(refAnnotationSchema).ok).toBe(true);
+    expect(sanitizeMcpInputSchemaForGemini(refAnnotationSchema).ok).toBe(true);
     expect(validateMcpArguments(refAnnotationSchema, { source: { url: "https://example.com" } }).ok).toBe(true);
-    // Nullable enum alignment across conversion and validation.
-    for (const enumSchema of [
-      { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b", null] } } },
-      { type: "object", properties: { v: { type: "string", nullable: true, enum: ["a", "b"] } } },
-      { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b"] } } },
-    ]) {
-      const converted = convertMcpInputSchemaToGemini(enumSchema);
-      expect(converted.ok).toBe(true);
-      if (converted.ok) {
-        expect(converted.value.properties?.v?.nullable).toBe(true);
-        expect(converted.value.properties?.v?.enum).toEqual(["a", "b"]);
+    // Nullable enum alignment across sanitization and validation.
+    const nullableEnumCases: Array<{
+      schema: Record<string, unknown>;
+      expectedEnum: unknown[];
+    }> = [
+      {
+        schema: { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b", null] } } },
+        expectedEnum: ["a", "b", null],
+      },
+      {
+        schema: { type: "object", properties: { v: { type: "string", nullable: true, enum: ["a", "b"] } } },
+        expectedEnum: ["a", "b", null],
+      },
+      {
+        schema: { type: "object", properties: { v: { type: ["string", "null"], enum: ["a", "b"] } } },
+        expectedEnum: ["a", "b"],
+      },
+    ];
+    for (const { schema: enumSchema, expectedEnum } of nullableEnumCases) {
+      const sanitized = sanitizeMcpInputSchemaForGemini(enumSchema);
+      expect(sanitized.ok).toBe(true);
+      if (sanitized.ok) {
+        const vSchema = (sanitized.value.properties as Record<string, Record<string, unknown>>).v!;
+        expect(vSchema.type).toEqual(["string", "null"]);
+        expect(vSchema.nullable).toBeUndefined();
+        expect(vSchema.enum).toEqual(expectedEnum);
       }
       expect(validateMcpArguments(enumSchema, { v: "a" }).ok).toBe(true);
       expect(validateMcpArguments(enumSchema, { v: null }).ok).toBe(true);

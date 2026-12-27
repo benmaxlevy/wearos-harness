@@ -1,5 +1,5 @@
 import { sha256Hex } from "../auth";
-import type { GeminiFunctionDeclaration, GeminiSchema } from "../types/gemini";
+import type { GeminiJsonSchema, GeminiJsonSchemaFunctionDeclaration } from "../types/gemini";
 import type {
   DynamicMcpPromptSummary,
   DynamicMcpToolBinding,
@@ -15,7 +15,9 @@ import { canonicalizeValue, isReadOnlyHint } from "./helpers";
 export { isReadOnlyHint };
 
 export const MAX_DYNAMIC_TOOLS = 48;
-export const MAX_SCHEMA_DEPTH = 6;
+export const MAX_SCHEMA_DEPTH = 8;
+export const MAX_SCHEMA_BYTES = 32_768;
+export const MAX_SCHEMA_NODES = 256;
 export const MAX_DESCRIPTION_CHARS = 512;
 export const MAX_TOOL_RESULT_CHARS = 8_000;
 export const MAX_APPROVAL_PREVIEW_CHARS = 400;
@@ -27,25 +29,67 @@ const MAX_PREVIEW_KEYS = 20;
 const MAX_PREVIEW_ARRAY_ITEMS = 10;
 const MAX_PREVIEW_STRING_CHARS = 120;
 
-const UNSUPPORTED_COMBINATORS = [
-  "oneOf",
-  "anyOf",
-  "allOf",
+const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable", "readOnly", "deprecated"]);
+
+const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const STRIPPED_META_KEYWORDS = new Set([
+  "$schema",
+  "$id",
+  "$anchor",
+  "$dynamicAnchor",
+  "$dynamicRef",
+  "$vocabulary",
+  "$comment",
+]);
+
+const VALID_JSON_SCHEMA_TYPES = new Set([
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "null",
+  "object",
+  "array",
+]);
+
+const SUBSCHEMA_MAP_KEYWORDS = new Set([
+  "properties",
+  "patternProperties",
+  "dependentSchemas",
+  "$defs",
+  "definitions",
+]);
+
+const SUBSCHEMA_VALUE_KEYWORDS = new Set([
+  "items",
+  "additionalProperties",
+  "propertyNames",
+  "contains",
   "not",
   "if",
   "then",
   "else",
-  "patternProperties",
-  "dependentSchemas",
-  "prefixItems",
-  "dependentRequired",
   "unevaluatedProperties",
   "unevaluatedItems",
-  "contains",
-  "propertyNames",
-] as const;
+]);
 
-const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable", "readOnly", "deprecated"]);
+const SUBSCHEMA_ARRAY_KEYWORDS = new Set([
+  "prefixItems",
+  "allOf",
+  "anyOf",
+  "oneOf",
+]);
+
+const WRAPPER_ANNOTATION_KEYS = new Set([
+  "description",
+  "title",
+  "default",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "examples",
+]);
 
 const SENSITIVE_KEY_PATTERN =
   /(^|_)(token|secret|password|passwd|pwd|api_?key|access_?key|private_?key|client_?secret|authorization|auth_?header|auth_?token|cookie|set_?cookie|credential|credentials|bearer|ssn|cvv|card_?number)(_|$)/i;
@@ -115,6 +159,10 @@ export async function buildGeminiFunctionName(
   throw new Error("Unable to generate a collision-free Gemini function name");
 }
 
+function escapeJsonPointer(token: string): string {
+  return token.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
 function unescapeJsonPointer(token: string): string {
   return token.replace(/~1/g, "/").replace(/~0/g, "~");
 }
@@ -148,6 +196,16 @@ function resolveLocalRef(
       },
     };
   }
+  if (segments.some((seg) => PROTO_POLLUTION_KEYS.has(seg))) {
+    return {
+      ok: false,
+      failure: {
+        reason: "external_ref_unsupported",
+        message: `Unsupported $ref "${ref}"`,
+        path,
+      },
+    };
+  }
   let current: unknown = rootSchema;
   for (const seg of segments) {
     if (!isPlainObject(current) || !Object.hasOwn(current, seg)) {
@@ -175,61 +233,326 @@ function resolveLocalRef(
   return { ok: true, value: current };
 }
 
-function parseSchemaType(
-  node: Record<string, unknown>,
+type SanitizeState = {
+  rootSchema: Record<string, unknown>;
+  nodeCount: number;
+  verifiedRefs: Set<string>;
+};
+
+function consumeNode(state: SanitizeState, path: string): SchemaFailure | undefined {
+  state.nodeCount++;
+  if (state.nodeCount > MAX_SCHEMA_NODES) {
+    return {
+      reason: "schema_too_large",
+      message: `Schema node count exceeds maximum (${MAX_SCHEMA_NODES})`,
+      path,
+    };
+  }
+  return undefined;
+}
+
+function cloneJsonValueSafe(
+  value: unknown,
   path: string,
-): SchemaResult<{ baseType: string | undefined; nullable: boolean }> {
-  const rawType = node.type;
-  let nullable = node.nullable === true;
-  if (rawType === undefined) {
-    if (isPlainObject(node.properties)) return { ok: true, value: { baseType: "object", nullable } };
-    if (isPlainObject(node.items)) return { ok: true, value: { baseType: "array", nullable } };
-    return { ok: true, value: { baseType: undefined, nullable } };
+  depth: number,
+  state: SanitizeState,
+): SchemaResult<unknown> {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return { ok: true, value };
   }
-  if (typeof rawType === "string") {
-    if (rawType === "null") {
-      return {
-        ok: false,
-        failure: { reason: "unsupported_type", message: 'Standalone "null" type is not supported', path },
-      };
-    }
-    return { ok: true, value: { baseType: rawType, nullable } };
-  }
-  if (Array.isArray(rawType)) {
-    const strings = rawType.filter((item): item is string => typeof item === "string");
-    if (strings.length !== rawType.length || strings.length === 0) {
-      return {
-        ok: false,
-        failure: { reason: "unsupported_type_union", message: "Invalid schema type array", path },
-      };
-    }
-    const nonNull = Array.from(new Set(strings.filter((item) => item !== "null")));
-    if (strings.includes("null")) nullable = true;
-    if (nonNull.length !== 1) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
       return {
         ok: false,
         failure: {
-          reason: "unsupported_type_union",
-          message: `Multi-type union ${JSON.stringify(rawType)} cannot be represented in Gemini`,
+          reason: "invalid_schema_node",
+          message: "Schema contains non-finite number",
           path,
         },
       };
     }
-    return { ok: true, value: { baseType: nonNull[0], nullable } };
+    return { ok: true, value };
+  }
+  if (depth > MAX_SCHEMA_DEPTH + 4) {
+    return {
+      ok: false,
+      failure: {
+        reason: "max_depth_exceeded",
+        message: "Schema value nesting depth exceeds maximum",
+        path,
+      },
+    };
+  }
+  const nodeErr = consumeNode(state, path);
+  if (nodeErr) return { ok: false, failure: nodeErr };
+
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const cloned = cloneJsonValueSafe(value[i], `${path}[${i}]`, depth + 1, state);
+      if (!cloned.ok) return cloned;
+      out.push(cloned.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (PROTO_POLLUTION_KEYS.has(key)) continue;
+      const entry = value[key];
+      if (entry === undefined) continue;
+      const cloned = cloneJsonValueSafe(entry, `${path}.${key}`, depth + 1, state);
+      if (!cloned.ok) return cloned;
+      out[key] = cloned.value;
+    }
+    return { ok: true, value: out };
   }
   return {
     ok: false,
-    failure: { reason: "invalid_schema_node", message: "Schema type must be a string or array", path },
+    failure: {
+      reason: "invalid_schema_node",
+      message: "Schema contains non-JSON value",
+      path,
+    },
   };
 }
 
-function convertSchemaNode(
+function checkRefNodeAcyclic(
+  state: SanitizeState,
+  node: unknown,
+  path: string,
+  visiting: Set<string>,
+): SchemaResult<void> {
+  if (!isPlainObject(node)) return { ok: true, value: undefined };
+  if (typeof node.$ref === "string") {
+    const refRes = checkRefAcyclic(state, node.$ref, path, visiting);
+    if (!refRes.ok) return refRes;
+  }
+  for (const key of Object.keys(node)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) continue;
+    const val = node[key];
+    if (SUBSCHEMA_MAP_KEYWORDS.has(key) && isPlainObject(val)) {
+      for (const mapKey of Object.keys(val)) {
+        if (PROTO_POLLUTION_KEYS.has(mapKey)) continue;
+        const childRes = checkRefNodeAcyclic(state, val[mapKey], `${path}.${key}.${mapKey}`, visiting);
+        if (!childRes.ok) return childRes;
+      }
+    } else if (key === "items") {
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          const childRes = checkRefNodeAcyclic(state, val[i], `${path}.items[${i}]`, visiting);
+          if (!childRes.ok) return childRes;
+        }
+      } else {
+        const childRes = checkRefNodeAcyclic(state, val, `${path}.items`, visiting);
+        if (!childRes.ok) return childRes;
+      }
+    } else if (SUBSCHEMA_VALUE_KEYWORDS.has(key)) {
+      const childRes = checkRefNodeAcyclic(state, val, `${path}.${key}`, visiting);
+      if (!childRes.ok) return childRes;
+    } else if (SUBSCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        const childRes = checkRefNodeAcyclic(state, val[i], `${path}.${key}[${i}]`, visiting);
+        if (!childRes.ok) return childRes;
+      }
+    } else if (key === "dependencies" && isPlainObject(val)) {
+      for (const depKey of Object.keys(val)) {
+        if (PROTO_POLLUTION_KEYS.has(depKey)) continue;
+        if (isPlainObject(val[depKey])) {
+          const childRes = checkRefNodeAcyclic(state, val[depKey], `${path}.dependencies.${depKey}`, visiting);
+          if (!childRes.ok) return childRes;
+        }
+      }
+    }
+  }
+  return { ok: true, value: undefined };
+}
+
+function checkRefAcyclic(
+  state: SanitizeState,
+  ref: string,
+  path: string,
+  visiting: Set<string>,
+): SchemaResult<void> {
+  if (visiting.has(ref)) {
+    return {
+      ok: false,
+      failure: {
+        reason: "circular_ref",
+        message: `Circular $ref "${ref}" is not supported`,
+        path,
+      },
+    };
+  }
+  if (state.verifiedRefs.has(ref)) {
+    return { ok: true, value: undefined };
+  }
+  const resolved = resolveLocalRef(state.rootSchema, ref, path);
+  if (!resolved.ok) return resolved;
+  visiting.add(ref);
+  try {
+    const bodyRes = checkRefNodeAcyclic(state, resolved.value, path, visiting);
+    if (!bodyRes.ok) return bodyRes;
+  } finally {
+    visiting.delete(ref);
+  }
+  state.verifiedRefs.add(ref);
+  return { ok: true, value: undefined };
+}
+
+function verifyRootRefResolvesToObject(
   rootSchema: Record<string, unknown>,
+  initialRef: string,
+): SchemaResult<void> {
+  const seen = new Set<string>();
+  let currentRef: string | undefined = initialRef;
+  while (currentRef !== undefined) {
+    if (seen.has(currentRef)) {
+      return {
+        ok: false,
+        failure: {
+          reason: "circular_ref",
+          message: `Circular $ref "${currentRef}" is not supported`,
+          path: "$",
+        },
+      };
+    }
+    seen.add(currentRef);
+    const resolved = resolveLocalRef(rootSchema, currentRef, "$");
+    if (!resolved.ok) return resolved;
+    const target = resolved.value;
+    if (target.type !== undefined) {
+      if (target.type !== "object") {
+        return {
+          ok: false,
+          failure: {
+            reason: "unsupported_root_schema",
+            message: `Root $ref "${initialRef}" must resolve to type "object"`,
+            path: "$",
+          },
+        };
+      }
+      return { ok: true, value: undefined };
+    }
+    if (isPlainObject(target.properties)) {
+      return { ok: true, value: undefined };
+    }
+    if (typeof target.$ref === "string") {
+      currentRef = target.$ref;
+      continue;
+    }
+    return {
+      ok: false,
+      failure: {
+        reason: "unsupported_root_schema",
+        message: `Root $ref "${initialRef}" must resolve to type "object"`,
+        path: "$",
+      },
+    };
+  }
+  return { ok: true, value: undefined };
+}
+
+function schemaAllowsNull(
+  rootSchema: Record<string, unknown>,
+  node: unknown,
+  seenRefs: Set<string>,
+): boolean {
+  if (node === true) return true;
+  if (node === false || !isPlainObject(node)) return false;
+  if (node.type === "null") return true;
+  if (Array.isArray(node.type) && node.type.includes("null")) return true;
+  if (node.const === null) return true;
+  if (Array.isArray(node.enum) && node.enum.includes(null)) return true;
+  if (Array.isArray(node.anyOf) && node.anyOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs))) {
+    return true;
+  }
+  if (Array.isArray(node.oneOf) && node.oneOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs))) {
+    return true;
+  }
+  if (typeof node.$ref === "string" && !seenRefs.has(node.$ref)) {
+    const resolved = resolveLocalRef(rootSchema, node.$ref, "$");
+    if (resolved.ok) {
+      seenRefs.add(node.$ref);
+      const allows = schemaAllowsNull(rootSchema, resolved.value, seenRefs);
+      seenRefs.delete(node.$ref);
+      return allows;
+    }
+  }
+  return false;
+}
+
+function getExplicitTypeSet(node: Record<string, unknown>): Set<string> | undefined {
+  if (typeof node.type === "string") return new Set([node.type]);
+  if (Array.isArray(node.type) && node.type.every((t) => typeof t === "string")) {
+    return new Set(node.type);
+  }
+  return undefined;
+}
+
+function jsonTypesOverlap(parentTypes: Set<string>, branchTypes: Set<string>): boolean {
+  for (const bt of branchTypes) {
+    if (parentTypes.has(bt)) return true;
+    if (bt === "integer" && parentTypes.has("number")) return true;
+    if (bt === "number" && parentTypes.has("integer")) return true;
+  }
+  return false;
+}
+
+function normalizeSiblingTypeWithCombinator(
+  out: Record<string, unknown>,
+  keyword: "anyOf" | "oneOf",
+  path: string,
+): SchemaFailure | undefined {
+  const branches = out[keyword];
+  if (!Array.isArray(branches) || branches.length === 0) return undefined;
+  const parentTypes = getExplicitTypeSet(out);
+  if (!parentTypes) return undefined;
+
+  let allBranchesTyped = true;
+  const branchTypeUnion = new Set<string>();
+  for (const branch of branches) {
+    if (!isPlainObject(branch)) {
+      allBranchesTyped = false;
+      continue;
+    }
+    const branchTypes = getExplicitTypeSet(branch);
+    if (!branchTypes) {
+      allBranchesTyped = false;
+      continue;
+    }
+    if (!jsonTypesOverlap(parentTypes, branchTypes)) {
+      return {
+        reason: "invalid_schema_node",
+        message: `Sibling type ${JSON.stringify(out.type)} conflicts with ${keyword} branch type ${JSON.stringify(branch.type)}`,
+        path,
+      };
+    }
+    for (const t of branchTypes) branchTypeUnion.add(t);
+  }
+
+  // Drop redundant sibling `type` when it exactly matches the union of all branch types
+  // so Gemini does not reject redundant `type` + `anyOf`/`oneOf` combinations.
+  if (
+    allBranchesTyped &&
+    parentTypes.size === branchTypeUnion.size &&
+    Array.from(parentTypes).every((t) => branchTypeUnion.has(t))
+  ) {
+    delete out.type;
+  }
+  return undefined;
+}
+
+function sanitizeSchemaNode(
+  state: SanitizeState,
   rawNode: unknown,
   path: string,
   depth: number,
-  activeRefs: Set<string>,
-): SchemaResult<GeminiSchema> {
+  pointerPrefix?: string,
+): SchemaResult<unknown> {
+  if (typeof rawNode === "boolean") {
+    return { ok: true, value: rawNode };
+  }
   if (depth > MAX_SCHEMA_DEPTH) {
     return {
       ok: false,
@@ -243,265 +566,312 @@ function convertSchemaNode(
   if (!isPlainObject(rawNode)) {
     return {
       ok: false,
-      failure: { reason: "invalid_schema_node", message: "Schema node must be an object", path },
+      failure: {
+        reason: "invalid_schema_node",
+        message: "Schema node must be an object or boolean",
+        path,
+      },
     };
   }
+  const nodeErr = consumeNode(state, path);
+  if (nodeErr) return { ok: false, failure: nodeErr };
 
-  let node = rawNode;
-  let pushedRef: string | undefined;
-  if (typeof node.$ref === "string") {
-    const ref = node.$ref;
-    const unsupportedSibling = Object.keys(node).find((key) => !ALLOWED_REF_SIBLINGS.has(key));
-    if (unsupportedSibling) {
+  const out: Record<string, unknown> = {};
+  const wasNullable = rawNode.nullable === true;
+
+  // Validate $ref first (2020-12 validation siblings are intentionally allowed and co-evaluated in WKR-091).
+  if (rawNode.$ref !== undefined) {
+    if (typeof rawNode.$ref !== "string") {
       return {
         ok: false,
-        failure: {
-          reason: "unsupported_combinator",
-          message: `Unsupported sibling keyword "${unsupportedSibling}" alongside $ref "${ref}"`,
-          path,
-        },
+        failure: { reason: "invalid_schema_node", message: "$ref must be a string", path },
       };
     }
-    if (activeRefs.has(ref)) {
-      return {
-        ok: false,
-        failure: { reason: "circular_ref", message: `Circular $ref "${ref}" is not supported`, path },
-      };
-    }
-    const resolved = resolveLocalRef(rootSchema, ref, path);
-    if (!resolved.ok) return resolved;
-    activeRefs.add(ref);
-    pushedRef = ref;
-    const siblingDescription = typeof node.description === "string" ? node.description : undefined;
-    const siblingNullable = node.nullable === true;
-    node = siblingDescription || siblingNullable
-      ? {
-          ...resolved.value,
-          ...(siblingDescription ? { description: siblingDescription } : {}),
-          ...(siblingNullable ? { nullable: true } : {}),
-        }
-      : resolved.value;
+    const visiting = pointerPrefix ? new Set<string>([pointerPrefix]) : new Set<string>();
+    const refCheck = checkRefAcyclic(state, rawNode.$ref, path, visiting);
+    if (!refCheck.ok) return refCheck;
+    out.$ref = rawNode.$ref;
   }
 
-  try {
-    for (const combinator of UNSUPPORTED_COMBINATORS) {
-      if (node[combinator] !== undefined) {
+  for (const key of Object.keys(rawNode)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) continue;
+    if (STRIPPED_META_KEYWORDS.has(key)) continue;
+    if (key === "nullable" || key === "$ref") continue;
+
+    const val = rawNode[key];
+    if (val === undefined) continue;
+
+    if (key === "description" || key === "title") {
+      if (typeof val === "string") {
+        out[key] = sanitizeInlineText(val, MAX_DESCRIPTION_CHARS);
+      } else {
         return {
           ok: false,
-          failure: {
-            reason: "unsupported_combinator",
-            message: `JSON Schema keyword "${combinator}" is not supported in Gemini declarations`,
-            path,
-          },
+          failure: { reason: "invalid_schema_node", message: `Schema ${key} must be a string`, path: `${path}.${key}` },
         };
       }
+      continue;
     }
 
-    const parsedType = parseSchemaType(node, path);
-    if (!parsedType.ok) return parsedType;
-    const { baseType, nullable } = parsedType.value;
-
-    const description =
-      typeof node.description === "string"
-        ? sanitizeInlineText(node.description, MAX_DESCRIPTION_CHARS)
-        : undefined;
-    const meta: Partial<GeminiSchema> = {
-      ...(description ? { description } : {}),
-      ...(nullable ? { nullable: true } : {}),
-    };
-
-    if (node.enum !== undefined) {
-      if (!Array.isArray(node.enum) || node.enum.length === 0) {
-        return {
-          ok: false,
-          failure: {
-            reason: "unsupported_enum",
-            message: "Only non-empty string enums are supported in Gemini declarations",
-            path,
-          },
-        };
-      }
-      if (baseType !== undefined && baseType !== "string") {
-        return {
-          ok: false,
-          failure: {
-            reason: "unsupported_enum",
-            message: `Enum on non-string type "${baseType}" is not supported in Gemini declarations`,
-            path,
-          },
-        };
-      }
-      const stringValues: string[] = [];
-      let enumNullable = nullable;
-      for (const item of node.enum) {
-        if (typeof item === "string") {
-          stringValues.push(item);
-        } else if (item === null && nullable) {
-          enumNullable = true;
-        } else {
+    if (key === "type") {
+      if (typeof val === "string") {
+        if (!VALID_JSON_SCHEMA_TYPES.has(val)) {
           return {
             ok: false,
-            failure: {
-              reason: "unsupported_enum",
-              message: "Only non-empty string enums (or nullable string enums) are supported in Gemini declarations",
-              path,
-            },
+            failure: { reason: "invalid_schema_node", message: `Invalid JSON Schema type "${val}"`, path },
           };
         }
-      }
-      if (stringValues.length === 0) {
+        out.type = val;
+      } else if (Array.isArray(val)) {
+        if (val.length === 0 || !val.every((t) => typeof t === "string" && VALID_JSON_SCHEMA_TYPES.has(t))) {
+          return {
+            ok: false,
+            failure: { reason: "invalid_schema_node", message: "Invalid schema type array", path },
+          };
+        }
+        out.type = Array.from(new Set(val));
+      } else {
         return {
           ok: false,
-          failure: {
-            reason: "unsupported_enum",
-            message: "Enum must contain at least one non-null string value",
-            path,
-          },
+          failure: { reason: "invalid_schema_node", message: "Schema type must be a string or array", path },
         };
       }
-      return {
-        ok: true,
-        value: {
-          type: "STRING",
-          enum: Array.from(new Set(stringValues)),
-          ...(description ? { description } : {}),
-          ...(enumNullable ? { nullable: true } : {}),
-        },
-      };
+      continue;
     }
 
-    switch (baseType) {
-      case "string":
-        return { ok: true, value: { type: "STRING", ...meta } };
-      case "number":
-        return { ok: true, value: { type: "NUMBER", ...meta } };
-      case "integer":
-        return { ok: true, value: { type: "INTEGER", ...meta } };
-      case "boolean":
-        return { ok: true, value: { type: "BOOLEAN", ...meta } };
-      case "array": {
-        if (Array.isArray(node.items)) {
-          return {
-            ok: false,
-            failure: {
-              reason: "unsupported_tuple_items",
-              message: "Tuple array schemas are not supported in Gemini declarations",
-              path: `${path}.items`,
-            },
-          };
-        }
-        if (!isPlainObject(node.items)) {
-          return {
-            ok: false,
-            failure: {
-              reason: "invalid_schema_node",
-              message: "Array schemas must define an object items schema",
-              path: `${path}.items`,
-            },
-          };
-        }
-        const itemsResult = convertSchemaNode(
-          rootSchema,
-          node.items,
-          `${path}[]`,
-          depth + 1,
-          activeRefs,
-        );
-        if (!itemsResult.ok) return itemsResult;
-        return { ok: true, value: { type: "ARRAY", items: itemsResult.value, ...meta } };
+    if (key === "required") {
+      if (!Array.isArray(val) || !val.every((item) => typeof item === "string")) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: "Object required list must be an array of strings", path: `${path}.required` },
+        };
       }
-      case "object": {
-        const rawProps = node.properties;
-        if (rawProps !== undefined && !isPlainObject(rawProps)) {
+      out.required = Array.from(new Set(val));
+      continue;
+    }
+
+    if (key === "dependentRequired") {
+      if (!isPlainObject(val)) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: "dependentRequired must be an object", path: `${path}.dependentRequired` },
+        };
+      }
+      const depOut: Record<string, string[]> = {};
+      for (const depKey of Object.keys(val)) {
+        if (PROTO_POLLUTION_KEYS.has(depKey)) continue;
+        const depList = val[depKey];
+        if (!Array.isArray(depList) || !depList.every((item) => typeof item === "string")) {
           return {
             ok: false,
-            failure: {
-              reason: "invalid_schema_node",
-              message: "Object properties must be an object map",
-              path: `${path}.properties`,
-            },
+            failure: { reason: "invalid_schema_node", message: `dependentRequired.${depKey} must be a string array`, path: `${path}.dependentRequired.${depKey}` },
           };
         }
-        const propEntries = rawProps ? Object.entries(rawProps) : [];
-        if (
-          propEntries.length === 0 &&
-          (node.additionalProperties === true || isPlainObject(node.additionalProperties))
-        ) {
-          return {
-            ok: false,
-            failure: {
-              reason: "unsupported_dynamic_object",
-              message: "Dynamic map objects without declared properties are not supported",
-              path,
-            },
-          };
-        }
-        const properties: Record<string, GeminiSchema> = {};
-        for (const [key, propSchema] of propEntries) {
-          const converted = convertSchemaNode(
-            rootSchema,
-            propSchema,
-            `${path}.${key}`,
-            depth + 1,
-            activeRefs,
-          );
-          if (!converted.ok) return converted;
-          properties[key] = converted.value;
-        }
-        const required: string[] = [];
-        if (node.required !== undefined) {
-          if (!Array.isArray(node.required) || !node.required.every((k) => typeof k === "string")) {
+        depOut[depKey] = Array.from(new Set(depList));
+      }
+      out.dependentRequired = depOut;
+      continue;
+    }
+
+    if (key === "dependencies") {
+      if (!isPlainObject(val)) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: "dependencies must be an object", path: `${path}.dependencies` },
+        };
+      }
+      const depOut: Record<string, unknown> = {};
+      for (const depKey of Object.keys(val)) {
+        if (PROTO_POLLUTION_KEYS.has(depKey)) continue;
+        const depVal = val[depKey];
+        if (Array.isArray(depVal)) {
+          if (!depVal.every((item) => typeof item === "string")) {
             return {
               ok: false,
-              failure: {
-                reason: "invalid_schema_node",
-                message: "Object required list must be an array of strings",
-                path: `${path}.required`,
-              },
+              failure: { reason: "invalid_schema_node", message: `dependencies.${depKey} must be a string array or schema`, path: `${path}.dependencies.${depKey}` },
             };
           }
-          for (const key of node.required) {
-            if (!Object.hasOwn(properties, key)) {
-              return {
-                ok: false,
-                failure: {
-                  reason: "invalid_required_property",
-                  message: `Required property "${key}" is not declared in properties`,
-                  path: `${path}.required`,
-                },
-              };
-            }
-            required.push(key);
+          depOut[depKey] = Array.from(new Set(depVal));
+        } else {
+          const sanitized = sanitizeSchemaNode(state, depVal, `${path}.dependencies.${depKey}`, depth + 1);
+          if (!sanitized.ok) return sanitized;
+          depOut[depKey] = sanitized.value;
+        }
+      }
+      out.dependencies = depOut;
+      continue;
+    }
+
+    if (key === "enum") {
+      if (!Array.isArray(val) || val.length === 0) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: "enum must be a non-empty array", path: `${path}.enum` },
+        };
+      }
+      const cloned = cloneJsonValueSafe(val, `${path}.enum`, depth + 1, state);
+      if (!cloned.ok) return cloned;
+      out.enum = cloned.value;
+      continue;
+    }
+
+    if (SUBSCHEMA_MAP_KEYWORDS.has(key)) {
+      if (!isPlainObject(val)) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: `${key} must be an object map`, path: `${path}.${key}` },
+        };
+      }
+      const isDefs = key === "$defs" || key === "definitions";
+      const mapOut: Record<string, unknown> = {};
+      for (const mapKey of Object.keys(val)) {
+        if (PROTO_POLLUTION_KEYS.has(mapKey)) continue;
+        const childPointer = isDefs
+          ? `${pointerPrefix ?? "#"}/${key}/${escapeJsonPointer(mapKey)}`
+          : undefined;
+        // For unreferenced $defs/definitions entries, verify internal acyclicity directly.
+        if (isDefs && childPointer && !state.verifiedRefs.has(childPointer)) {
+          const defCheck = checkRefNodeAcyclic(
+            state,
+            val[mapKey],
+            `${path}.${key}.${mapKey}`,
+            new Set([childPointer]),
+          );
+          if (!defCheck.ok) return defCheck;
+          state.verifiedRefs.add(childPointer);
+        }
+        const sanitized = sanitizeSchemaNode(
+          state,
+          val[mapKey],
+          `${path}.${key}.${mapKey}`,
+          depth + 1,
+          childPointer,
+        );
+        if (!sanitized.ok) return sanitized;
+        mapOut[mapKey] = sanitized.value;
+      }
+      out[key] = mapOut;
+      continue;
+    }
+
+    if (key === "items") {
+      if (Array.isArray(val)) {
+        const itemsOut: unknown[] = [];
+        for (let i = 0; i < val.length; i++) {
+          const sanitized = sanitizeSchemaNode(state, val[i], `${path}.items[${i}]`, depth + 1);
+          if (!sanitized.ok) return sanitized;
+          itemsOut.push(sanitized.value);
+        }
+        out.items = itemsOut;
+      } else {
+        const sanitized = sanitizeSchemaNode(state, val, `${path}.items`, depth + 1);
+        if (!sanitized.ok) return sanitized;
+        out.items = sanitized.value;
+      }
+      continue;
+    }
+
+    if (SUBSCHEMA_VALUE_KEYWORDS.has(key)) {
+      const sanitized = sanitizeSchemaNode(state, val, `${path}.${key}`, depth + 1);
+      if (!sanitized.ok) return sanitized;
+      out[key] = sanitized.value;
+      continue;
+    }
+
+    if (SUBSCHEMA_ARRAY_KEYWORDS.has(key)) {
+      if (!Array.isArray(val)) {
+        return {
+          ok: false,
+          failure: { reason: "invalid_schema_node", message: `${key} must be an array of schemas`, path: `${path}.${key}` },
+        };
+      }
+      const arrOut: unknown[] = [];
+      for (let i = 0; i < val.length; i++) {
+        const sanitized = sanitizeSchemaNode(state, val[i], `${path}.${key}[${i}]`, depth + 1);
+        if (!sanitized.ok) return sanitized;
+        arrOut.push(sanitized.value);
+      }
+      out[key] = arrOut;
+      continue;
+    }
+
+    const cloned = cloneJsonValueSafe(val, `${path}.${key}`, depth + 1, state);
+    if (!cloned.ok) return cloned;
+    out[key] = cloned.value;
+  }
+
+  // Normalize OpenAPI 3.0 `nullable: true` into standard JSON Schema 2020-12.
+  if (wasNullable) {
+    if (typeof out.type === "string") {
+      out.type = out.type === "null" ? "null" : [out.type, "null"];
+      if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+        out.enum = [...out.enum, null];
+      }
+    } else if (Array.isArray(out.type)) {
+      if (!out.type.includes("null")) {
+        out.type = [...out.type, "null"];
+      }
+      if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+        out.enum = [...out.enum, null];
+      }
+    } else if (Array.isArray(out.anyOf)) {
+      if (!out.anyOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set()))) {
+        out.anyOf = [...out.anyOf, { type: "null" }];
+      }
+    } else if (Array.isArray(out.oneOf)) {
+      if (!out.oneOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set()))) {
+        out.oneOf = [...out.oneOf, { type: "null" }];
+      }
+    } else if (typeof out.$ref === "string") {
+      if (!schemaAllowsNull(state.rootSchema, out, new Set())) {
+        const annotations: Record<string, unknown> = {};
+        const refBranch: Record<string, unknown> = {};
+        for (const k of Object.keys(out)) {
+          if (WRAPPER_ANNOTATION_KEYS.has(k)) {
+            annotations[k] = out[k];
+          } else {
+            refBranch[k] = out[k];
           }
         }
         return {
           ok: true,
           value: {
-            type: "OBJECT",
-            properties,
-            ...(required.length > 0 ? { required } : {}),
-            ...meta,
+            ...annotations,
+            anyOf: [refBranch, { type: "null" }],
           },
         };
       }
-      default:
-        return {
-          ok: false,
-          failure: {
-            reason: "unsupported_type",
-            message: `Schema type "${String(baseType)}" is not supported in Gemini declarations`,
-            path,
-          },
-        };
+    } else if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+      out.enum = [...out.enum, null];
     }
-  } finally {
-    if (pushedRef) activeRefs.delete(pushedRef);
   }
+
+  // Check conflicting / redundant sibling `type` alongside `anyOf` or `oneOf`.
+  if (out.anyOf !== undefined && out.type !== undefined) {
+    const err = normalizeSiblingTypeWithCombinator(out, "anyOf", path);
+    if (err) return { ok: false, failure: err };
+  }
+  if (out.oneOf !== undefined && out.type !== undefined) {
+    const err = normalizeSiblingTypeWithCombinator(out, "oneOf", path);
+    if (err) return { ok: false, failure: err };
+  }
+
+  return { ok: true, value: out };
 }
 
-export function convertMcpInputSchemaToGemini(
+/**
+ * Sanitizes a stored MCP JSON Schema for Gemini `v1beta` `parametersJsonSchema`
+ * without mutating the input schema. Enforces object-root requirements, local
+ * acyclic `$ref`s, depth/node/byte limits, prototype-key stripping, metadata
+ * stripping, text truncation, and OpenAPI `nullable: true` normalization.
+ *
+ * Policy: JSON Schema 2020-12 `$ref` validation siblings (e.g. `description`,
+ * `minimum` alongside `$ref`) are ALLOWED here and must be co-evaluated in
+ * `validateMcpArguments` (`WKR-091`).
+ */
+export function sanitizeMcpInputSchemaForGemini(
   inputSchema: Record<string, unknown>,
-): SchemaResult<GeminiSchema> {
+): SchemaResult<GeminiJsonSchema> {
   if (!isPlainObject(inputSchema)) {
     return {
       ok: false,
@@ -512,11 +882,13 @@ export function convertMcpInputSchemaToGemini(
       },
     };
   }
-  const hasObjectShape =
-    inputSchema.type === "object" ||
-    (inputSchema.type === undefined &&
-      (isPlainObject(inputSchema.properties) || Object.keys(inputSchema).length === 0));
-  if (!hasObjectShape && typeof inputSchema.$ref !== "string") {
+
+  const rootKeys = Object.keys(inputSchema);
+  if (rootKeys.length === 0) {
+    return { ok: true, value: { type: "object", properties: {} } };
+  }
+
+  if (inputSchema.type !== undefined && inputSchema.type !== "object") {
     return {
       ok: false,
       failure: {
@@ -526,21 +898,86 @@ export function convertMcpInputSchemaToGemini(
       },
     };
   }
-  const schemaToConvert =
-    Object.keys(inputSchema).length === 0 ? { type: "object", properties: {} } : inputSchema;
-  const converted = convertSchemaNode(schemaToConvert, schemaToConvert, "$", 0, new Set());
-  if (!converted.ok) return converted;
-  if (converted.value.type !== "OBJECT") {
+
+  const hasRootProperties = isPlainObject(inputSchema.properties);
+  const hasRootRef = typeof inputSchema.$ref === "string";
+
+  if (inputSchema.type === undefined) {
+    if (hasRootRef) {
+      const refRootCheck = verifyRootRefResolvesToObject(inputSchema, inputSchema.$ref as string);
+      if (!refRootCheck.ok) return refRootCheck;
+    } else if (!hasRootProperties) {
+      return {
+        ok: false,
+        failure: {
+          reason: "unsupported_root_schema",
+          message: 'Tool inputSchema root must have type "object"',
+          path: "$",
+        },
+      };
+    }
+  }
+
+  const state: SanitizeState = {
+    rootSchema: inputSchema,
+    nodeCount: 0,
+    verifiedRefs: new Set(),
+  };
+
+  const sanitized = sanitizeSchemaNode(state, inputSchema, "$", 0, "#");
+  if (!sanitized.ok) return sanitized;
+  if (!isPlainObject(sanitized.value)) {
     return {
       ok: false,
       failure: {
         reason: "unsupported_root_schema",
-        message: 'Tool inputSchema root must resolve to type "object"',
+        message: "Tool inputSchema root must be a JSON object",
         path: "$",
       },
     };
   }
-  return converted;
+
+  const result = sanitized.value;
+  if (result.type === undefined && hasRootProperties && !hasRootRef) {
+    result.type = "object";
+  }
+
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(result);
+  } catch {
+    return {
+      ok: false,
+      failure: {
+        reason: "invalid_schema_node",
+        message: "Sanitized schema could not be serialized as JSON",
+        path: "$",
+      },
+    };
+  }
+  if (serialized === undefined) {
+    return {
+      ok: false,
+      failure: {
+        reason: "invalid_schema_node",
+        message: "Sanitized schema could not be serialized as JSON",
+        path: "$",
+      },
+    };
+  }
+  const byteLength = new TextEncoder().encode(serialized).byteLength;
+  if (byteLength > MAX_SCHEMA_BYTES) {
+    return {
+      ok: false,
+      failure: {
+        reason: "schema_too_large",
+        message: `Schema serialized size (${byteLength} bytes) exceeds maximum (${MAX_SCHEMA_BYTES} bytes)`,
+        path: "$",
+      },
+    };
+  }
+
+  return { ok: true, value: result };
 }
 
 function wrapUntrustedToolDescription(tool: McpEnabledCatalogToolView): string {
@@ -558,7 +995,7 @@ export async function buildDynamicToolCatalog(
   tools: McpEnabledCatalogToolView[],
   maxTools = MAX_DYNAMIC_TOOLS,
 ): Promise<DynamicToolCatalog> {
-  const declarations: GeminiFunctionDeclaration[] = [];
+  const declarations: GeminiJsonSchemaFunctionDeclaration[] = [];
   const byFunctionName = new Map<string, DynamicMcpToolBinding>();
   const promptSummaries: DynamicMcpPromptSummary[] = [];
   const diagnostics: ToolSchemaDiagnostic[] = [];
@@ -578,15 +1015,15 @@ export async function buildDynamicToolCatalog(
       continue;
     }
 
-    const converted = convertMcpInputSchemaToGemini(tool.inputSchema);
-    if (!converted.ok) {
+    const sanitized = sanitizeMcpInputSchemaForGemini(tool.inputSchema);
+    if (!sanitized.ok) {
       diagnostics.push({
         connectionId: tool.connectionId,
         connectionName: tool.connectionName,
         toolName: tool.toolName,
-        reason: converted.failure.reason,
-        message: converted.failure.message,
-        path: converted.failure.path,
+        reason: sanitized.failure.reason,
+        message: sanitized.failure.message,
+        path: sanitized.failure.path,
       });
       continue;
     }
@@ -623,7 +1060,7 @@ export async function buildDynamicToolCatalog(
     declarations.push({
       name: functionName,
       description: wrapUntrustedToolDescription(tool),
-      parameters: converted.value,
+      parametersJsonSchema: sanitized.value,
     });
     promptSummaries.push({
       functionName,

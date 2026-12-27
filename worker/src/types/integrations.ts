@@ -5,7 +5,7 @@ import type {
 } from "@modelcontextprotocol/client";
 import type { OutboundPolicyError } from "../utils/outbound";
 import type { Env } from "./env";
-import type { GeminiFunctionDeclaration } from "./gemini";
+import type { GeminiJsonSchemaFunctionDeclaration } from "./gemini";
 import type {
   McpClientOptions,
   McpClientSession,
@@ -863,18 +863,11 @@ export type IntegrationConsentOutcomeView =
 export type ToolSchemaDiagnosticReason =
   | "catalog_limit_exceeded"
   | "unsupported_root_schema"
-  | "unsupported_combinator"
-  | "unsupported_type"
-  | "unsupported_type_union"
-  | "unsupported_enum"
-  | "unsupported_pattern"
-  | "unsupported_tuple_items"
-  | "unsupported_dynamic_object"
-  | "invalid_required_property"
   | "external_ref_unsupported"
   | "unresolved_ref"
   | "circular_ref"
   | "max_depth_exceeded"
+  | "schema_too_large"
   | "invalid_schema_node";
 
 export type ToolSchemaDiagnostic = {
@@ -916,7 +909,7 @@ export type DynamicMcpPromptSummary = {
 };
 
 export type DynamicToolCatalog = {
-  declarations: GeminiFunctionDeclaration[];
+  declarations: GeminiJsonSchemaFunctionDeclaration[];
   byFunctionName: Map<string, DynamicMcpToolBinding>;
   promptSummaries: DynamicMcpPromptSummary[];
   diagnostics: ToolSchemaDiagnostic[];
