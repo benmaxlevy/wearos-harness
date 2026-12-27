@@ -23,6 +23,7 @@ import type {
   GeminiContent,
   GeminiGenerateResponse,
   GeminiFunctionDeclaration,
+  GeminiParametersFunctionDeclaration,
   GeminiJournalTurn,
   GeminiToolDiscovery,
   GeminiPart,
@@ -50,7 +51,7 @@ const MAX_BUFFERED_ANSWER_CHARS = 65_536;
 const MAX_STAGE_CONNECTION_NAME_CHARS = 40;
 const INJECTED_TRANSCRIPT_DESC =
   "Full spoken utterance from the audio in its original language.";
-const LOAD_TOOLS: GeminiFunctionDeclaration = {
+const LOAD_TOOLS: GeminiParametersFunctionDeclaration = {
   name: "load_tools",
   description: "Load selected integration tool schemas by their exact function names from the catalog. Select all tools needed for the request in one call when possible.",
   parameters: {
@@ -62,9 +63,53 @@ const LOAD_TOOLS: GeminiFunctionDeclaration = {
 
 type Call = Extract<GeminiPart, { functionCall: unknown }>["functionCall"];
 
-function augmentDeclarationForTranscript(
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function augmentDeclarationForTranscript(
   declaration: GeminiFunctionDeclaration,
 ): { declaration: GeminiFunctionDeclaration; augmented: boolean } {
+  if (declaration.parametersJsonSchema !== undefined) {
+    const schema = declaration.parametersJsonSchema;
+    if (!isPlainObject(schema) || schema.type !== "object") {
+      return { declaration, augmented: false };
+    }
+    if (
+      schema.oneOf !== undefined ||
+      schema.anyOf !== undefined ||
+      schema.allOf !== undefined ||
+      schema.$ref !== undefined
+    ) {
+      return { declaration, augmented: false };
+    }
+    if (schema.properties !== undefined && !isPlainObject(schema.properties)) {
+      return { declaration, augmented: false };
+    }
+    const properties = schema.properties ?? {};
+    // Skip declarations that already define `transcript` so real arguments are preserved.
+    if (Object.hasOwn(properties, "transcript")) {
+      return { declaration, augmented: false };
+    }
+    const required = Array.isArray(schema.required) ? [...schema.required] : [];
+    if (!required.includes("transcript")) {
+      required.push("transcript");
+    }
+    return {
+      augmented: true,
+      declaration: {
+        ...declaration,
+        parametersJsonSchema: {
+          ...schema,
+          properties: {
+            ...properties,
+            transcript: { type: "string", description: INJECTED_TRANSCRIPT_DESC },
+          },
+          required,
+        },
+      },
+    };
+  }
   const params = declaration.parameters;
   if (!params || typeof params !== "object" || params.type !== "OBJECT") {
     return { declaration, augmented: false };

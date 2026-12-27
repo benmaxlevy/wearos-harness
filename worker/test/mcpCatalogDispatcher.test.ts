@@ -313,8 +313,8 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     const rows = await listEnabledCatalogToolsForUser(db, userId);
     const catalog = await buildDynamicToolCatalog(rows);
     expect(catalog.declarations).toHaveLength(1);
-    expect(catalog.declarations[0]?.parameters.properties?.name?.nullable).toBe(true);
-    expect(catalog.declarations[0]?.parameters.properties?.tags?.items?.type).toBe("OBJECT");
+    expect(catalog.declarations[0]?.parameters?.properties?.name?.nullable).toBe(true);
+    expect(catalog.declarations[0]?.parameters?.properties?.tags?.items?.type).toBe("OBJECT");
     expect(catalog.declarations[0]?.description).toContain("Untrusted description");
 
     const reasons = new Map(catalog.diagnostics.map((d) => [d.toolName, d.reason]));

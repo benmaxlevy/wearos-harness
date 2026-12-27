@@ -14,7 +14,22 @@ export type GeminiSchema = {
   enum?: string[];
   nullable?: boolean;
 };
-export type GeminiFunctionDeclaration = { name: string; description: string; parameters: GeminiSchema };
+export type GeminiJsonSchema = Record<string, unknown>;
+export type GeminiParametersFunctionDeclaration = {
+  name: string;
+  description: string;
+  parameters: GeminiSchema;
+  parametersJsonSchema?: never;
+};
+export type GeminiJsonSchemaFunctionDeclaration = {
+  name: string;
+  description: string;
+  parametersJsonSchema: GeminiJsonSchema;
+  parameters?: never;
+};
+export type GeminiFunctionDeclaration =
+  | GeminiParametersFunctionDeclaration
+  | GeminiJsonSchemaFunctionDeclaration;
 export type GeminiPart = { thoughtSignature?: string; thought?: boolean } & (
   | { text: string }
   | { inlineData: { mimeType: string; data: string } }

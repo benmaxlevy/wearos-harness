@@ -602,10 +602,13 @@ it("streams audio capture end-to-end with early transcript before paused tool co
   const loadToolsTurn0 = turn0Decls.find((d) => d.name === "load_tools");
   expect(loadToolsTurn0?.parameters?.properties).toHaveProperty("transcript");
   expect(loadToolsTurn0?.parameters?.required).toContain("transcript");
-  const turn1Decls = ((geminiBodies[1]?.tools as Array<{ functionDeclarations?: Array<{ name: string; parameters?: { properties?: Record<string, unknown> } }> }>) ?? [])
+  const turn1Decls = ((geminiBodies[1]?.tools as Array<{ functionDeclarations?: Array<{ name: string; parameters?: { properties?: Record<string, unknown> }; parametersJsonSchema?: { properties?: Record<string, unknown> } }> }>) ?? [])
     .flatMap((t) => t.functionDeclarations ?? []);
   for (const decl of turn1Decls) {
     expect(decl.parameters?.properties).not.toHaveProperty("transcript");
+    if (decl.parametersJsonSchema) {
+      expect(decl.parametersJsonSchema.properties).not.toHaveProperty("transcript");
+    }
   }
 
   // No injected transcript leaked into stored journal, MCP invocations, or outbound MCP requests.

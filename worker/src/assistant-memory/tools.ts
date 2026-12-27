@@ -1,4 +1,4 @@
-import type { GeminiFunctionDeclaration } from '../types/gemini';
+import type { GeminiParametersFunctionDeclaration } from '../types/gemini';
 import { admitCaptureWork, primaryD1 } from '../db';
 import { CaptureStoppedError } from '../utils/http';
 import type { Env } from '../types/env';
@@ -9,7 +9,7 @@ import { createAssistantMemory, updateAssistantMemory, deleteAssistantMemory, ge
 import { normalizeMemoryText, tokenizeMemoryText } from './importRules';
 
 const text = { type: 'STRING' };
-export const ASSISTANT_MEMORY_TOOLS: GeminiFunctionDeclaration[] = [
+export const ASSISTANT_MEMORY_TOOLS: GeminiParametersFunctionDeclaration[] = [
   { name: 'remember', description: 'Save a durable personal fact only when the user explicitly asks to remember or save it, or correct an existing memory after calling recall to obtain memory_id and version. Do not call this for passing or incidental facts, and never delay answering or web search to save them. Never save passwords, secrets, or credentials. Set core=true only for explicit, broadly applicable profile facts or preferences. Set distinct only when the current utterance establishes a separate fact despite similar memories.', parameters: { type: 'OBJECT', properties: { content: text, core: { type: 'BOOLEAN' }, distinct: { type: 'BOOLEAN' }, memory_id: text, version: { type: 'INTEGER' } }, required: ['content'] } },
   { name: 'recall', description: 'Search personal memories for relevant context.', parameters: { type: 'OBJECT', properties: { query: text }, required: ['query'] } },
   { name: 'forget', description: 'Permanently delete an identified personal memory.', parameters: { type: 'OBJECT', properties: { memory_id: text, version: { type: 'INTEGER' } }, required: ['memory_id', 'version'] } },

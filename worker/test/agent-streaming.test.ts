@@ -6,9 +6,13 @@ import { listEnabledCatalogToolsForUser, setToolPermission } from "../src/integr
 import { buildDynamicToolCatalog } from "../src/integrations/schema";
 import type { CaptureAgentJournal, CaptureStreamEvent } from "../src/types/capture";
 import type { Env } from "../src/types/env";
-import type { GeminiFunctionDeclaration, GeminiJournalTurn } from "../src/types/gemini";
+import type {
+  GeminiFunctionDeclaration,
+  GeminiJournalTurn,
+  GeminiSchema,
+} from "../src/types/gemini";
 import { UpstreamError } from "../src/utils/http";
-import { runCaptureAgent } from "../src/agent";
+import { augmentDeclarationForTranscript, runCaptureAgent } from "../src/agent";
 import { createMockD1 } from "./helpers/mockD1";
 import { ensureTestUser, seedGoogleMcpConnection, TEST_INTEGRATION_KEY } from "./helpers/mockGoogleConnections";
 
@@ -176,6 +180,13 @@ function getDeclaredTools(body: Record<string, unknown>): GeminiFunctionDeclarat
   return tools?.flatMap((t) => t.functionDeclarations ?? []) ?? [];
 }
 
+function getParameters(decl: GeminiFunctionDeclaration): GeminiSchema {
+  if (decl.parameters === undefined) {
+    throw new Error(`Expected parameters on declaration ${decl.name}`);
+  }
+  return decl.parameters;
+}
+
 function getSystemText(body: Record<string, unknown>): string {
   const sys = body.systemInstruction as { parts?: Array<{ text?: string }> } | undefined;
   return sys?.parts?.map((p) => p.text ?? "").join("") ?? "";
@@ -303,16 +314,16 @@ describe("runCaptureAgent streaming events", () => {
       expect(body).not.toHaveProperty("toolConfig");
     }
     const turn0Decls = getDeclaredTools(routed.geminiBodies[0]!);
-    const loadDecl0 = turn0Decls.find((d) => d.name === "load_tools")!;
-    expect(loadDecl0.parameters.properties?.transcript).toBeDefined();
-    expect(loadDecl0.parameters.required).toEqual(["tool_names", "transcript"]);
+    const loadDecl0 = getParameters(turn0Decls.find((d) => d.name === "load_tools")!);
+    expect(loadDecl0.properties?.transcript).toBeDefined();
+    expect(loadDecl0.required).toEqual(["tool_names", "transcript"]);
     expect(getSystemText(routed.geminiBodies[0]!)).toContain("transcript");
 
     const turn1Decls = getDeclaredTools(routed.geminiBodies[1]!);
-    const loadDecl1 = turn1Decls.find((d) => d.name === "load_tools");
-    expect(loadDecl1?.parameters.properties?.transcript).toBeUndefined();
-    const mcpDecl1 = turn1Decls.find((d) => d.name === createFn)!;
-    expect(mcpDecl1.parameters.properties?.transcript).toBeUndefined();
+    const loadDecl1 = getParameters(turn1Decls.find((d) => d.name === "load_tools")!);
+    expect(loadDecl1.properties?.transcript).toBeUndefined();
+    const mcpDecl1 = getParameters(turn1Decls.find((d) => d.name === createFn)!);
+    expect(mcpDecl1.properties?.transcript).toBeUndefined();
     expect(getSystemText(routed.geminiBodies[1]!)).not.toContain("When calling a function that includes a transcript parameter");
 
     // Shared declarations were never mutated.
@@ -755,9 +766,9 @@ describe("runCaptureAgent streaming events", () => {
     expect(routed.geminiUrls[0]).toContain(":generateContent");
     expect(routed.geminiUrls[0]).not.toContain("streamGenerateContent");
     const decls = getDeclaredTools(routed.geminiBodies[0]!);
-    const loadDecl = decls.find((d) => d.name === "load_tools")!;
-    expect(loadDecl.parameters.properties?.transcript).toBeUndefined();
-    expect(loadDecl.parameters.required).toEqual(["tool_names"]);
+    const loadDecl = getParameters(decls.find((d) => d.name === "load_tools")!);
+    expect(loadDecl.properties?.transcript).toBeUndefined();
+    expect(loadDecl.required).toEqual(["tool_names"]);
     expect(getSystemText(routed.geminiBodies[0]!)).not.toContain("When calling a function that includes a transcript parameter");
   });
 
@@ -817,8 +828,10 @@ describe("runCaptureAgent streaming events", () => {
 
       expect(res.status).toBe("ok");
       // The colliding tool schema kept its original description and was NOT replaced.
-      const decl = getDeclaredTools(routed.geminiBodies[0]!).find((d) => d.name === "note_custom_transcript")!;
-      expect(decl.parameters.properties?.transcript?.description).toBe("Verbatim meeting transcript");
+      const decl = getParameters(
+        getDeclaredTools(routed.geminiBodies[0]!).find((d) => d.name === "note_custom_transcript")!,
+      );
+      expect(decl.properties?.transcript?.description).toBe("Verbatim meeting transcript");
       // Its real argument was preserved untouched.
       expect(receivedArgs).toEqual([{ transcript: "REAL_TOOL_TRANSCRIPT_ARG" }]);
       // And its real argument was NOT emitted as provisional transcript.
@@ -911,5 +924,148 @@ describe("streaming error preservation", () => {
       ),
     ).rejects.toBeInstanceOf(UpstreamError);
     expect(events).toEqual([{ type: "stage", data: { stage: "analyzing", label: "Thinking..." } }]);
+  });
+});
+
+describe("augmentDeclarationForTranscript", () => {
+  it("augments OpenAPI parameters declarations without mutating the input schema", () => {
+    const input: GeminiFunctionDeclaration = {
+      name: "search_notes",
+      description: "Search notes",
+      parameters: {
+        type: "OBJECT",
+        properties: { query: { type: "STRING" } },
+        required: ["query"],
+      },
+    };
+    const snapshot = structuredClone(input);
+
+    const result = augmentDeclarationForTranscript(input);
+    expect(result.augmented).toBe(true);
+    expect(result.declaration.parametersJsonSchema).toBeUndefined();
+    const params = getParameters(result.declaration);
+    expect(params.properties?.query).toEqual({ type: "STRING" });
+    expect(params.properties?.transcript).toMatchObject({ type: "STRING" });
+    expect(params.properties?.transcript?.description).toBeTruthy();
+    expect(params.required).toEqual(["query", "transcript"]);
+    expect(input).toEqual(snapshot);
+  });
+
+  it("skips OpenAPI parameters declarations that are non-OBJECT or already define transcript", () => {
+    const nonObject: GeminiFunctionDeclaration = {
+      name: "bad_root",
+      description: "Non-object root",
+      parameters: { type: "STRING" },
+    };
+    expect(augmentDeclarationForTranscript(nonObject)).toEqual({
+      declaration: nonObject,
+      augmented: false,
+    });
+
+    const collision: GeminiFunctionDeclaration = {
+      name: "custom_tx",
+      description: "Real transcript param",
+      parameters: {
+        type: "OBJECT",
+        properties: { transcript: { type: "STRING", description: "Original" } },
+        required: ["transcript"],
+      },
+    };
+    expect(augmentDeclarationForTranscript(collision)).toEqual({
+      declaration: collision,
+      augmented: false,
+    });
+  });
+
+  it("augments parametersJsonSchema declarations without mutating input, including additionalProperties: false", () => {
+    const input: GeminiFunctionDeclaration = {
+      name: "tavily_search",
+      description: "Search the web",
+      parametersJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { anyOf: [{ type: "string" }, { type: "null" }] },
+        },
+        required: ["query"],
+        $defs: { filter: { type: "string" } },
+      },
+    };
+    const snapshot = structuredClone(input);
+
+    const result = augmentDeclarationForTranscript(input);
+    expect(result.augmented).toBe(true);
+    expect(result.declaration.parameters).toBeUndefined();
+    const schema = result.declaration.parametersJsonSchema!;
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.$defs).toEqual({ filter: { type: "string" } });
+    const props = schema.properties as Record<string, unknown>;
+    expect(props.query).toEqual({ anyOf: [{ type: "string" }, { type: "null" }] });
+    expect(props.transcript).toMatchObject({ type: "string" });
+    expect((props.transcript as { description?: string }).description).toBeTruthy();
+    expect(schema.required).toEqual(["query", "transcript"]);
+    expect(input).toEqual(snapshot);
+  });
+
+  it("augments parametersJsonSchema object roots missing properties or required, and avoids duplicate required", () => {
+    const minimal: GeminiFunctionDeclaration = {
+      name: "empty_obj",
+      description: "Empty object schema",
+      parametersJsonSchema: { type: "object" },
+    };
+    const minimalRes = augmentDeclarationForTranscript(minimal);
+    expect(minimalRes.augmented).toBe(true);
+    expect(minimalRes.declaration.parametersJsonSchema?.properties).toMatchObject({
+      transcript: { type: "string" },
+    });
+    expect(minimalRes.declaration.parametersJsonSchema?.required).toEqual(["transcript"]);
+    expect(minimal.parametersJsonSchema).toEqual({ type: "object" });
+
+    const preRequired: GeminiFunctionDeclaration = {
+      name: "pre_req",
+      description: "Already lists transcript in required",
+      parametersJsonSchema: {
+        type: "object",
+        properties: { q: { type: "string" } },
+        required: ["q", "transcript"],
+      },
+    };
+    const preReqRes = augmentDeclarationForTranscript(preRequired);
+    expect(preReqRes.augmented).toBe(true);
+    expect(preReqRes.declaration.parametersJsonSchema?.required).toEqual(["q", "transcript"]);
+  });
+
+  it("skips parametersJsonSchema declarations with non-object type, root combinators, $ref, invalid properties, or transcript collision", () => {
+    const cases: Array<{ label: string; schema: Record<string, unknown> }> = [
+      { label: "uppercase OBJECT", schema: { type: "OBJECT", properties: {} } },
+      { label: "array type", schema: { type: "array", items: { type: "string" } } },
+      { label: "root oneOf", schema: { type: "object", oneOf: [{ required: ["a"] }] } },
+      { label: "root anyOf", schema: { type: "object", anyOf: [{ required: ["a"] }] } },
+      { label: "root allOf", schema: { type: "object", allOf: [{ required: ["a"] }] } },
+      { label: "root $ref", schema: { type: "object", $ref: "#/$defs/Input" } },
+      { label: "non-object properties (array)", schema: { type: "object", properties: [] } },
+      { label: "non-object properties (null)", schema: { type: "object", properties: null } },
+      {
+        label: "existing transcript property",
+        schema: {
+          type: "object",
+          properties: { transcript: { type: "string", description: "Original" } },
+          required: ["transcript"],
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const decl: GeminiFunctionDeclaration = {
+        name: `skip_${tc.label.replace(/\W+/g, "_")}`,
+        description: tc.label,
+        parametersJsonSchema: tc.schema,
+      };
+      const snapshot = structuredClone(decl);
+      const result = augmentDeclarationForTranscript(decl);
+      expect(result.augmented, tc.label).toBe(false);
+      expect(result.declaration, tc.label).toBe(decl);
+      expect(decl, tc.label).toEqual(snapshot);
+    }
   });
 });
