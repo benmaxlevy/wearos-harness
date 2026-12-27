@@ -2064,3 +2064,72 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 - Replace active grounding guidance with optional remote MCP setup, least-privilege tool selection and behavior without a provider. Audit runtime code, fixtures, configuration and client contracts for leftover grounding support. Keep historical migrations and ticket records.
 - Document coordinated rollout and rollback. Back up D1, pause ingestion, drain captures and resolve pending writes, apply 0021, deploy the matching Worker, remove the obsolete Cloudflare variable, update the watch and smoke-test before reopening traffic. Restore matching schema and binaries together if needed.
 - **Acceptance:** Run Worker typecheck and offline tests, both migration paths and Wear checks. Separately record a live read-only MCP lookup, an approved test action, replay protection and use with no search integration. Verify no native grounding request, metadata, badge, fallback or configuration remains.
+
+---
+
+## Wave 27 — Emit MCP tool declarations with `parametersJsonSchema`
+
+Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subset to standard JSON Schema via `FunctionDeclaration.parametersJsonSchema` on `v1beta`. Keep built-in tools (`note_*`, `remember`, `recall`, `forget`, `load_tools`) and structured extraction schemas on `GeminiSchema` (`parameters` / `responseSchema`). Avoid lossy conversion and unblock real-world MCP servers (such as Tavily schemas using property-level `anyOf`, nullable unions, `$ref`, non-string enums, tuples, and map objects) while keeping strict safety bounds and Workers-safe validation without dynamic `new RegExp`.
+
+### `WKR-089` — Add `parametersJsonSchema` union types and narrow declaration callers
+
+- **Status:** `TODO`
+- **Depends on:** None
+- **Files:** `worker/src/types/gemini.ts`, `worker/src/memories/declarations.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/agent.ts`, `worker/test/agent-streaming.test.ts`, `worker/test/assistant-memory-tools.test.ts`, `worker/test/e2e/streamingCapture.e2e.test.ts`.
+- Define `GeminiJsonSchema`, `GeminiParametersFunctionDeclaration` (`parameters: GeminiSchema; parametersJsonSchema?: never`), and `GeminiJsonSchemaFunctionDeclaration` (`parametersJsonSchema: GeminiJsonSchema; parameters?: never`) using `type`, and make `GeminiFunctionDeclaration` their mutually exclusive union.
+- Narrow `MEMORY_TOOLS`, `ASSISTANT_MEMORY_TOOLS`, and `LOAD_TOOLS` to `GeminiParametersFunctionDeclaration` so static `.parameters` callers remain strictly typed.
+- Update `augmentDeclarationForTranscript` in `worker/src/agent.ts` to handle both branches without mutating stored `inputSchema`:
+  - Existing `parameters` branch keeps uppercase `"OBJECT"`/`"STRING"`.
+  - New `parametersJsonSchema` branch checks lowercase `type === "object"`, skips roots with `oneOf`/`anyOf`/`allOf`/`$ref` or an own `transcript` property, and injects `transcript: { type: "string", description: INJECTED_TRANSCRIPT_DESC }` into cloned `properties` and `required` (valid even with `additionalProperties: false`).
+- Leave `stripInjectedTranscript`, `worker/src/assistant-memory/extract.ts`, and `GeminiGenerateRequest.tools` behavior intact. Narrow test reads of `.parameters` and extend `worker/test/e2e/streamingCapture.e2e.test.ts` to assert non-injection on `parametersJsonSchema?.properties` too.
+- **Acceptance:** `cd worker && npm run typecheck` passes. Unit tests cover `augmentDeclarationForTranscript` for both `parameters` and `parametersJsonSchema` (including `additionalProperties: false`, root combinators/`$ref`, and existing `transcript` collision). Existing unit and E2E tests pass.
+
+### `WKR-090` — Sanitize MCP `inputSchema` and emit `parametersJsonSchema`
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-089`
+- **Files:** `worker/src/integrations/schema.ts`, `worker/src/types/integrations.ts`, `worker/test/mcpCatalogDispatcher.test.ts`.
+- Replace lossy OpenAPI conversion in `buildDynamicToolCatalog` with a `sanitizeMcpInputSchemaForGemini` path emitting `GeminiJsonSchemaFunctionDeclaration` (`parametersJsonSchema` only — never alongside `parameters`). Never mutate `binding.inputSchema`, which stays intact for `validateMcpArguments`.
+- Enforce Gemini `v1beta` compatibility and security bounds:
+  - Normalize `{}` to `{ type: "object", properties: {} }`; reject non-object roots and root `$ref` targets that do not resolve to an object (`unsupported_root_schema`).
+  - Keep `MAX_SCHEMA_DEPTH` (evaluate keeping 6 vs raising to 8 for real MCP schemas using `anyOf`/`$defs`), add serialized byte/char and total node-count caps (`schema_too_large` in `ToolSchemaDiagnosticReason`), and sanitize/truncate all `description`/`title` text recursively (including inside `properties`, `items`, `prefixItems`, `additionalProperties`, `$defs`/`definitions`, and combinator branches).
+  - Allow local `#/$defs/...` and `#/definitions/...` `$ref`s only; verify targets resolve, reject external/unresolved/circular refs, and sanitize unreferenced `$defs`/`definitions` entries as well.
+  - Strip meta-keywords (`$schema`, `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef`, `$vocabulary`, `$comment`) and prototype-pollution keys (`__proto__`, `constructor`, `prototype`) while cloning.
+  - Normalize OpenAPI 3.0 `nullable: true` cleanly to JSON Schema nullable unions/type arrays; avoid conflicting sibling `type` alongside `anyOf`/`oneOf`. Decide explicitly whether to allow 2020-12 `$ref` validation siblings (must match `WKR-091`).
+- Update `ToolSchemaDiagnosticReason` in `worker/src/types/integrations.ts` (add `schema_too_large`; prune obsolete OpenAPI-only reasons such as `unsupported_pattern`, `unsupported_type_union`, `unsupported_enum`, `unsupported_tuple_items`, `unsupported_dynamic_object`, and `unsupported_combinator` if no longer emitted).
+- **Acceptance:** Unit tests verify previously rejected schemas pass (Tavily-style property `anyOf` + `null`, `oneOf`, `allOf`, non-string enums, `prefixItems`/tuples, map `additionalProperties`, `$ref` with annotations/siblings per policy) and verify rejections for non-object roots, external/unresolved/circular `$ref`, depth exceeded, `schema_too_large`, prototype keys, and control-character/overlong descriptions. `binding.inputSchema` remains unchanged.
+
+### `WKR-091` — Upgrade local JSON Schema argument validation without regex risk
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-090` (coordinate `$ref` sibling policy)
+- **Files:** `worker/src/integrations/schema.ts`, `worker/test/mcpCatalogDispatcher.test.ts`.
+- Restructure `validateValueAgainstSchema` so type-branch early `return`s do not bypass combinator checks, and add a per-call validation step budget to prevent exponential CPU blowup on nested combinators or large arrays (`uniqueItems`).
+- Add Workers-safe support (no dynamic `new RegExp`, no `eval`, no codegen) for:
+  - Boolean schemas (`true`/`false`), `allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`.
+  - `prefixItems` + `items: false | Schema` (and draft-07 tuple `items: Schema[]` if kept).
+  - `dependentRequired`, `dependentSchemas`, `contains`/`minContains`/`maxContains`, `propertyNames` (excluding regex `pattern`).
+  - `$ref` sibling co-evaluation if `WKR-090` allows 2020-12 siblings.
+- Keep `pattern`, `patternProperties`, and `format` delegated to the remote MCP server without compiling regexes. When `patternProperties` or unsupported annotation-dependent keywords (`unevaluatedProperties`, `unevaluatedItems`) are present, skip strict local `additionalProperties: false` rejection so valid arguments are not falsely blocked.
+- Also skip strict `additionalProperties: false` false-positives when keys are allowed by `allOf`/`anyOf`/`oneOf`/`if-then-else` branches, and review the existing `nullable` + `enum` quirk (`schema.ts:711-713`).
+- **Acceptance:** Existing `validateMcpArguments` tests pass (including `pattern` delegation without ReDoS). New tests cover every added keyword, boolean schemas, combinator rejection/acceptance, no false-positive rejection with `patternProperties` or combinator properties, step-budget cutoff on pathological schemas, and zero runtime regex compilation.
+
+### `WKR-092` — Align integrations dashboard schema diagnostics
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-090`
+- **Files:** `worker/src/ui/integrationsView.ts`, `worker/test/integrationsDashboard.test.ts`.
+- Update `UNSUPPORTED_SCHEMA_KEYWORDS`, `scanUnsupportedKeyword`, `inspectToolSchemaDiagnostic`, and `renderToolPermissionsHtml` so the UI no longer emits stale `"Schema notice"` warnings for `$ref`, `anyOf`, `oneOf`, `allOf`, `not`, or object `additionalProperties` now supported via `parametersJsonSchema`.
+- Align fallback inspection with `WKR-090` rules (non-object roots, invalid depth/size, external/circular `$ref`, etc.) and recurse through `$defs`/`definitions` and combinator branches instead of only `properties`/`items`.
+- Update `worker/test/integrationsDashboard.test.ts` (note the `drop_item` fixture `{ oneOf: [{ type: "object" }] }` still fails the root-object check — verify exact expected notice and message) while preserving `catalog_limit_exceeded` rendering and XSS escaping.
+- **Acceptance:** Dashboard warns only on tools excluded by `buildDynamicToolCatalog` or failing fallback root/safety checks. `integrationsDashboard.test.ts` passes with updated assertions and existing escaping/permission coverage intact.
+
+### `WKR-093` — Verify `parametersJsonSchema` contract, tests and documentation
+
+- **Status:** `TODO`
+- **Depends on:** `WKR-089`, `WKR-090`, `WKR-091`, `WKR-092`
+- **Files:** `worker/test/mcpCatalogDispatcher.test.ts`, `worker/test/agent-streaming.test.ts`, `worker/test/e2e/streamingCapture.e2e.test.ts`, `docs/design-doc.md`.
+- Update `worker/test/mcpCatalogDispatcher.test.ts`, `worker/test/agent-streaming.test.ts`, and `worker/test/e2e/streamingCapture.e2e.test.ts` to assert `parametersJsonSchema` shape on emitted MCP declarations and confirm `parameters` and `parametersJsonSchema` never appear together on the same declaration.
+- Update `docs/design-doc.md` (lines describing dynamic MCP Gemini declarations, schema diagnostics, and `augmentDeclarationForTranscript`'s `transcript` collision check) to reflect `parametersJsonSchema`.
+- Separately record a live Gemini `v1beta` (`generateContent` and `streamGenerateContent`) smoke check covering representative schemas (Tavily MCP tool catalog with property-level `anyOf` + `null`, `$defs`, `prefixItems`, map `additionalProperties`, enums, and transcript augmentation). Keep live API calls out of `npm test`.
+- **Acceptance:** `cd worker && npm run typecheck && npm test` pass completely. No Gemini 400 schema rejection errors occur in the recorded live smoke check. Documentation accurately reflects `parametersJsonSchema` and local validation boundaries.
