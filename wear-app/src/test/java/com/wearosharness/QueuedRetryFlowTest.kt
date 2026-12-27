@@ -528,7 +528,6 @@ class QueuedRetryFlowTest {
         assertEquals("AI rate limit reached", formatQueueSyncError("AI rate limit reached"))
         assertEquals("Service unavailable", formatQueueSyncError("Service unavailable"))
         assertEquals("Integration unavailable", formatQueueSyncError("Integration unavailable"))
-        assertEquals("Search unavailable", formatQueueSyncError("Search unavailable"))
         assertEquals("Timed out", formatQueueSyncError("Read timed out"))
         assertEquals("Timed out", formatQueueSyncError("timeout"))
         assertEquals("Still working…", formatQueueSyncError("Still working..."))

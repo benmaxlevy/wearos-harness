@@ -23,16 +23,16 @@ class AnswerFlowTest {
             var id = 0
             val controller = CaptureController(api, store, queue, this, uuidProvider = { "id${++id}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
             controller.initialize()
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap1","answer":"Hello","search_used":true,"search_source_count":2,"memory_recall_count":3,"conversation_id":"thread"}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap1","answer":"Hello","memory_recall_count":3,"conversation_id":"thread"}"""))
             val first = controller.beginRecording()!!; files.put("a")
             val answer = controller.submitRecording(first.clientCaptureId, "a") as CaptureState.Answer
-            assertEquals("Hello", answer.text); assertTrue(answer.searchUsed); assertEquals(2, answer.searchSourceCount); assertEquals(3, answer.memoryRecallCount); assertEquals("thread", answer.conversationId)
+            assertEquals("Hello", answer.text); assertEquals(3, answer.memoryRecallCount); assertEquals("thread", answer.conversationId)
             controller.beginRecording(); controller.cancelRecording()
             assertEquals(answer, controller.state.value)
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap2","answer":"Next","search_source_count":9,"memory_recall_count":0}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap2","answer":"Next","memory_recall_count":0}"""))
             val next = controller.beginRecording()!!; files.put("b")
             val second = controller.submitRecording(next.clientCaptureId, "b") as CaptureState.Answer
-            assertFalse(second.searchUsed); assertNull(second.searchSourceCount); assertNull(second.memoryRecallCount)
+            assertNull(second.memoryRecallCount)
             server.takeRequest()
             assertTrue(server.takeRequest().body.readUtf8().contains("previous_client_capture_id"))
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"google_authorization_required"}"""))
@@ -48,7 +48,7 @@ class AnswerFlowTest {
         } finally { server.shutdown() }
     }
 
-    @Test fun mixedAnswerSearchEdgeCasesPendingCountAndReplyFromConfirmed() = runTest {
+    @Test fun mixedAnswerEdgeCasesPendingCountAndReplyFromConfirmed() = runTest {
         val server = MockWebServer(); server.start()
         try {
             val api = WorkerApiClient(server.url("/").toString())
@@ -83,21 +83,19 @@ class AnswerFlowTest {
 
             // Go online: mixed answer + action shows both and allows follow-up
             online = true
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_mix","transcript":"Schedule & answer","answer":"Two meetings.","search_used":true,"search_source_count":0,"actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"t1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_mix","transcript":"Schedule & answer","answer":"Two meetings.","actions":[{"domain":"tasks","op":"create","title":"Call John","external_id":"t1","detail":"Tomorrow"}],"display_summary":"Reminder added","display_subtitle":"Tasks"}"""))
             val mixRec = controller.beginRecording()!!; files.put("mix")
             val mixed = controller.submitRecording(mixRec.clientCaptureId, "mix") as CaptureState.Answer
-            assertTrue(mixed.searchUsed); assertNull(mixed.searchSourceCount)
             assertEquals("Reminder added", mixed.actionSummary)
             assertEquals("Two meetings.", mixed.text)
 
-            // Follow-up without count omits count while keeping searchUsed = true
             controller.beginRecording(); controller.cancelRecording()
             assertEquals(mixed, controller.state.value)
 
-            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_fu1","answer":"Free after 2.","search_used":true}"""))
+            server.enqueue(MockResponse().setBody("""{"capture_id":"cap_fu1","answer":"Free after 2."}"""))
             val fu1 = controller.beginRecording()!!; files.put("fu1")
             val fu1Ans = controller.submitRecording(fu1.clientCaptureId, "fu1") as CaptureState.Answer
-            assertTrue(fu1Ans.searchUsed); assertNull(fu1Ans.searchSourceCount)
+            assertEquals("Free after 2.", fu1Ans.text)
 
             // Action-only capture after dismissing answer -> Confirmed carries clientCaptureId and supports Reply
             controller.dismissAnswer()

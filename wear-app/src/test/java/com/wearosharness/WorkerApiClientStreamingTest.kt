@@ -150,11 +150,11 @@ class WorkerApiClientStreamingTest {
             append(frame("stage", """{"stage":"analyzing","label":"Thinking..."}"""))
             append(frame("transcript", """{"text":"   "}"""))
             append(frame("transcript", """{"text":null}"""))
-            append(frame("stage", """{"stage":"searching_web","label":"Searching the web..."}"""))
+            append(frame("stage", """{"stage":"running_tool","label":"Checking availability..."}"""))
             append(frame("stage", """{"stage":"","label":"Ignored"}"""))
             append(frame("answer_delta", """{"text":""}"""))
             append(frame("answer_delta", """{"text":"Sunny."}"""))
-            append(frame("result", """{"capture_id":"cap-no-tr","client_capture_id":"c-no-tr","transcript":"Weather?","answer":"Sunny.","search_used":true,"search_source_count":2,"actions":[],"display_summary":"Sunny.","display_subtitle":""}"""))
+            append(frame("result", """{"capture_id":"cap-no-tr","client_capture_id":"c-no-tr","transcript":"Weather?","answer":"Sunny.","actions":[],"display_summary":"Sunny.","display_subtitle":""}"""))
         }
         server.enqueue(sseResponse(streamBody))
 
@@ -165,12 +165,10 @@ class WorkerApiClientStreamingTest {
         ) as CaptureApiOutcome.Success
 
         assertEquals("Weather?", outcome.response.transcript)
-        assertTrue(outcome.response.searchUsed)
-        assertEquals(2, outcome.response.searchSourceCount)
         assertEquals(
             listOf(
                 CaptureStreamEventDto.Stage("analyzing", "Thinking..."),
-                CaptureStreamEventDto.Stage("searching_web", "Searching the web..."),
+                CaptureStreamEventDto.Stage("running_tool", "Checking availability..."),
                 CaptureStreamEventDto.AnswerDelta("Sunny."),
                 CaptureStreamEventDto.Result(outcome),
             ),
@@ -534,9 +532,9 @@ class WorkerApiClientStreamingTest {
         assertEquals("Bad id", bad.message)
 
         // 409 saved error
-        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"search_replay_unavailable","display_summary":"Search replay unavailable"}"""))
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"ambiguous_target","display_summary":"Ambiguous target"}"""))
         val conflict = client.stopCapture("tok-1", "c-stop-1") as StopCaptureOutcome.Settled
-        assertEquals("search_replay_unavailable", (conflict.outcome as CaptureApiOutcome.PermanentError).errorCode)
+        assertEquals("ambiguous_target", (conflict.outcome as CaptureApiOutcome.PermanentError).errorCode)
 
         // 503 retryable
         server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"upstream_error","display_summary":"Busy"}"""))

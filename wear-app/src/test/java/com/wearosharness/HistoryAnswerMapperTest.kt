@@ -9,8 +9,8 @@ import org.junit.Test
 
 class HistoryAnswerMapperTest {
     @Test fun mapsNewestTurnAndKeepsReverseChronologicalHistory() {
-        val old = ConversationTurn("old", "q1", "a1", "1", emptyList(), false)
-        val latest = ConversationTurn("new", "q2", null, "2", emptyList(), true, searchSourceCount = 3, captureId = "cap", outcome = "ok", confirmedActionCount = 1)
+        val old = ConversationTurn("old", "q1", "a1", "1", emptyList())
+        val latest = ConversationTurn("new", "q2", null, "2", emptyList(), captureId = "cap", outcome = "ok", confirmedActionCount = 1)
         val answer = historyAnswer(ConversationDetail("conv", "title", listOf(old, latest)))!!
         assertEquals("new", answer.clientCaptureId)
         assertEquals("cap", answer.captureId)
@@ -18,7 +18,6 @@ class HistoryAnswerMapperTest {
         assertTrue(answer.fromHistory)
         assertEquals("conv", answer.conversationId)
         assertEquals(listOf("new", "old"), answer.historyTurns.map { it.clientCaptureId })
-        assertEquals(3, answer.searchSourceCount)
     }
 
     @Test fun emptyConversationHasNoAnswer() {
@@ -27,7 +26,7 @@ class HistoryAnswerMapperTest {
 
     @Test fun mapsStoppedTurnWithAndWithoutTranscriptActionsAndUnknownError() {
         val action = com.wearosharness.network.CaptureActionDto("tasks", "create", "Milk", "t1", "tasks", "Tasks")
-        val noTranscript = ConversationTurn("c1", "", null, "1", emptyList(), false, captureId = "srv-1", outcome = "stopped")
+        val noTranscript = ConversationTurn("c1", "", null, "1", emptyList(), captureId = "srv-1", outcome = "stopped")
         val mappedEmpty = historyAnswer(ConversationDetail("conv", "Stopped", listOf(noTranscript)))!!
         assertEquals("You stopped this response.", mappedEmpty.text)
         assertNull(mappedEmpty.transcript)
@@ -35,7 +34,7 @@ class HistoryAnswerMapperTest {
         assertNull(mappedEmpty.actionSummary)
 
         val withActionAndUnknown = ConversationTurn(
-            "c2", "Add milk", null, "2", listOf(action), false,
+            "c2", "Add milk", null, "2", listOf(action),
             captureId = "srv-2", errorCode = "write_outcome_unknown", outcome = "stopped", confirmedActionCount = 1,
         )
         val mappedRich = historyAnswer(ConversationDetail("conv", "Stopped", listOf(noTranscript, withActionAndUnknown)))!!

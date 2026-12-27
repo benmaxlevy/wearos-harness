@@ -1572,30 +1572,19 @@ internal fun AnswerReadingScreen(
                             )
                         }
                         val turnMemoryCount = turn.memoryRecallCount
-                        if (index > 0 && (turn.searchUsed || (turnMemoryCount ?: 0) > 0)) {
+                        if (index > 0 && turnMemoryCount != null && turnMemoryCount > 0) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(top = (2 * scale).dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy((8 * scale).dp),
                             ) {
-                                if (turnMemoryCount != null && turnMemoryCount > 0) {
-                                    ProvenanceBadge(
-                                        icon = WearIcons.Brain,
-                                        contentDescription = "Memories used",
-                                        count = turnMemoryCount,
-                                        iconSize = (14 * scale).dp,
-                                        fontSize = (12 * scale).sp,
-                                    )
-                                }
-                                if (turn.searchUsed) {
-                                    ProvenanceBadge(
-                                        icon = WearIcons.Language,
-                                        contentDescription = "Web search used",
-                                        count = turn.searchSourceCount,
-                                        iconSize = (14 * scale).dp,
-                                        fontSize = (12 * scale).sp,
-                                    )
-                                }
+                                ProvenanceBadge(
+                                    icon = WearIcons.Brain,
+                                    contentDescription = "Memories used",
+                                    count = turnMemoryCount,
+                                    iconSize = (14 * scale).dp,
+                                    fontSize = (12 * scale).sp,
+                                )
                             }
                         }
                         if (index < answer.historyTurns.lastIndex) {
@@ -1651,8 +1640,6 @@ internal fun AnswerReadingScreen(
                     backgroundColor = WearPalette.Surface,
                 )
                 Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterStart) {
-                    if (answer?.searchUsed == true) ProvenanceBadge(WearIcons.Language, "Web search used", answer.searchSourceCount,
-                        (18 * scale).dp, (13 * scale).sp, FontWeight.Medium)
                     if (!finished) Box(
                         Modifier.padding(start = (5 * scale).dp).size((6 * scale).dp)
                             .graphicsLayer { alpha = dotAlpha }

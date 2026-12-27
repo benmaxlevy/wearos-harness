@@ -37,8 +37,6 @@ data class CaptureResponseDto(
     val displaySummary: String,
     val displaySubtitle: String,
     val answer: String? = null,
-    val searchUsed: Boolean = false,
-    val searchSourceCount: Int? = null,
     val memoryRecallCount: Int? = null,
     val conversationId: String? = null,
     val mcpActions: List<McpActionDto> = emptyList(),
@@ -64,7 +62,7 @@ data class McpActionDto(
 data class NotificationMemory(val id: String, val content: String, val version: Long)
 
 data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
-data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val searchUsed: Boolean, val searchSourceCount: Int? = null, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null)
+data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null)
 data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
 sealed interface HistoryResult<out T> {
     data class Success<T>(val value: T) : HistoryResult<T>
@@ -269,7 +267,7 @@ class WorkerApiClient(
                 val turn = turns.getJSONObject(i)
                 ConversationTurn(turn.getString("client_capture_id"), if (turn.isNull("question")) "" else turn.optString("question", ""),
                     if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
-                    parseActions(turn.optJSONArray("actions")), turn.optBoolean("search_used", false), sourceCount(turn),
+                    parseActions(turn.optJSONArray("actions")),
                     parseMcpActions(turn.optJSONArray("mcp_actions")), optionalString(turn, "capture_id"), optionalString(turn, "error"),
                     optionalString(turn, "outcome"), optionalInt(turn, "confirmed_action_count"), positiveCount(turn, "memory_recall_count"))
             })
@@ -828,11 +826,6 @@ class WorkerApiClient(
         else -> null
     }
 
-    private fun sourceCount(json: JSONObject): Int? {
-        if (!json.optBoolean("search_used", false)) return null
-        return positiveCount(json, "search_source_count")
-    }
-
     private fun parseCaptureSuccess(json: JSONObject?, fallbackClientCaptureId: String): CaptureApiOutcome {
         if (json == null) return CaptureApiOutcome.RetryableError("Malformed capture response")
         val response = parseCaptureResponse(json, fallbackClientCaptureId)
@@ -853,8 +846,6 @@ class WorkerApiClient(
             displaySummary = json.optString("display_summary", ""),
             displaySubtitle = json.optString("display_subtitle", ""),
             answer = if (json.has("answer") && !json.isNull("answer")) json.optString("answer") else null,
-            searchUsed = json.optBoolean("search_used", false),
-            searchSourceCount = sourceCount(json),
             memoryRecallCount = positiveCount(json, "memory_recall_count"),
             conversationId = optionalString(json, "conversation_id"),
             mcpActions = parseMcpActions(json.optJSONArray("mcp_actions")),
@@ -990,7 +981,6 @@ class WorkerApiClient(
             "stale_capture", "write_outcome_unknown", "approval_invalidated", "approval_denied",
             "approval_unavailable", "legacy_integration_removed", "tool_denied",
             "connection_disabled", "connection_authorization_required", "authorization_changed",
-            "search_attribution_unavailable",
         )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 

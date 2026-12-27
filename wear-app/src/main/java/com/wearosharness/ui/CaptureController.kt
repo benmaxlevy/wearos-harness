@@ -1303,7 +1303,6 @@ class CaptureController(
                         clientCaptureId = clientCaptureId,
                         captureId = response.captureId,
                         text = response.answer.orEmpty(),
-                        searchUsed = response.searchUsed,
                         actionSummary = actionSummary,
                         fromHistory = previousAnswer?.fromHistory ?: false,
                         historyTurns = if (previousAnswer?.fromHistory == true) listOf(
@@ -1313,8 +1312,6 @@ class CaptureController(
                                 answer = response.answer,
                                 createdAt = recordedAtIso,
                                 actions = response.actions,
-                                searchUsed = response.searchUsed,
-                                searchSourceCount = response.searchSourceCount,
                                 mcpActions = response.mcpActions,
                                 captureId = response.captureId,
                                 errorCode = response.errorCode,
@@ -1323,7 +1320,6 @@ class CaptureController(
                                 memoryRecallCount = response.memoryRecallCount,
                             ),
                         ) + previousAnswer!!.historyTurns else emptyList(),
-                        searchSourceCount = response.searchSourceCount,
                         memoryRecallCount = response.memoryRecallCount,
                         conversationId = response.conversationId ?: previousAnswer?.conversationId,
                         outcome = if (isUnknown) "unknown" else response.outcome,
@@ -1529,7 +1525,6 @@ internal fun formatQueueSyncError(message: String): String {
         normalized.contains("rate limit") -> "Rate limit reached"
         normalized == "integration unavailable" -> "Integration unavailable"
         normalized == "tool unavailable" -> "Tool unavailable"
-        normalized == "search unavailable" -> "Search unavailable"
         normalized == "could not finish answer" -> "Could not finish answer"
         normalized == "service unavailable" || normalized == "server unavailable" ||
             normalized == "upstream error" || normalized.startsWith("server error") -> "Service unavailable"

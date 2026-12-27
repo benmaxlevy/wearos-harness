@@ -61,8 +61,6 @@ class AnswerReadingScreenTest {
         text: String,
         transcript: String? = null,
         clientCaptureId: String = "fixture",
-        searchUsed: Boolean = false,
-        searchSourceCount: Int? = null,
         memoryRecallCount: Int? = null,
         actionSummary: String? = null,
         outcome: String? = null,
@@ -73,11 +71,9 @@ class AnswerReadingScreenTest {
         clientCaptureId = clientCaptureId,
         captureId = "$clientCaptureId-server",
         text = text,
-        searchUsed = searchUsed,
         actionSummary = actionSummary,
         fromHistory = fromHistory,
         historyTurns = historyTurns,
-        searchSourceCount = searchSourceCount,
         memoryRecallCount = memoryRecallCount,
         outcome = outcome,
         transcript = transcript,
@@ -146,8 +142,13 @@ class AnswerReadingScreenTest {
         val x1 = (maxXDp * d).toInt().coerceIn(0, bitmap.width - 1)
         val y0 = (minYDp * d).toInt().coerceIn(0, bitmap.height - 1)
         val y1 = (maxYDp * d).toInt().coerceIn(0, bitmap.height - 1)
+        // Exclude the anti-aliased rim of the round emulator from text detection.
+        val radius = minOf(bitmap.width, bitmap.height) / 2f - 2f * d
         for (y in y0..y1) {
             for (x in x0..x1) {
+                val dx = x - bitmap.width / 2f
+                val dy = y - bitmap.height / 2f
+                if (dx * dx + dy * dy > radius * radius) continue
                 val px = bitmap.getPixel(x, y)
                 if (maxOf((px shr 16) and 0xFF, (px shr 8) and 0xFF, px and 0xFF) >= threshold) return true
             }
@@ -395,8 +396,6 @@ class AnswerReadingScreenTest {
                 answer = null,
                 createdAt = "2026-12-26T00:00:00Z",
                 actions = emptyList(),
-                searchUsed = true,
-                searchSourceCount = 3,
                 captureId = "t2",
                 errorCode = "write_outcome_unknown",
                 outcome = "stopped",
@@ -418,8 +417,6 @@ class AnswerReadingScreenTest {
                         detail = "Added",
                     ),
                 ),
-                searchUsed = true,
-                searchSourceCount = 2,
                 mcpActions = listOf(
                     McpActionDto(
                         invocationId = "inv-1",
@@ -447,8 +444,6 @@ class AnswerReadingScreenTest {
                             text = STOPPED_DISPLAY_SUMMARY,
                             transcript = turns.first().question,
                             clientCaptureId = "hist",
-                            searchUsed = true,
-                            searchSourceCount = 3,
                             memoryRecallCount = 2,
                             fromHistory = true,
                             historyTurns = turns,
@@ -461,7 +456,6 @@ class AnswerReadingScreenTest {
             }
         }
         assertEquals(2, compose.onAllNodesWithContentDescription("Memories used").fetchSemanticsNodes().size)
-        assertEquals(2, compose.onAllNodesWithContentDescription("Web search used").fetchSemanticsNodes().size)
         compose.onNodeWithText(STOPPED_DISPLAY_SUMMARY).assertIsDisplayed()
         compose.onNodeWithText("Outcome unknown").assertIsDisplayed()
         saveScreenshot("07_history_badges_mixed_240dp")
@@ -662,6 +656,8 @@ class AnswerReadingScreenTest {
 
         // Scroll to bottom limit and verify thumb moves to bottom endpoint + wrapping unchanged
         compose.runOnIdle { reading.scroll.dispatchRawDelta(reading.scroll.maxValue.toFloat()) }
+        // The manual clock must advance for the indicator to recompose at the new fraction.
+        compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
         val bottomBitmap = saveScreenshot("10_long_url_bottom_240dp")
         assertTrue(
@@ -695,8 +691,6 @@ class AnswerReadingScreenTest {
                         detail = "Added",
                     ),
                 ),
-                searchUsed = true,
-                searchSourceCount = 2,
                 captureId = "t2",
                 outcome = "answered",
                 memoryRecallCount = 1,
@@ -707,7 +701,6 @@ class AnswerReadingScreenTest {
                 answer = "Earlier reply text.",
                 createdAt = "2026-12-25T23:55:00Z",
                 actions = emptyList(),
-                searchUsed = false,
                 captureId = "t1",
                 outcome = "answered",
             ),
@@ -723,8 +716,6 @@ class AnswerReadingScreenTest {
                             text = turns.first().answer.orEmpty(),
                             transcript = turns.first().question,
                             clientCaptureId = "hist-full",
-                            searchUsed = true,
-                            searchSourceCount = 2,
                             memoryRecallCount = 1,
                             fromHistory = true,
                             historyTurns = turns,

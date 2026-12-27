@@ -589,7 +589,7 @@ class StopCaptureFlowTest {
                                     sendJson(
                                         out,
                                         200,
-                                        """{"conversation_id":"conv-stopped","title":"Stopped chat","turns":[{"client_capture_id":"$cap1","question":"Add milk and email Sam","answer":null,"outcome":"stopped","error":"write_outcome_unknown","confirmed_action_count":1,"created_at":"2026-12-26T10:00:00Z","actions":[{"domain":"tasks","op":"create","title":"Milk","external_id":"t1","detail":"Tasks"}],"search_used":false}]}""",
+                                        """{"conversation_id":"conv-stopped","title":"Stopped chat","turns":[{"client_capture_id":"$cap1","question":"Add milk and email Sam","answer":null,"outcome":"stopped","error":"write_outcome_unknown","confirmed_action_count":1,"created_at":"2026-12-26T10:00:00Z","actions":[{"domain":"tasks","op":"create","title":"Milk","external_id":"t1","detail":"Tasks"}]}]}""",
                                     )
                                 }
                                 req.path.startsWith("/v1/conversations?") -> {

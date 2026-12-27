@@ -65,11 +65,6 @@ class WorkerApiClientContractTest {
         assertEquals("write_outcome_unknown", unknown.errorCode)
         assertEquals("cap-u", unknown.partialCapture?.captureId)
 
-        server.enqueue(MockResponse().setResponseCode(502).setBody("""{"error":"search_attribution_unavailable","display_summary":"Search unavailable"}"""))
-        val searchUnavailable = client.uploadCapture("token", byteArrayOf(3), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-3s") as CaptureApiOutcome.PermanentError
-        assertEquals("search_attribution_unavailable", searchUnavailable.errorCode)
-        assertEquals("Search unavailable", searchUnavailable.displaySummary)
-
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"connection_authorization_required","display_summary":"Reconnect Remote","provider":"mcp","connection_id":"conn","connection_name":"Remote service"}"""))
         val auth = client.uploadCapture("token", byteArrayOf(4), "audio/mp4", "2026-12-18T12:00:00Z", "UTC", "client-4") as CaptureApiOutcome.GoogleAuthRequired
         assertEquals("conn", auth.connectionId)
@@ -185,12 +180,10 @@ class WorkerApiClientContractTest {
     @Test fun parsesPositiveMemoryRecallCountAndIgnoresInvalidValues() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(201).setBody("""{
           "capture_id":"cap-mem-pos","client_capture_id":"client-mem-pos","transcript":"What coffee do I like?",
-          "answer":"Oat latte.","search_used":true,"search_source_count":2,"memory_recall_count":3
+          "answer":"Oat latte.","memory_recall_count":3
         }"""))
         val positive = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-21T00:00:00Z", "UTC", "client-mem-pos") as CaptureApiOutcome.Success
         assertEquals(3, positive.response.memoryRecallCount)
-        assertTrue(positive.response.searchUsed)
-        assertEquals(2, positive.response.searchSourceCount)
 
         val invalidValues = listOf(
             null,
@@ -206,37 +199,30 @@ class WorkerApiClientContractTest {
         for ((index, rawValue) in invalidValues.withIndex()) {
             val field = if (rawValue == null) "" else ""","memory_recall_count":$rawValue"""
             server.enqueue(MockResponse().setResponseCode(201).setBody(
-                """{"capture_id":"cap-mem-$index","client_capture_id":"c-$index","transcript":"q","answer":"a","search_used":true,"search_source_count":$rawValue$field}""".let {
-                    if (rawValue == null) {
-                        """{"capture_id":"cap-mem-$index","client_capture_id":"c-$index","transcript":"q","answer":"a","search_used":true}"""
-                    } else it
-                },
+                """{"capture_id":"cap-mem-$index","client_capture_id":"c-$index","transcript":"q","answer":"a"$field}""",
             ))
             val res = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-21T00:00:00Z", "UTC", "c-$index") as CaptureApiOutcome.Success
             assertNull("capture memory_recall_count=$rawValue should be ignored", res.response.memoryRecallCount)
-            assertNull("capture search_source_count=$rawValue should be ignored", res.response.searchSourceCount)
         }
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{
           "conversation_id":"conv-mem","title":"Coffee","updated_at":"2026-12-21T00:00:00Z",
           "turns":[
-            {"client_capture_id":"t-valid","question":"q1","answer":"a1","created_at":"2026-12-21T00:00:00Z","actions":[],"search_used":true,"search_source_count":4,"memory_recall_count":2},
-            {"client_capture_id":"t-missing","question":"q2","answer":"a2","created_at":"2026-12-21T00:01:00Z","actions":[],"search_used":false},
-            {"client_capture_id":"t-null","question":"q3","answer":"a3","created_at":"2026-12-21T00:02:00Z","actions":[],"search_used":true,"search_source_count":null,"memory_recall_count":null},
-            {"client_capture_id":"t-zero","question":"q4","answer":"a4","created_at":"2026-12-21T00:03:00Z","actions":[],"search_used":true,"search_source_count":0,"memory_recall_count":0},
-            {"client_capture_id":"t-neg","question":"q5","answer":"a5","created_at":"2026-12-21T00:04:00Z","actions":[],"search_used":true,"search_source_count":-1,"memory_recall_count":-3},
-            {"client_capture_id":"t-float","question":"q6","answer":"a6","created_at":"2026-12-21T00:05:00Z","actions":[],"search_used":true,"search_source_count":1.5,"memory_recall_count":2.5},
-            {"client_capture_id":"t-str","question":"q7","answer":"a7","created_at":"2026-12-21T00:06:00Z","actions":[],"search_used":true,"search_source_count":"2","memory_recall_count":"2"},
-            {"client_capture_id":"t-bool","question":"q8","answer":"a8","created_at":"2026-12-21T00:07:00Z","actions":[],"search_used":true,"search_source_count":true,"memory_recall_count":true}
+            {"client_capture_id":"t-valid","question":"q1","answer":"a1","created_at":"2026-12-21T00:00:00Z","actions":[],"memory_recall_count":2},
+            {"client_capture_id":"t-missing","question":"q2","answer":"a2","created_at":"2026-12-21T00:01:00Z","actions":[]},
+            {"client_capture_id":"t-null","question":"q3","answer":"a3","created_at":"2026-12-21T00:02:00Z","actions":[],"memory_recall_count":null},
+            {"client_capture_id":"t-zero","question":"q4","answer":"a4","created_at":"2026-12-21T00:03:00Z","actions":[],"memory_recall_count":0},
+            {"client_capture_id":"t-neg","question":"q5","answer":"a5","created_at":"2026-12-21T00:04:00Z","actions":[],"memory_recall_count":-3},
+            {"client_capture_id":"t-float","question":"q6","answer":"a6","created_at":"2026-12-21T00:05:00Z","actions":[],"memory_recall_count":2.5},
+            {"client_capture_id":"t-str","question":"q7","answer":"a7","created_at":"2026-12-21T00:06:00Z","actions":[],"memory_recall_count":"2"},
+            {"client_capture_id":"t-bool","question":"q8","answer":"a8","created_at":"2026-12-21T00:07:00Z","actions":[],"memory_recall_count":true}
           ]
         }"""))
         val detail = client.getConversation("token", "conv-mem") as HistoryResult.Success
         val turns = detail.value.turns.associateBy { it.clientCaptureId }
         assertEquals(2, turns.getValue("t-valid").memoryRecallCount)
-        assertEquals(4, turns.getValue("t-valid").searchSourceCount)
         for (id in listOf("t-missing", "t-null", "t-zero", "t-neg", "t-float", "t-str", "t-bool")) {
             assertNull("turn $id memoryRecallCount should be null", turns.getValue(id).memoryRecallCount)
-            assertNull("turn $id searchSourceCount should be null", turns.getValue(id).searchSourceCount)
         }
     }
 

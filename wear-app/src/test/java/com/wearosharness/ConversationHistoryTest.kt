@@ -31,10 +31,10 @@ class ConversationHistoryTest {
             controller.openHistory(true)
             assertEquals(2, (controller.state.value as CaptureState.HistoryList).conversations.size)
             assertEquals("a+/=", server.takeRequest().requestUrl!!.queryParameter("cursor"))
-            server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[],"memory_recall_count":1},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"search_used":true,"search_source_count":3,"memory_recall_count":2}]}"""))
+            server.enqueue(MockResponse().setBody("""{"conversation_id":"one","title":"First","updated_at":"now","turns":[{"client_capture_id":"old","question":"Q1","answer":"A1","created_at":"now","actions":[],"memory_recall_count":1},{"client_capture_id":"latest","question":"Q2","answer":"A2","created_at":"now","actions":[],"memory_recall_count":2}]}"""))
             controller.openConversation("one")
             val answer = controller.state.value as CaptureState.Answer
-            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertEquals(listOf(2, 1), answer.historyTurns.map { it.memoryRecallCount }); assertTrue(answer.searchUsed); assertEquals(3, answer.searchSourceCount); assertEquals(2, answer.memoryRecallCount); assertEquals("one", answer.conversationId)
+            assertEquals(listOf("Q2", "Q1"), answer.historyTurns.map { it.question }); assertEquals(listOf(2, 1), answer.historyTurns.map { it.memoryRecallCount }); assertEquals(2, answer.memoryRecallCount); assertEquals("one", answer.conversationId)
             assertEquals("/v1/conversations/one", server.takeRequest().path)
             controller.beginRecording(); controller.cancelRecording(); assertEquals(answer, controller.state.value)
             val recording = controller.beginRecording()!!; files.put("audio")

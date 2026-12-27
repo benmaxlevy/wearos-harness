@@ -117,7 +117,7 @@ class StreamingCaptureFlowTest {
                 gates[2].await(5, TimeUnit.SECONDS)
                 sendFrame(out, "stage", """{"stage":"running_tool","label":"Checking Google Calendar…"}""")
                 gates[3].await(5, TimeUnit.SECONDS)
-                sendFrame(out, "stage", """{"stage":"searching_web","label":"Searching the web…"}""")
+                sendFrame(out, "stage", """{"stage":"running_tool","label":"Checking availability…"}""")
                 gates[4].await(5, TimeUnit.SECONDS)
                 sendFrame(out, "stage", """{"stage":"generating","label":"Writing answer…"}""")
                 gates[5].await(5, TimeUnit.SECONDS)
@@ -128,7 +128,7 @@ class StreamingCaptureFlowTest {
                 sendFrame(
                     out,
                     "result",
-                    """{"capture_id":"srv-full","client_capture_id":"$capId","transcript":"What’s on my calendar tomorrow?","answer":"You have two meetings.\nFirst at 10 AM.","search_used":true,"search_source_count":2,"actions":[],"display_summary":"Two meetings","display_subtitle":""}""",
+                    """{"capture_id":"srv-full","client_capture_id":"$capId","transcript":"What’s on my calendar tomorrow?","answer":"You have two meetings.\nFirst at 10 AM.","actions":[],"display_summary":"Two meetings","display_subtitle":""}""",
                 )
                 gates[8].await(5, TimeUnit.SECONDS)
             }
@@ -162,7 +162,7 @@ class StreamingCaptureFlowTest {
                 gates[3].countDown()
 
                 withTimeout(5_000) {
-                    val s = streamController.state.first { it is CaptureState.Uploading && it.stageLabel == "Searching the web…" } as CaptureState.Uploading
+                    val s = streamController.state.first { it is CaptureState.Uploading && it.stageLabel == "Checking availability…" } as CaptureState.Uploading
                     assertEquals("Whats on my cal tomorrow?", s.transcript)
                 }
                 gates[4].countDown()
@@ -195,8 +195,6 @@ class StreamingCaptureFlowTest {
                 assertEquals("srv-full", finalState.captureId)
                 assertEquals("You have two meetings.\nFirst at 10 AM.", finalState.text)
                 assertEquals("What’s on my calendar tomorrow?", finalState.transcript)
-                assertTrue(finalState.searchUsed)
-                assertEquals(2, finalState.searchSourceCount)
                 assertNull(dao.getById(capId))
                 assertFalse(files.exists(path))
             } finally {
