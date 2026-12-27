@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** Waves 1–13, 15, 17–23 are implemented locally with migrations `0001`–`0019`; no deployment has been performed. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery, live streaming, or live Stop behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, round-watch prototype rendering, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks), [Section 10.6](#106-opt-in-physical-watch-verification-checklist), and [Section 11.5](#115-automated-verification-vs-manual-checks)).
+**Status:** The local schema runs through migration `0021`. Deployment is separate. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery, live streaming, or live Stop behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, round-watch prototype rendering, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks), [Section 10.6](#106-opt-in-physical-watch-verification-checklist), and [Section 11.5](#115-automated-verification-vs-manual-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0019`, no KV) · Room (`v5`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0021`, no KV) · Room (`v5`) · Gemini API
 
 ---
 
@@ -23,7 +23,8 @@ Decouple voice capture from AI reasoning and remote tool execution:
 ### Capabilities Matrix
 | Surface | Execution path | Capabilities |
 | :--- | :--- | :--- |
-| **General Q&A** | Gemini directly (no integrations required) | Informational questions with plain-text `answer`, zero mutations (`outcome: "answer"`), optional Search grounding (disabled by default) |
+| **General Q&A** | Gemini directly (no integrations required) | Informational questions with plain-text `answer`, zero mutations (`outcome: "answer"`) |
+| **Web lookup** | User-connected MCP tools | Discover a suitable read tool by capability, reuse findings and verify missing information before dependent actions. |
 | **Google Tasks & Calendar** | Optional user-managed MCP connections (`https://tasksmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`) | Exposed directly through the generic dynamic MCP catalog (including `list_task_lists`). No hardcoded Google adapter or KV task-list prompt injection. |
 | **Generic MCP servers** | Any user-managed remote HTTPS Streamable HTTP server (`2026-07-28` stateless or legacy session-based) | Dynamic namespaced Gemini declarations, JSON Schema validation, `Deny`/`Ask`/`Allow`, server-side approval elicitation, conversational undo via **Reply** |
 | **Google Keep & one-tap Undo** | **Removed** | Keep bridge, Google adapters, `PIPELINE_KV`, and `DELETE /v1/capture/:capture_id` removed. Historical history entries remain readable (display-only). |
@@ -63,7 +64,6 @@ Decouple voice capture from AI reasoning and remote tool execution:
 | Name | Source | Description |
 | :--- | :--- | :--- |
 | `GEMINI_MODEL` | Dashboard / local `npm run dev` | Local example: `"gemini-3.5-flash-lite"`. |
-| `GEMINI_SEARCH_ENABLED` | Dashboard / local `npm run dev` | Local example: `"true"`. Only exact string `"true"` enables experimental Google Search grounding. |
 | `GOOGLE_SIGNIN_REDIRECT_URI` | Dashboard / local `npm run dev` | OIDC sign-in callback URI (`http://localhost:8787/setup/callback` locally, `https://<worker-domain>/setup/callback` in production). |
 | `ENROLLMENT_MODE` | Dashboard / local `npm run dev` | Local example: `"open"`. Any value other than `"open"` (e.g., `"restricted"`, or unset) enforces `ALLOWED_GOOGLE_SUBS`. |
 | `ALLOWED_GOOGLE_SUBS` | `.dev.vars` / Worker secret (`[secrets].required`) | Comma-separated verified Google `sub` allowlist used when `ENROLLMENT_MODE` is not `"open"`. |
@@ -155,7 +155,7 @@ Explicitly read-only tools (`readOnlyHint: true`) default to `allow`; write and 
 * `undo_available`: `"available" | "partial" | "unavailable"`
 * `irreversible_count`, `confirmed_action_count`
 * `outcome`: `"answer" | "completed" | "partial" | "failed" | "unknown" | "no_changes"`
-* Optional `answer`, `search_used`, `search_source_count`, live-only `search_suggestions_html` (never persisted to D1)
+* Optional `answer` and `memory_recall_count`
 * Optional error metadata: `error`, `message`, `connection_id`, `connection_name`, `tool_name`
 * `display_summary` (≤ 48 chars), `display_subtitle` (≤ 32 chars)
 
@@ -188,15 +188,15 @@ Google adapter server-side elicitation returns the same structure with `source: 
 * `401`: `unauthorized` (invalid/revoked watch bearer token)
 * `403`: `approval_denied`, `google_policy_block`, `connection_authorization_required`, `connection_disabled`, `authorization_changed`, `tool_denied`
 * `404`: `target_not_found`, `context_not_found`, `not_found`
-* `409`: `ambiguous_target`, `no_integrations`, `approval_required`, `approval_unavailable`, `approval_invalidated`, `write_outcome_unknown`, `undo_unavailable`, `search_mixed_unavailable`, `search_replay_unavailable`
+* `409`: `ambiguous_target`, `no_integrations`, `approval_required`, `approval_unavailable`, `approval_invalidated`, `write_outcome_unknown`, `undo_unavailable`
 * `410`: `legacy_integration_removed` (historical invocation error code compatibility)
 * `413`: `payload_too_large` (> 2 MB audio)
-* `502`: `upstream_error`, `connection_unavailable`, `tool_unavailable`, `request_rejected`, `answer_unavailable`, `search_attribution_unavailable`
+* `502`: `upstream_error`, `connection_unavailable`, `tool_unavailable`, `request_rejected`, `answer_unavailable`
 
 #### Conversational Undo
 One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0014`)
+### 3.5 D1 Schema (`migrations/0001`–`0021`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -207,7 +207,7 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0004_mcp_integrations.sql` | `oauth_profiles`, `mcp_connections`, `mcp_connection_secrets`, `mcp_oauth_transactions`, `mcp_connection_tools` (per-user FKs, `CHECK` constraints on `auth_mode`, `status`, `permission`, `kind`) |
 | `0005_mcp_execution_journal.sql` | `mcp_execution_invocations` (`UNIQUE(user_id, client_capture_id, step_key)`, unique partial `idx_mcp_exec_approval_id`, `idx_mcp_exec_user_conn_tool_status`, `idx_mcp_exec_user_capture`) |
 | `0006_grant_rotation_lineage.sql` | `mcp_grant_rotations` (`CHECK (old_grant_id != new_grant_id)`) |
-| `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, `search_nonreplayable`, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
+| `0007_capture_workflow.sql` | `capture_state` (cross-isolate lease, fingerprint, non-history `response_json`, `idx_capture_state_expires_at`), `capture_journal_steps` (`gemini-<turn>` memos, `idx_capture_steps_expires_at`), `mcp_invocation_approvals` (durable approval-ID history, `idx_mcp_invocation_approvals_capture`) |
 | `0008_gemini_token_usage.sql` | Nullable `prompt_tokens` columns on `capture_state` and `conversation_turns` for input token counts |
 | `0009_memories.sql` | Notes storage: `memories`, `memory_tags`, `memory_fts`, `memory_mutation_replay`, `memory_index_work` |
 | `0010_memory_index_leases.sql` | Per-note index processing leases (`memory_index_leases`) and submitted mutation tracking |
@@ -219,6 +219,9 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0016_push_devices.sql` | Authenticated watch push registrations |
 | `0017_push_outbox.sql` | Grouped memory events and notification outbox intent |
 | `0018_notification_targets.sql` | Per-registration notification outcomes |
+| `0019_capture_stop.sql` | Stop requests and partial transcripts |
+| `0020_output_tokens.sql` | Per-capture and per-turn output usage |
+| `0021_remove_gemini_grounding.sql` | Retire native search metadata and preserve replay protection |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -246,7 +249,10 @@ worker/
 │   ├── 0015_outbox.sql
 │   ├── 0016_push_devices.sql
 │   ├── 0017_push_outbox.sql
-│   └── 0018_notification_targets.sql
+│   ├── 0018_notification_targets.sql
+│   ├── 0019_capture_stop.sql
+│   ├── 0020_output_tokens.sql
+│   └── 0021_remove_gemini_grounding.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, streamingJson.ts, time.ts
@@ -285,7 +291,7 @@ worker/
   * Composite PK `(ownerUserId, clientCaptureId)`, `conversationId`, `isRead`.
 
 ### 4.2 UI States & Offline Behavior (`CaptureState`)
-* Core capture & history states: `LinkRequired`, `Ready` (with unread dot, paused auth count & tappable offline queued pill), `Recording` (fresh or follow-up, calibration & auto-send/no-speech bezel rings), `Uploading`, `Answer` (with optional search globe + count, Back, circular Reply mic), `HistoryLoading`, `HistoryList`, `HistoryUnavailable`, `ConversationUnavailable`, `QueuedOffline`, `Error`.
+* Core capture & history states: `LinkRequired`, `Ready` (with unread dot, paused auth count & tappable offline queued pill), `Recording` (fresh or follow-up, calibration & auto-send/no-speech bezel rings), `Uploading`, `Answer` (with Back, circular Reply mic), `HistoryLoading`, `HistoryList`, `HistoryUnavailable`, `ConversationUnavailable`, `QueuedOffline`, `Error`.
 * Integration states (`WEAR-007`, updated in `WEAR-012`):
   * `ApprovalRequired`: shows provider/connection name, action label, optional server elicitation detail, redacted `arguments_preview`, and `Allow once` / `Deny`.
   * `Declined`: shows provider-specific declined label plus any earlier completed actions and `Close`.
@@ -340,7 +346,7 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 
 ### 7.1 Local D1, Key Configuration & Worker Startup
 1. Create `worker/.dev.vars` from `worker/.dev.vars.example` with `GEMINI_API_KEY`, sign-in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and a 32-byte base64 `INTEGRATION_ENCRYPTION_KEY`.
-2. Apply migrations `0001`–`0014` locally (or add `--remote` for deployed D1):
+2. Apply migrations `0001`–`0021` locally (or add `--remote` for deployed D1):
    ```bash
    cd worker
    npx wrangler d1 migrations apply wearos-harness --local
@@ -366,8 +372,8 @@ Google Tasks and Calendar are configured **per user** in `/setup/integrations` u
 > **Warning:** None of the migrations or deployment scripts delete data automatically. Execute these steps **only** if you explicitly decide to wipe an existing local/staging deployment and start clean.
 
 1. **Back up first** (if keeping history/accounts): export D1 via `npx wrangler d1 export wearos-harness --local --output backup.sql` (or `--remote`).
-2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0014` schema.
-3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0014` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
+2. **Local reset (isolated persistence):** stop `wrangler dev`, then explicitly delete only your chosen local Wrangler state directory (for example `worker/.wrangler/state` or your custom `--persist-to` directory). Re-run `npx wrangler d1 migrations apply wearos-harness --local` to recreate a clean `0001`–`0021` schema.
+3. **Remote fresh-start alternative (non-destructive cutover):** create a **new** D1 database, update `database_id` in `worker/wrangler.toml`, apply `0001`–`0021` with `--remote`, and deploy. Keep the old database intact until cutover is confirmed.
 4. **Watch app after reset:** open **Relink** (or clear app data on the watch), sign in at `/setup`, pair the watch again, and configure integrations in `/setup/integrations`.
 
 ### 7.5 Pending Manual Live Checks
@@ -379,7 +385,6 @@ Automated local suites are 100% mocked. Perform and record these separately when
 * **Physical Samsung Galaxy Watch Ultra (`WEAR-001` / `WEAR-006` / `WEAR-007` / `WEAR-012`):** Sideload APK, pair/revoke/relink without reinstalling, verify round-screen layouts, rotary scrolling, haptics, auto-send/relaunch-to-stop, offline `WorkManager` delivery with unread History dot, generic approval/reconnect/declined/unknown-outcome flows, and Reply-first conversational undo on confirmations and history turns.
 * **Live Gemini & Vectorize (Notes + Memory + Import + Background Extraction):** Opt in separately to verify real `gemini-embedding-2` (768-dim) embeddings, Vectorize upsert/query/delete across both hashed namespaces, Queue delivery and scheduled outbox recovery, direct-audio Note/Memory tool behavior, single-call Memory import extraction, and deployed Queue background extraction (timing, prompt fidelity, secret exclusion, and downstream indexing).
 * **Deployed dashboard visual check (desktop & mobile):** Visually inspect `/setup/notes` (and confirm `/setup/memories` returns 404), `/setup/memory` (including `Auto` / `Explicit` / `Imported` / `Manual` provenance badges and omitted badges on legacy `NULL` rows), and `/setup/memory/import` (paste, review, conflict/capacity states, completion) in real desktop and mobile viewports.
-* **Experimental Search grounding:** `GEMINI_SEARCH_ENABLED = "true"` enables grounding. Isolated rendering for `search_suggestions_html` still needs implementation and verification on a paid Gemini project.
 
 ### Notes and Memory indexing and rollout
 
@@ -406,7 +411,7 @@ DES-004 covers the responsive Notes and Memory dashboard, import and minimal wat
 
 ## 9. Wave 19: Async Background Memory Extraction
 
-Wave 19 introduced asynchronous background extraction and migration `0014`. Wave 20 moves this work onto Cloudflare Queues with transactional outbox migration `0015`. Incidental personal facts are extracted from completed capture transcripts independently of the main agent loop and `googleSearch`.
+Wave 19 introduced asynchronous background extraction and migration `0014`. Wave 20 moves this work onto Cloudflare Queues with transactional outbox migration `0015`. Incidental personal facts are extracted from completed capture transcripts independently of the main agent loop.
 
 ### 9.1 Explicit Main-Loop Scope & `memorySummary()` Fix
 * **Main-loop tools (`worker/src/tools.ts`, `worker/src/assistant-memory/tools.ts`):** The system prompt and `remember` tool description reserve main-loop `remember` for explicit save requests or corrections to existing memories (`recall` first to obtain `memory_id` and `version`), and `forget` for explicitly identified targets. The agent no longer stalls answering or web search to call `remember` first for passing/incidental facts. `worker/src/assistant-memory/tools.ts` reuses `normalizeMemoryText` and `tokenizeMemoryText` from `importRules.ts`.
@@ -420,7 +425,7 @@ Wave 19 introduced asynchronous background extraction and migration `0014`. Wave
   3. `result.failure === undefined` (note: integration tool errors surfaced solely as `mcpActions[].isError` without `result.failure` are not excluded)
   4. `result.transcript.trim().length > 0`
   5. `!result.actions.some((action) => action.domain === "assistant-memory")` (avoids resurrecting an explicit `forget` or racing an explicit `remember`/update; note: non-mutating/no-op `remember`/`forget` calls emit no `action`)
-  * Grounded web search captures (`result.search_used === true`) **are allowed and expected** to trigger extraction. Replay short-circuits (`priorResponse`, `existingState.response_json`, `saved.response_json`), `McpApprovalRequired`, and `404 context_not_found` skip extraction.
+  * Replay, approval pauses and missing conversation context skip extraction.
 * **Extraction rules, safety, and indexing (`worker/src/assistant-memory/background.ts`):**
   * **Bounds & framing:** `12_000` ms timeout, `maxCandidates = 5`, `maxCandidateLength = 500`, `maxOutputTokens = 1024`. Wraps only the current capture's `result.transcript` (never prior conversation `context`) in `<untrusted_transcript>` tags and passes existing `coreProfile` in `<untrusted_core_profile>` so already-known core facts are skipped, passing `extraTagsToEscape` in both directions to neutralize cross-tag spoofing. Prompt instructs omission of one-off plans, transient states, hypotheticals, questions without stated facts, and all secrets/passwords/API keys/tokens/credentials.
   * **Core default & deduplication:** Forces `core: false` on every extracted candidate so implicit extraction never crowds the ~500-token core profile. Dispatches sequentially via `dispatchAssistantMemory(..., "bg-memory-${index}", "remember", { content, core: false }, { source: "auto" })`, relying on D1 idempotency (`changed: false` for exact duplicates, `ambiguous_target` without overwriting for similar/semantic matches).
@@ -464,7 +469,7 @@ Foreground watch captures request live progress updates and incremental answer d
 
   | Event | Payload | Semantics |
   | :--- | :--- | :--- |
-  | `stage` | `{ stage: "analyzing" \| "loading_tools" \| "running_tool" \| "searching_web" \| "generating", label: string }` | Sanitized Layer 1 progress label (deduplicated for consecutive identical stage/label pairs). |
+  | `stage` | `{ stage: "analyzing" \| "loading_tools" \| "running_tool" \| "generating", label: string }` | Sanitized Layer 1 progress label (deduplicated for consecutive identical stage/label pairs). |
   | `transcript` | `{ text: string }` | Provisional spoken utterance, emitted at most once per stream (early on Turn 0 tool call when usable, or from final JSON otherwise). |
   | `answer_delta` | `{ text: string }` | Incremental unescaped answer text; append verbatim including whitespace. |
   | `result` | Full `CaptureResponse` | Terminal success event. `result.transcript` is authoritative. |
@@ -477,19 +482,18 @@ Foreground watch captures request live progress updates and incremental answer d
 
 ### 10.2 Best-Effort Initial `transcript` Injection & Reconciliation
 
-* **When enabled:** On Turn 0 only of a live (non-journaled, non-searched) SSE **audio** capture (`isInitialLiveAudioTurn` in `worker/src/agent.ts`), declarations sent to Gemini (`load_tools`, native Note/Memory tools, and any exposed MCP tools) are cloned with an added required string parameter `transcript` instructing Gemini to include the full spoken utterance in its original language.
-* **Collision skipping & scope:** Any declaration whose `parameters.properties` already defines `transcript` is skipped untouched to preserve its real argument. Built-in `googleSearch`, later turns, journaled replays, and JSON-mode requests are never augmented. No separate transcription/STT Gemini call is made.
+* **When enabled:** On Turn 0 only of a live (non-journaled) SSE **audio** capture (`isInitialLiveAudioTurn` in `worker/src/agent.ts`), declarations sent to Gemini (`load_tools`, native Note/Memory tools, and any exposed MCP tools) are cloned with an added required string parameter `transcript` instructing Gemini to include the full spoken utterance in its original language.
+* **Collision skipping & scope:** Any declaration whose `parameters.properties` already defines `transcript` is skipped untouched to preserve its real argument. Later turns, journaled replays, and JSON-mode requests are never augmented. No separate transcription/STT Gemini call is made.
 * **Validation, stripping & privacy:** Before tool validation, approval, journaling, argument hashing, logging, or dispatch, `stripInjectedTranscript()` removes only the injected `transcript` key from augmented calls while preserving call IDs and thought signatures. Only a nonblank string within `16_384` chars (`MAX_EARLY_TRANSCRIPT_CHARS`) is accepted; missing, blank, malformed, or oversized values do not invalidate the tool call.
-* **Single-emit & authoritative reconciliation:** At most one `transcript` event is emitted per stream. When usable on Turn 0, it is emitted *before* `loading_tools`, `running_tool`, or dispatch. Otherwise (direct answer, search-only turn, or invalid/missing injected metadata), it falls back to the final JSON `"transcript"` field. The terminal `result.transcript` (persisted in D1 history) is always authoritative even when it differs from the earlier provisional transcript.
+* **Single-emit & authoritative reconciliation:** At most one `transcript` event is emitted per stream. When usable on Turn 0, it is emitted *before* `loading_tools`, `running_tool`, or dispatch. Otherwise (direct answer, or invalid/missing injected metadata), it falls back to the final JSON `"transcript"` field. The terminal `result.transcript` (persisted in D1 history) is always authoritative even when it differs from the earlier provisional transcript.
 * **Redaction:** `stage` labels and console logs never include API keys, OAuth tokens, raw tool arguments, tool outputs, transcripts, or memory contents. Connection display names in stage labels are sanitized and capped at `40` chars.
 
 ### 10.3 Live vs Buffered `answer_delta` Eligibility
 
-* Gemini SSE calls use `streamGeminiGenerateContent()` (`:streamGenerateContent?alt=sse`, `worker/src/utils/http.ts`) with bounded frame/stream sizes (`512 KiB` / `2 MiB`) and merge chunks into the standard `GeminiGenerateResponse` (including `usageMetadata.promptTokenCount`, `groundingMetadata`, `finishReason`, and function/server-tool parts).
+* Gemini SSE calls use `streamGeminiGenerateContent()` (`:streamGenerateContent?alt=sse`, `worker/src/utils/http.ts`) with bounded frame/stream sizes (`512 KiB` / `2 MiB`) and merge chunks into the standard `GeminiGenerateResponse` (including `usageMetadata.promptTokenCount`, `finishReason`, and function-call parts).
 * `createStreamingJsonExtractor()` (`worker/src/utils/streamingJson.ts`) incrementally extracts `"transcript"` and unescaped `"answer"` chunks across arbitrary chunk splits (escapes, `\uXXXX`, UTF-16 surrogate pairs). It stops producing candidates without throwing on unexpected key ordering, markdown fences/prose before JSON, malformed JSON, or buffer overflow, leaving validation to `parseModelJson`.
-* **`canStreamFinalJson` gate (`worker/src/agent.ts`):** Candidates are forwarded live pre-EOF *only* when `!previous && tools.length === 0 && !allowSearch && !sawServerSearch && lastCorrectionReason === null`.
-* **Current behavior (important):** Today, `MEMORY_TOOLS` and `ASSISTANT_MEMORY_TOOLS` remain declared on every turn, so `tools.length` is always non-zero and `canStreamFinalJson` is `false` on every current capture turn. Consequently, **`answer_delta` events are buffered** (up to `65_536` chars) until the complete turn passes tool-call, retry, grounded attribution, and `parseModelJson` checks, then flushed in order immediately before `result`. No extra model call is added solely for streaming; `stage` events and the early injected `transcript` stream live before tool execution.
-* **Safety guarantees:** Late `functionCall` parts, discovery/mixed-search retries, grounded search attribution failures, or invalid JSON discard all buffered candidates so unvalidated or unattributed partial text never escapes.
+* **Current behavior (important):** Today, `MEMORY_TOOLS` and `ASSISTANT_MEMORY_TOOLS` remain declared on every turn, so `tools.length` is always non-zero and `canStreamFinalJson` is `false` on every current capture turn. Consequently, **`answer_delta` events are buffered** (up to `65_536` chars) until the complete turn passes tool-call, retry, and `parseModelJson` checks, then flushed in order immediately before `result`. No extra model call is added solely for streaming; `stage` events and the early injected `transcript` stream live before tool execution.
+* Late function calls, rejected discovery and invalid JSON discard buffered text before it reaches the watch.
 
 ### 10.4 Disconnect Safety, `waitUntil` Limit & Lease Recovery
 
@@ -500,11 +504,7 @@ Foreground watch captures request live progress updates and incremental answer d
   2. Active unexpired leases return conflict (`409 capture_in_progress` for SSE; `502 upstream_error` for JSON).
   3. After the 60-second lease expires, `claimCaptureState()` atomically reclaims the row. Journaled `capture_journal_steps` and `mcp_execution_invocations` prevent duplicate writes and preserve `write_outcome_unknown` safeguards.
   4. `releaseCaptureLease()` and conditional updates require matching `lease_token`, so a stale owner cannot overwrite or clear a newer claim.
-* **Grounded `!shouldSave` / `threadDeleted` edge case (`worker/src/capture-routes.ts`):** When a capture finishes without saving to history (`!shouldSave`, e.g., no answer/actions/durable context; `awaitingAuthorization` returns `403` early before `saveCaptureResponse()` and does not enter the `!shouldSave` save path) or its conversation thread was deleted mid-flight (`threadDeleted`), `saveCaptureResponse()` persists:
-  * `responseJson: result.search_used ? null : JSON.stringify(persistedResponse)`
-  * `responseStatus: result.search_used ? null : (failure ? failureStatus(failure.error) : 200)`
-  * `searchBlockJson` (when `result.search_used`), containing only non-answer metadata (`capture_id`, `actions`, optional `mcp_actions`), plus `extractionTranscript` when `extract && !threadDeleted`.
-  * Grounded answer text is therefore never stored in `capture_state` for replay; retries return `409 search_replay_unavailable` merged with `search_block_json`. `markCaptureSearchNonreplayable()` uses `COALESCE(?, search_block_json)`, so `blockJson: null` never overwrites an existing value; `canRetryGroundedCompletion = extract && Boolean(searchBlockJson)` skips the redundant `UPDATE capture_state` call in `finalizeCaptureLease()`.
+* Captures without a saved history turn use the ordinary capture response and status for retries. A deleted thread stays deleted.
 
 ### 10.5 `409 capture_in_progress` (SSE) vs `502 upstream_error` (JSON)
 
@@ -521,7 +521,7 @@ Both isolate-local `inFlight` contention and cross-isolate D1 `!claimed` active-
 
 - [ ] **Live stage progression:** Trigger a multi-step audio request on the watch (e.g., Google Calendar lookup + answer) and confirm `Thinking...` → `Loading Google Calendar...` → `Checking Google Calendar...` → answer transition smoothly on the round display.
 - [ ] **Early provisional transcript & final correction:** Confirm the spoken transcript appears while the tool call is still running, remains visible across stage updates into `StreamingAnswer`, and updates to the authoritative final transcript when `result` arrives.
-- [ ] **Direct answer & search-only fallback:** Confirm general knowledge and grounded search questions work cleanly without an early tool-call transcript and display the final answer (and search globe/count when grounded) without visual flicker.
+- [ ] Verify a direct answer without tools and a web lookup via MCP. Check that tool progress and the final transcript appear without partial tool payloads.
 - [ ] **Approval mid-flow:** Trigger an `Ask` or server-elicitation write; verify transition straight to `ApprovalRequired`, and test both `Allow once` and `Deny`.
 - [ ] **Disconnect & background recovery:** Start a streaming capture, drop Wi-Fi/Bluetooth mid-flight, confirm the watch queues the capture (`QueuedOffline` / `"Still working…"`), reconnect, and verify `UploadCaptureWorker` (`Accept: application/json`) reconciles the saved result or approval prompt without duplicate writes.
 - [ ] **Cancel & stale callback safety:** Cancel or start a new capture mid-stream and confirm no stale `stage`, `transcript`, or `answer_delta` events overwrite the active UI.
@@ -540,7 +540,7 @@ One tap stops an active foreground capture. The watch immediately freezes incomi
   | Status | Body | Semantics |
   | :--- | :--- | :--- |
   | `202` | `{ "status": "stopping", "client_capture_id": "<UUID>" }` | Stop is durably recorded and finalization is still pending (e.g., active unexpired lease or in-flight write settling). |
-  | `200` | Full `CaptureResponse` (`outcome: "stopped"`, or original completed capture outcome) | Settled authoritative outcome. Grounded stopped replays return `200` (not `409 search_replay_unavailable`). If a capture completed before Stop was recorded, the completed outcome wins unchanged. |
+  | `200` | Full `CaptureResponse` (`outcome: "stopped"`, or original completed capture outcome) | Settled authoritative outcome. If a capture completed before Stop was recorded, the completed outcome wins unchanged. |
   | `404` | `{ "error": "context_not_found", "display_summary": "Conversation unavailable" }` | Capture belongs to a deleted conversation or its parent conversation was deleted with no committed side effects. |
   | `400` | `{ "error": "invalid_request", "display_summary": "Invalid request" }` | Invalid content type, body size/JSON, or non-UUID `client_capture_id`. |
   | `401` | `{ "error": "unauthorized", ... }` | Missing or invalid device Bearer token. |
@@ -548,12 +548,11 @@ One tap stops an active foreground capture. The watch immediately freezes incomi
 
 ### 11.2 Server Cutoff & Durable Serialization
 
-* **Schema (`worker/migrations/0019_capture_stop.sql`):** Adds four nullable columns to `capture_state`:
+* **Schema (`worker/migrations/0019_capture_stop.sql`):** After migration 0021, three nullable stop fields remain in `capture_state`:
   * `stop_requested_at TEXT`
   * `previous_client_capture_id TEXT`
   * `stopped_transcript TEXT`
-  * `search_source_count INTEGER`
-* **Atomic stop tombstone & completion-first race (`requestCaptureStop` in `worker/src/db.ts`):** Inserts an early-stop tombstone (when no row exists yet) or sets `stop_requested_at = COALESCE(stop_requested_at, now)` on an unsettled row in a single batch. Guards exclude rows with `response_json IS NOT NULL`, grounded completed rows, active history turns, and `deleted_conversation_captures`, so a completed capture always wins over a late Stop.
+* **Atomic stop tombstone & completion-first race (`requestCaptureStop` in `worker/src/db.ts`):** Inserts an early-stop tombstone (when no row exists yet) or sets `stop_requested_at = COALESCE(stop_requested_at, now)` on an unsettled row in a single batch. Guards exclude rows with `response_json IS NOT NULL`, active history turns, and `deleted_conversation_captures`, so a completed capture always wins over a late Stop.
 * **Work admission & lease guards:** `admitCaptureWork()` performs a primary-pinned D1 check (`lease_token = ? AND stop_requested_at IS NULL AND response_json IS NULL`) before every Gemini request, correction, retry, discovery call, and individual tool dispatch (native Note, Assistant Memory, and MCP), again after awaits and immediately before external dispatch. `saveHistoryTurn()` and `saveCaptureResponse()` enforce the same `lease_token` and `stop_requested_at IS NULL` conditions when `requireNotStopped: true`.
 * **In-flight cancellation & batch cutoff:** When Stop is recorded in the same isolate, `inFlightControllers` aborts the capture's `AbortController` with `CaptureStoppedError`, cancelling the active Gemini SSE reader immediately and suppressing late deltas/tool calls/approval prompts. Across isolates, the configured CAPTURE_COORDINATOR Durable Object serializes Stop and outbound requests by user and capture ID. It checks D1 and starts each Gemini, embedding, MCP or OAuth request before releasing the mutex. Stop can commit while a provider response is pending. The deployment requires the binding and its Wrangler migration. Unbound test environments use direct dispatch. Pending approvals are invalidated via `invalidatePendingApprovalsForCapture()`.
 * **Already-dispatched writes & approval resubmission:** A write that already passed pre-dispatch admission is allowed to settle without a second Gemini turn or automatic retry. Confirmed outcomes (`confirmed_action_count`, `mcp_actions`, `actions`) or uncertain outcomes (`write_outcome_unknown`) are preserved. If Stop wins during an `X-Approval-Id` / `X-Approval-Decision: allow_once` resubmission (e.g., before remote MCP dispatch completes), the pending approval is cancelled with error code `approval_invalidated`, zero remote MCP calls execute, and subsequent retries return `outcome: "stopped"`.
@@ -597,3 +596,14 @@ Use local fixtures for each check. Record the device, viewport in dp, font scale
 - [x] **Emulator (192×192 dp, font scale 1.4, touch):** Verified `BoxWithConstraints` scaling with zero Back/Reply overlap (`08_large_font_192dp`), reaching bottom `maxValue`, live stream drag-back canceling auto-follow, delta + corrected transcript anchoring within 1 px, and capture replacement resetting scroll/auto-follow.
 - [x] **Emulator (`mainClock` controlled):** Verified coffee rest (`04_coffee_rest_240dp`), text-only scrolling (`05_coffee_text_only_240dp`: exact 7 complete lines, controls disabled/hidden), restored controls (`06_coffee_restored_240dp`: middle 5 lines, ≤ 1 px anchor drift mid-fade and restored), renewed scroll resetting the 500 ms timer, first tap consuming and restoring controls, and second tap triggering Reply. Single labeled `"Back"` accessibility target verified (48 dp hit target wrapping 44 dp circle).
 - [ ] **Physical watch:** Verify hardware round bezel, crown/rotary haptics, TalkBack focus traversal, system Back while hidden, reduced motion (`ANIMATOR_DURATION_SCALE = 0`), and live streaming-to-completion transition on device.
+
+## Wave 26 rollout
+
+Web lookup uses ordinary MCP discovery, tool permissions, progress, journals and approvals. Configure a remote server in Integrations and grant only needed tools. No connection is required for general questions. Treat results as untrusted data and keep relevant links with answers. Check the provider’s usage and retention rules before enabling a tool.
+
+Migration 0021 strips native search fields from saved responses. Existing conversation history remains available. For a formerly guarded capture without a usable live history response, the migration retains a durable HTTP 409 receipt (`capture_retired`) with recorded actions and discards the old answer. An interrupted Stop stays protected for normal reconciliation. These records prevent stale clients from repeating a write after the previous expiry. A retired response requires checking the destination before issuing a new request.
+
+1. Stage matching Worker and watch builds. Back up D1, pause new captures, drain active work and resolve outstanding approvals or uncertain writes against the external service. Record a final consistent backup before migration.
+2. Apply migrations through 0021. Verify counts, foreign keys and replay protection for existing capture IDs. Keep older binaries offline after the schema change.
+3. Deploy the matching Worker, remove the retired `GEMINI_SEARCH_ENABLED` variable from Cloudflare and update the watch. Test a direct question without integrations, an MCP lookup and a controlled approved action. Retry the capture ID and verify only one write before reopening traffic.
+4. If checks fail, keep traffic paused. Reconcile external effects from smoke tests before restoring the backup with the matching previous Worker and watch. Do not replay external writes from a restored queue without checking their outcomes.

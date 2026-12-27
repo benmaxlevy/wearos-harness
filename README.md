@@ -23,13 +23,18 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
      - Optional rotation keyring: `INTEGRATION_ENCRYPTION_KEYS="v1:<old>,v2:<new>"` (the last entry is active for new encryptions while older versions remain readable until re-encrypted). When `[secrets].required` is configured in `worker/wrangler.toml`, `wrangler dev` ignores unlisted `.dev.vars` keys, so temporarily add `INTEGRATION_ENCRYPTION_KEYS` there if testing rotation locally.
 2. The `npm run dev` script supplies local variable defaults; [`worker/wrangler.toml`](worker/wrangler.toml) retains them as commented examples. Manage deployed values in **Workers & Pages → wearos-harness → Settings → Variables and Secrets**. `keep_vars = true` preserves dashboard variables on deploy; keep dashboard-managed variables out of the active `[vars]` section:
    - `GEMINI_MODEL = "gemini-3.5-flash-lite"`
-   - `GEMINI_SEARCH_ENABLED = "true"` enables experimental Search grounding; isolated grounded search-suggestion rendering still needs verification.
    - `GOOGLE_SIGNIN_REDIRECT_URI = "http://localhost:8787/setup/callback"`
    - `ENROLLMENT_MODE = "open"` in the template; set `ENROLLMENT_MODE = "restricted"` (along with `ALLOWED_GOOGLE_SUBS` as a secret) for a private owner-only deployment.
    - Optional overrides (supported in `worker/src/types/env.ts`, unset by default): `MCP_OAUTH_REDIRECT_URI` (defaults to `<origin>/setup/integrations/oauth/callback`) and `MCP_OAUTH_CLIENT_METADATA_URL` (defaults to `<origin>/oauth/client-metadata.json`).
    - `[secrets].required` lists `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INTEGRATION_ENCRYPTION_KEY`, and `ALLOWED_GOOGLE_SUBS`.
 3. In Google Cloud Console for the **sign-in** OAuth client, register `http://localhost:8787/setup/callback` (and `https://<worker-domain>/setup/callback` for production). No deployment-wide Tasks/Calendar scopes are required on this sign-in client.
 4. In the dashboard, set the deployed variables and add `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INTEGRATION_ENCRYPTION_KEY`, and `ALLOWED_GOOGLE_SUBS` as secrets (also `INTEGRATION_ENCRYPTION_KEYS` during rotation). Select **Deploy** to apply dashboard changes. From `worker/`, run `npx wrangler deploy` to deploy the code while preserving these values. For local variable overrides, run `npx wrangler dev --var NAME:value` with the desired values; unlisted `.dev.vars` entries are ignored while `[secrets].required` is configured.
+
+### Optional web search
+
+In **Integrations**, add a trusted HTTPS MCP server that offers web search. Choose the authentication method documented by its operator, discover the catalog and enable only the read tools you need. Keep writes set to **Ask** while testing. Try a current factual question and check the source links, then try a lookup followed by an approved action. The assistant can answer general questions without a search connection. For time-sensitive facts it should explain when verification is unavailable.
+
+**Upgrading an existing deployment?** Follow the [coordinated rollout](docs/design-doc.md#wave-26-rollout) before applying migration 0021.
 
 ### 2. Apply D1 Migrations & Start the Local Worker
 
@@ -40,7 +45,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0018_notification_targets.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0021_remove_gemini_grounding.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -168,7 +173,7 @@ The CD workflow publishes the tested debug APK to its run's **Artifacts** sectio
 
 ### Notes and Memory search deployment
 
-Apply D1 migrations `0001`–`0018` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
+Apply D1 migrations `0001`–`0021` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
 
 From `worker/`, provision the required Cloudflare resources for a new environment:
 

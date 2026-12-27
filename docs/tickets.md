@@ -1997,9 +1997,16 @@ This breaking release retires native Google Search throughout the Worker, dashbo
 
 This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`, retired on branch reset). Earlier grounding requirements are historical. Ship the schema, Worker and watch changes together.
 
+### Verification
+
+- Terra implementation and review covered the Worker, data migration, dashboard and watch. Review fixes preserve interrupted Stops, discard unexpected block fields and protect retired capture IDs from duplicate writes after their old expiry.
+- The mocked MCP scenarios cover dependent lookups, a conditional task, extraction into a note, conflicting venue information, hostile tool output and lookup failure. Scripted responses verify tool dispatch and data flow. Autonomous selection by a live model remains unverified.
+- Worker typecheck and all 490 tests passed. Both D1 migration paths passed locally. Wrangler applied all 21 migrations to a fresh database with no foreign-key violations. The ARM debug build and 147 Wear unit tests passed. All 11 `AnswerReadingScreenTest` cases passed on the Android 17 round emulator at 480 × 480 px and 320 dpi, including the 192 dp large-font fixture.
+- Live provider lookup, approved writes, hardware behavior and deployment remain separate checks. Follow the [coordinated rollout](design-doc.md#wave-26-rollout).
+
 ### `WKR-083` — Remove native Search from Gemini requests and the agent loop
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** None
 - **Files:** `worker/src/{agent,tools}.ts`, `worker/src/types/{gemini,env}.ts`, `worker/package.json`, `worker/wrangler.toml`, request and agent tests.
 - Remove the Search toggle, local defaults, built-in tool declaration, server invocation configuration, grounding detection, query and suggestion extraction, source counting, mixed-response retries and related diagnostics. Preserve generic function calls, discovery, transcript handling and usage accounting.
@@ -2008,7 +2015,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WKR-084` — Unify capture streaming, stop and recovery
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-083`
 - **Files:** `worker/src/{agent,capture-routes,capture-errors,db}.ts`, `worker/src/types/{capture,env}.ts`, `worker/src/utils/http.ts`, capture and streaming tests.
 - Remove search-specific stages, errors, nonreplayable journal markers, completion predicates, response suppression and recovery branches. Use ordinary tool progress, invocation journals and saved responses. Keep buffering needed to prevent rejected tool calls or incomplete JSON from leaking into the answer.
@@ -2017,7 +2024,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WKR-085` — Remove grounding fields from D1 and the public API
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-084`
 - **Files:** `worker/migrations/0021_remove_gemini_grounding.sql`, `worker/src/{db,history,history-routes,capture-routes}.ts`, related types, migration fixtures and tests.
 - Drop `search_nonreplayable`, `search_block_json` and `search_source_count` from `capture_state`, plus `search_used` and `search_source_count` from `conversation_turns`. Leave previous migrations intact. Remove search metadata and suggestion HTML from API contracts, SQL bindings, cached responses and saved JSON. Do not add runtime fallback readers.
@@ -2026,7 +2033,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WKR-086` — Select connected tools by capability
 
-- **Status:** `TODO` (general system prompt and prompt tests updated, scenario tests pending)
+- **Status:** `DONE`
 - **Depends on:** None for prompt work. Verify against `WKR-083` and `WKR-084`.
 - **Files:** `worker/src/{tools,agent}.ts`, `worker/test/{tools,agent}.test.ts`, mocked MCP fixtures.
 - For changing public facts, choose an available lookup by capability. Prefer authoritative sources, preserve relevant links and reuse existing findings. Search again only when additional information, clarification or verification is needed. If verification is unavailable, explain the limitation and avoid dependent writes. Ordinary questions remain answerable without integrations.
@@ -2035,7 +2042,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WKR-087` — Remove dashboard search indicators
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-085`
 - **Files:** `worker/src/ui/historyView.ts`, associated styles and dashboard tests.
 - Remove native search pills, source counts and grounding-specific rendering. Retain ordinary answer text, safe source links, MCP summaries, memory indicators, stopped states, token charts and deletion controls.
@@ -2043,7 +2050,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WEAR-030` — Remove watch grounding UI and wire fields
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-085`
 - **Files:** Wear `WorkerApiClient.kt`, `CaptureState.kt`, `CaptureController.kt`, `CaptureActivity.kt`, `HistoryAnswerMapper.kt`, relevant unit and instrumentation tests.
 - Remove search DTO fields, mapping, globe, source counts, search-only stage and error handling. Reuse generic MCP progress, approval, answer, confirmation and history views. Remove unused icons and spacing while keeping memory indicators and readable links.
@@ -2051,7 +2058,7 @@ This replaces the earlier Wave 26 proposal (`WKR-078`–`WKR-082` and `WEAR-029`
 
 ### `WKR-088` — Verify the breaking release and update deployment instructions
 
-- **Status:** `TODO`
+- **Status:** `DONE` (local verification complete, live checks pending)
 - **Depends on:** `WKR-086`, `WKR-087`, `WEAR-030`
 - **Files:** `README.md`, `docs/design-doc.md`, setup and deployment references, Worker integration tests.
 - Replace active grounding guidance with optional remote MCP setup, least-privilege tool selection and behavior without a provider. Audit runtime code, fixtures, configuration and client contracts for leftover grounding support. Keep historical migrations and ticket records.
