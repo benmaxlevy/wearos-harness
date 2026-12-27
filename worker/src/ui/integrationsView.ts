@@ -14,6 +14,7 @@ import type {
   OAuthProfileView,
   ToolSchemaDiagnostic,
 } from "../types/integrations";
+import { sanitizeMcpInputSchemaForGemini } from "../integrations/schema";
 import { escapeHtml, formatTimestampHtml, renderPageShell, type PageNavContext } from "./layout";
 
 const AUTH_MODE_LABELS: Record<McpAuthMode, string> = {
@@ -22,8 +23,6 @@ const AUTH_MODE_LABELS: Record<McpAuthMode, string> = {
   token: "Token / API key",
   oauth: "OAuth 2.0",
 };
-
-const UNSUPPORTED_SCHEMA_KEYWORDS = ["$ref", "oneOf", "anyOf", "allOf", "not", "patternProperties"] as const;
 
 function renderIntegrationStatusBadge(status: McpConnectionStatus): string {
   switch (status) {
@@ -106,44 +105,12 @@ function extractAnnotationHints(
   };
 }
 
-function scanUnsupportedKeyword(value: unknown, depth: number): string | undefined {
-  if (depth > 8 || value === null || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  for (const key of UNSUPPORTED_SCHEMA_KEYWORDS) {
-    if (key in record) {
-      return `Schema uses ${key}, which may not be compatible with model declarations.`;
-    }
-  }
-  if (record.additionalProperties && typeof record.additionalProperties === "object") {
-    return "Schema uses object additionalProperties, which may not be compatible with model declarations.";
-  }
-  if (record.properties && typeof record.properties === "object" && !Array.isArray(record.properties)) {
-    for (const propSchema of Object.values(record.properties as Record<string, unknown>)) {
-      const nested = scanUnsupportedKeyword(propSchema, depth + 1);
-      if (nested) return nested;
-    }
-  }
-  if (record.items && typeof record.items === "object") {
-    const nestedItems = scanUnsupportedKeyword(record.items, depth + 1);
-    if (nestedItems) return nestedItems;
-  }
-  return undefined;
-}
-
 function inspectToolSchemaDiagnostic(
   schema: Record<string, unknown>,
 ): IntegrationToolSchemaDiagnostic {
-  if (schema.type !== undefined && schema.type !== "object") {
-    return {
-      supported: false,
-      reason: `Root input schema type "${String(schema.type)}" must be "object".`,
-    };
-  }
-  const unsupported = scanUnsupportedKeyword(schema, 0);
-  if (unsupported) {
-    return { supported: false, reason: unsupported };
+  const sanitized = sanitizeMcpInputSchemaForGemini(schema);
+  if (!sanitized.ok) {
+    return { supported: false, reason: sanitized.failure.message };
   }
   return { supported: true };
 }
@@ -1305,18 +1272,9 @@ export function renderToolPermissionsHtml(input: {
           .map((tool) => {
             const hints = extractAnnotationHints(tool.annotations);
             const catalogDiag = catalogDiagnosticsByTool.get(tool.toolName);
-            const fallbackDiagnostic = inspectToolSchemaDiagnostic(tool.inputSchema);
-            const diagnostic = catalogDiag
-              ? {
-                  supported: false,
-                  reason:
-                    catalogDiag.reason === "unsupported_root_schema" &&
-                    !fallbackDiagnostic.supported &&
-                    fallbackDiagnostic.reason
-                      ? fallbackDiagnostic.reason
-                      : catalogDiag.message,
-                }
-              : fallbackDiagnostic;
+            const diagnostic: IntegrationToolSchemaDiagnostic = catalogDiag
+              ? { supported: false, reason: catalogDiag.message }
+              : inspectToolSchemaDiagnostic(tool.inputSchema);
             const hintPills: string[] = [];
             if (hints.readOnly) hintPills.push('<span class="hint-pill hint-readonly">Read-only hint</span>');
             if (hints.destructive) hintPills.push('<span class="hint-pill hint-destructive">Destructive hint</span>');

@@ -875,7 +875,8 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(toolsHtml1).toContain("Read-only hint");
     expect(toolsHtml1).toContain("Destructive hint");
     expect(toolsHtml1).toContain("Schema notice");
-    expect(toolsHtml1).toContain("oneOf");
+    expect(toolsHtml1).toContain("Tool inputSchema root must have type &quot;object&quot;");
+    expect(toolsHtml1).not.toContain("Schema uses oneOf");
     expect(toolsHtml1).toContain('class="policy-btn is-allow is-active" aria-pressed="true"');
     expect(toolsHtml1).toContain('class="policy-btn is-ask is-active" aria-pressed="true"');
 
@@ -1467,5 +1468,116 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(toolsHtml).toContain("1 enabled tool on this server is currently excluded from the assistant.");
     expect(toolsHtml).toContain("Excluded (limit)");
     expect(toolsHtml).toContain("Excluded because dynamic tool limit (48) was reached");
+  });
+
+  it("aligns schema notices with parametersJsonSchema support and escapes diagnostic text", async () => {
+    const user = await signIn("sub-schema-diag", "schema-diag@example.com");
+    const conn = await createConnection(db, user.userId, {
+      name: "Advanced Schema MCP",
+      endpointUrl: "https://schema.example.com/mcp",
+      authMode: "none",
+    });
+
+    const supportedComplexSchema = {
+      type: "object",
+      $defs: {
+        Tag: { type: "string", minLength: 1 },
+      },
+      properties: {
+        nullableQuery: { anyOf: [{ type: "string" }, { type: "null" }] },
+        mode: { oneOf: [{ type: "string", enum: ["fast"] }, { type: "integer" }] },
+        combined: { allOf: [{ type: "string" }, { minLength: 2 }] },
+        excluded: { not: { type: "null" } },
+        tag: { $ref: "#/$defs/Tag" },
+        labels: { type: "object", additionalProperties: { type: "string" } },
+        dynamic: { type: "object", patternProperties: { "^x-": { type: "string" } } },
+      },
+    };
+
+    await saveConnectionCatalog(db, user.userId, conn.id, {
+      tools: [
+        {
+          name: "advanced_enabled",
+          description: "Uses supported JSON Schema features",
+          inputSchema: supportedComplexSchema,
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: "advanced_denied",
+          description: "Denied tool using supported JSON Schema features",
+          inputSchema: supportedComplexSchema,
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: "root_oneof_denied",
+          description: "Denied tool with root oneOf missing object type",
+          inputSchema: { oneOf: [{ type: "object" }] },
+        },
+        {
+          name: "xss_ref_enabled",
+          description: "Enabled tool with hostile external ref",
+          inputSchema: {
+            type: "object",
+            properties: {
+              bad: { $ref: 'https://evil.example/<img src=x onerror="alert(1)">' },
+            },
+          },
+        },
+        {
+          name: "xss_ref_denied",
+          description: "Denied tool with hostile external ref",
+          inputSchema: {
+            type: "object",
+            properties: {
+              bad: { $ref: 'https://evil.example/<script>alert(2)</script>' },
+            },
+          },
+        },
+      ],
+    });
+
+    // Deny selected tools so they bypass buildDynamicToolCatalog and exercise fallback inspection
+    for (const toolName of ["advanced_denied", "root_oneof_denied", "xss_ref_denied"]) {
+      expect(
+        (
+          await req(
+            `/setup/integrations/${conn.id}/tools/permission`,
+            formBody({ csrf_token: user.csrf, tool_name: toolName, permission: "deny" }),
+            user.jar,
+          )
+        ).status,
+      ).toBe(303);
+    }
+
+    const toolsHtml = await (await req(`/setup/integrations/${conn.id}/tools`, {}, user.jar)).text();
+    const cards = toolsHtml.split('<article class="card tool-card">').slice(1);
+    const getCard = (toolName: string): string => {
+      const found = cards.find((card) => card.includes(`<div class="tool-name">${toolName}</div>`));
+      expect(found).toBeTruthy();
+      return found!;
+    };
+
+    // Only the single enabled invalid tool counts as excluded from the assistant
+    expect(toolsHtml).toContain("1 enabled tool on this server is currently excluded from the assistant.");
+
+    // Property-level combinators, local $ref, patternProperties, and object additionalProperties produce no notice
+    expect(getCard("advanced_enabled")).not.toContain("Schema notice");
+    expect(getCard("advanced_denied")).not.toContain("Schema notice");
+
+    // Root-level oneOf without type: "object" still warns via fallback inspection
+    const rootOneOfCard = getCard("root_oneof_denied");
+    expect(rootOneOfCard).toContain("Schema notice");
+    expect(rootOneOfCard).toContain("Tool inputSchema root must have type &quot;object&quot;");
+
+    // Diagnostic messages are HTML-escaped on both catalogDiagnostics and fallback paths
+    const enabledXssCard = getCard("xss_ref_enabled");
+    expect(enabledXssCard).toContain("Schema notice");
+    expect(enabledXssCard).not.toContain("<img src=x");
+    expect(enabledXssCard).toContain("https://evil.example/&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+
+    const deniedXssCard = getCard("xss_ref_denied");
+    expect(deniedXssCard).toContain("Schema notice");
+    expect(deniedXssCard).not.toContain("<script>alert(2)");
+    expect(deniedXssCard).toContain("https://evil.example/&lt;script&gt;alert(2)&lt;/script&gt;");
   });
 });
