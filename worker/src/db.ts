@@ -395,7 +395,6 @@ export async function revokeDeviceForUser(
 const OUTBOX_RETAINED_CAPTURE_STATE = "EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_state.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_state.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))";
 const OUTBOX_RETAINED_JOURNAL_STEP = "EXISTS (SELECT 1 FROM outbox o WHERE o.user_id=capture_journal_steps.user_id AND o.job_type='memory.extract' AND o.dedupe_key=capture_journal_steps.client_capture_id AND (o.status IN ('pending','published','processing') OR (o.status='failed' AND o.payload_json<>'{}')))";
 const ACTIVE_HISTORY_TURN_EXISTS = "EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations c ON c.user_id=t.user_id AND c.conversation_id=t.conversation_id WHERE t.user_id=capture_state.user_id AND t.client_capture_id=capture_state.client_capture_id AND c.deleted_at IS NULL)";
-const GROUNDED_COMPLETED_EXPR = "(capture_state.search_nonreplayable = 1 AND capture_state.search_block_json IS NOT NULL)";
 
 /** Atomically claims a capture row and lease (or takes over an expired lease) after pruning expired entries. */
 export async function claimCaptureState(
@@ -419,11 +418,11 @@ export async function claimCaptureState(
       .prepare(
         `INSERT INTO capture_state (
            user_id, client_capture_id, capture_id, fingerprint,
-           search_nonreplayable, search_block_json, response_json, response_status,
+           response_json, response_status,
            in_flight_until, lease_token, created_at, expires_at,
-           stop_requested_at, previous_client_capture_id, stopped_transcript, search_source_count
+           stop_requested_at, previous_client_capture_id, stopped_transcript
          )
-         VALUES (?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL)
+         VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL)
          ON CONFLICT(user_id, client_capture_id) DO UPDATE SET
            in_flight_until = excluded.in_flight_until,
            lease_token = excluded.lease_token,
@@ -476,11 +475,11 @@ export async function requestCaptureStop(
       .prepare(
         `INSERT INTO capture_state (
            user_id, client_capture_id, capture_id, fingerprint,
-           search_nonreplayable, search_block_json, response_json, response_status,
+           response_json, response_status,
            in_flight_until, lease_token, created_at, expires_at,
-           stop_requested_at, previous_client_capture_id, stopped_transcript, search_source_count
+           stop_requested_at, previous_client_capture_id, stopped_transcript
          )
-         SELECT ?, ?, ?, '', 0, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL
+         SELECT ?, ?, ?, '', NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL
          WHERE NOT EXISTS (
            SELECT 1 FROM conversation_turns t
            JOIN conversations c ON c.user_id = t.user_id AND c.conversation_id = t.conversation_id
@@ -494,7 +493,6 @@ export async function requestCaptureStop(
            stop_requested_at = COALESCE(capture_state.stop_requested_at, excluded.stop_requested_at),
            expires_at = MAX(capture_state.expires_at, excluded.expires_at)
          WHERE capture_state.response_json IS NULL
-           AND NOT ${GROUNDED_COMPLETED_EXPR}
            AND NOT ${ACTIVE_HISTORY_TURN_EXISTS}`,
       )
       .bind(
@@ -535,7 +533,6 @@ export async function claimStopFinalizationLease(
        WHERE user_id = ? AND client_capture_id = ?
          AND stop_requested_at IS NOT NULL
          AND response_json IS NULL
-         AND NOT ${GROUNDED_COMPLETED_EXPR}
          AND NOT ${ACTIVE_HISTORY_TURN_EXISTS}
          AND (in_flight_until IS NULL OR in_flight_until <= ?)
        RETURNING *`,
@@ -681,41 +678,6 @@ export async function addCaptureTokenUsage(
     .run();
 }
 
-/** Marks a capture as grounded/non-replayable so retries cannot regenerate writes. */
-export async function markCaptureSearchNonreplayable(
-  db: D1Database,
-  input: {
-    userId: string;
-    clientCaptureId: string;
-    blockJson?: string | null;
-    expiresAt: string;
-    leaseToken?: string;
-  },
-): Promise<boolean> {
-  const result = input.leaseToken
-    ? await db
-        .prepare(
-          `UPDATE capture_state
-           SET search_nonreplayable = 1,
-               search_block_json = COALESCE(?, search_block_json),
-               expires_at = MAX(expires_at, ?)
-           WHERE user_id = ? AND client_capture_id = ? AND lease_token = ?`,
-        )
-        .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId, input.leaseToken)
-        .run()
-    : await db
-        .prepare(
-          `UPDATE capture_state
-           SET search_nonreplayable = 1,
-               search_block_json = COALESCE(?, search_block_json),
-               expires_at = MAX(expires_at, ?)
-           WHERE user_id = ? AND client_capture_id = ?`,
-        )
-        .bind(input.blockJson ?? null, input.expiresAt, input.userId, input.clientCaptureId)
-        .run();
-  return (result.meta.changes ?? 0) > 0;
-}
-
 /** Persists a capture completion response for idempotent replay, optionally guarded by lease and stop state. */
 export async function saveCaptureResponse(
   db: D1Database,
@@ -726,37 +688,26 @@ export async function saveCaptureResponse(
     responseStatus: number | null;
     expiresAt: string;
     extractionTranscript?: string;
-    searchBlockJson?: string;
-    searchNonreplayable?: boolean;
-    searchSourceCount?: number | null;
     leaseToken?: string;
     requireNotStopped?: boolean;
   },
 ): Promise<boolean> {
   const requireNotStopped = input.requireNotStopped ? 1 : 0;
-  const markNonreplayable = input.searchBlockJson !== undefined || input.searchNonreplayable === true ? 1 : 0;
   const statement = input.leaseToken !== undefined
     ? db
         .prepare(
           `UPDATE capture_state
            SET extraction_transcript = COALESCE(?, extraction_transcript),
-               search_nonreplayable = CASE WHEN ? = 1 THEN 1 ELSE search_nonreplayable END,
-               search_block_json = COALESCE(?, search_block_json),
-               search_source_count = COALESCE(?, search_source_count),
                response_json = ?,
                response_status = ?,
                expires_at = MAX(expires_at, ?)
            WHERE user_id = ? AND client_capture_id = ?
              AND lease_token = ?
              AND response_json IS NULL
-             AND NOT ${GROUNDED_COMPLETED_EXPR}
              AND (? = 0 OR stop_requested_at IS NULL)`,
         )
         .bind(
           input.extractionTranscript ?? null,
-          markNonreplayable,
-          input.searchBlockJson ?? null,
-          input.searchSourceCount ?? null,
           input.responseJson,
           input.responseStatus,
           input.expiresAt,
@@ -769,9 +720,6 @@ export async function saveCaptureResponse(
         .prepare(
           `UPDATE capture_state
            SET extraction_transcript = COALESCE(?, extraction_transcript),
-               search_nonreplayable = CASE WHEN ? = 1 THEN 1 ELSE search_nonreplayable END,
-               search_block_json = COALESCE(?, search_block_json),
-               search_source_count = COALESCE(?, search_source_count),
                response_json = ?,
                response_status = ?,
                expires_at = MAX(expires_at, ?)
@@ -779,9 +727,6 @@ export async function saveCaptureResponse(
         )
         .bind(
           input.extractionTranscript ?? null,
-          markNonreplayable,
-          input.searchBlockJson ?? null,
-          input.searchSourceCount ?? null,
           input.responseJson,
           input.responseStatus,
           input.expiresAt,

@@ -45,8 +45,6 @@ export type TurnRow = {
   answer: string | null;
   created_at: string;
   actions_json: string;
-  search_used: number | null;
-  search_source_count: number | null;
   prompt_tokens: number | null;
   output_tokens: number | null;
 };
@@ -58,8 +56,6 @@ export type HistoryTurn = {
   created_at: string;
   actions: CaptureAction[];
   mcp_actions?: DynamicMcpExecutionSummary[];
-  search_used?: boolean;
-  search_source_count?: number;
   memory_recall_count?: number;
   capture_id?: string;
   error?: string;
@@ -111,13 +107,10 @@ export type SaveTurn = {
   answer?: string;
   createdAt: string;
   actions: CaptureAction[];
-  searchUsed?: boolean;
-  searchSourceCount?: number;
   fingerprint?: string;
   responseJson?: string;
   responseStatus?: number;
   extract?: boolean;
-  searchBlockJson?: string;
   leaseToken?: string;
   requireNotStopped?: boolean;
   persistCaptureStateResponse?: boolean;

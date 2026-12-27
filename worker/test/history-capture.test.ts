@@ -104,91 +104,45 @@ it('reports and caches completed actions in D1 if the thread is deleted during e
   expect(body.conversation_id).toBeUndefined();
   expect(body.mcp_actions).toHaveLength(1);
   expect(await (await capture(followup, root)).json()).toEqual(body);
-
-  // Grounded follow-up whose thread is deleted during execution replays 409 search_replay_unavailable
-  const gRoot = '550e8400-e29b-41d4-a716-446655440020';
-  const gFollowup = '550e8400-e29b-41d4-a716-446655440021';
-  vi.mocked(runCaptureAgent).mockResolvedValueOnce({ status: 'ok', transcript: 'Q', answer: 'A', actions: [], display_summary: 'A', display_subtitle: '' });
-  expect((await capture(gRoot)).status).toBe(201);
-  vi.mocked(runCaptureAgent).mockImplementationOnce(async () => {
-    await deleteConversation(db, 'alice', gRoot, new Date().toISOString());
-    return {
-      status: 'ok',
-      transcript: 'Add task and search',
-      answer: 'Done.',
-      actions: [],
-      mcpActions: [{
-        invocationId: 'inv-gdel',
-        connectionId: 'conn-1',
-        connectionName: 'Google Tasks',
-        toolName: 'create_task',
-        isReadOnly: false,
-        isError: false,
-        summary: 'Created',
-        truncated: false,
-        undoAvailable: false,
-      }],
-      search_used: true,
-      search_source_count: 1,
-      search_suggestions_html: '<div>ephemeral</div>',
-      display_summary: 'Created',
-      display_subtitle: '',
-    };
-  });
-  expect((await capture(gFollowup, gRoot)).status).toBe(201);
-  const gRetry = await capture(gFollowup, gRoot);
-  expect(gRetry.status).toBe(409);
-  expect(await gRetry.json()).toMatchObject({
-    error: 'search_replay_unavailable',
-    actions: [],
-    mcp_actions: [{ invocationId: 'inv-gdel' }],
-  });
 });
-it('persists permissible grounded answer metadata in durable history and omits ephemeral suggestions on replay', async () => {
-  const groundedId = '550e8400-e29b-41d4-a716-446655440006';
+it('persists answers in durable history and replays them', async () => {
+  const answerId = '550e8400-e29b-41d4-a716-446655440006';
   const followupId = '550e8400-e29b-41d4-a716-446655440007';
   vi.mocked(runCaptureAgent).mockReset().mockResolvedValueOnce({
     status: 'ok', transcript: 'Weather today?', answer: 'Sunny and mild.', actions: [],
     display_summary: 'Sunny and mild', display_subtitle: '',
-    search_used: true, search_source_count: 3, search_suggestions_html: '<div>google suggestions</div>',
   });
-  const live = await capture(groundedId);
+  const live = await capture(answerId);
   expect(live.status).toBe(201);
   const liveBody = await live.json() as Record<string, unknown>;
   expect(liveBody).toMatchObject({
-    conversation_id: groundedId,
+    conversation_id: answerId,
     answer: 'Sunny and mild.',
-    search_used: true,
-    search_source_count: 3,
-    search_suggestions_html: '<div>google suggestions</div>',
   });
-  const replay = await capture(groundedId);
+  const replay = await capture(answerId);
   expect(replay.status).toBe(200);
   const replayBody = await replay.json() as Record<string, unknown>;
   expect(replayBody).toMatchObject({
-    conversation_id: groundedId,
+    conversation_id: answerId,
     answer: 'Sunny and mild.',
-    search_used: true,
-    search_source_count: 3,
   });
-  expect(replayBody.search_suggestions_html).toBeUndefined();
+  expect(replayBody).toEqual(liveBody);
   expect(runCaptureAgent).toHaveBeenCalledTimes(1);
   const mismatch = await app.request('/v1/capture', {
     method: 'POST',
-    headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json', 'Idempotency-Key': groundedId },
-    body: JSON.stringify({ transcript: 'Different', recorded_at: '2026-12-15T17:33:00-05:00', timezone: 'America/New_York', client_capture_id: groundedId }),
+    headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json', 'Idempotency-Key': answerId },
+    body: JSON.stringify({ transcript: 'Different', recorded_at: '2026-12-15T17:33:00-05:00', timezone: 'America/New_York', client_capture_id: answerId }),
   }, env);
   expect(mismatch.status).toBe(400);
-  const detail = await app.request(`/v1/conversations/${groundedId}`, { headers: { Authorization: 'Bearer token' } }, env);
+  const detail = await app.request(`/v1/conversations/${answerId}`, { headers: { Authorization: 'Bearer token' } }, env);
   expect(detail.status).toBe(200);
   const detailBody = await detail.json() as { turns: Record<string, unknown>[] };
-  expect(detailBody.turns[0]).toMatchObject({ answer: 'Sunny and mild.', search_used: true, search_source_count: 3 });
-  expect(JSON.stringify(detailBody)).not.toContain('google suggestions');
+  expect(detailBody.turns[0]).toMatchObject({ answer: 'Sunny and mild.' });
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({
     status: 'ok', transcript: 'And tonight?', answer: 'Clear skies.', actions: [],
     display_summary: 'Clear skies', display_subtitle: '',
   });
-  expect((await capture(followupId, groundedId)).status).toBe(201);
+  expect((await capture(followupId, answerId)).status).toBe(201);
   expect(vi.mocked(runCaptureAgent).mock.calls[1]?.[2].context).toEqual([
     { role: 'user', parts: [{ text: 'Weather today?' }] },
     { role: 'model', parts: [{ text: JSON.stringify({ answer: 'Sunny and mild.', actions: [] }) }] },
@@ -197,7 +151,6 @@ it('persists permissible grounded answer metadata in durable history and omits e
 
 it('persists and replays memory_recall_count in capture responses and durable history', async () => {
   const recallId = '550e8400-e29b-41d4-a716-446655440030';
-  const bothId = '550e8400-e29b-41d4-a716-446655440031';
   const noneId = '550e8400-e29b-41d4-a716-446655440032';
   const stateOnlyId = '550e8400-e29b-41d4-a716-446655440033';
 
@@ -215,34 +168,6 @@ it('persists and replays memory_recall_count in capture responses and durable hi
   const detail = await app.request(`/v1/conversations/${recallId}`, { headers: { Authorization: 'Bearer token' } }, env);
   expect(detail.status).toBe(200);
   expect((await detail.json() as { turns: Record<string, unknown>[] }).turns[0]).toMatchObject({ memory_recall_count: 2 });
-
-  // Recall + search together
-  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
-    status: 'ok', transcript: 'Tea news?', answer: 'Fresh info.', actions: [],
-    memory_recall_count: 2, search_used: true, search_source_count: 3,
-    search_suggestions_html: '<div>suggestions</div>',
-    display_summary: 'Fresh info', display_subtitle: '',
-  });
-  const bothLive = await capture(bothId);
-  expect(bothLive.status).toBe(201);
-  expect(await bothLive.json()).toMatchObject({
-    memory_recall_count: 2,
-    search_used: true,
-    search_source_count: 3,
-  });
-  const bothReplay = await capture(bothId);
-  expect(bothReplay.status).toBe(200);
-  expect(await bothReplay.json()).toMatchObject({
-    memory_recall_count: 2,
-    search_used: true,
-    search_source_count: 3,
-  });
-  const bothDetail = await app.request(`/v1/conversations/${bothId}`, { headers: { Authorization: 'Bearer token' } }, env);
-  expect((await bothDetail.json() as { turns: Record<string, unknown>[] }).turns[0]).toMatchObject({
-    memory_recall_count: 2,
-    search_used: true,
-    search_source_count: 3,
-  });
 
   // Omitted when absent
   vi.mocked(runCaptureAgent).mockResolvedValueOnce({

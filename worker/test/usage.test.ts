@@ -41,8 +41,6 @@ async function seedTurn(
     outputTokens: number | null;
     question?: string;
     answer?: string | null;
-    searchUsed?: boolean;
-    searchSourceCount?: number;
   },
 ): Promise<void> {
   const conversationId = await saveHistoryTurn(db, {
@@ -53,8 +51,6 @@ async function seedTurn(
     answer: opts.answer === undefined ? `A ${opts.captureId}` : opts.answer ?? undefined,
     createdAt: opts.createdAt,
     actions: [],
-    searchUsed: opts.searchUsed,
-    searchSourceCount: opts.searchSourceCount,
   });
   if (!conversationId) {
     throw new Error(`Failed to seed turn ${opts.captureId}`);
@@ -195,8 +191,6 @@ describe('WKR-075 conversation and daily usage APIs', () => {
         createdAt: '2026-03-05T10:00:00.000Z',
         promptTokens: null,
         outputTokens: null,
-        searchUsed: true,
-        searchSourceCount: 2,
       });
       await seedTurn(db, {
         userId: 'alice',
@@ -291,7 +285,6 @@ describe('WKR-075 conversation and daily usage APIs', () => {
         { id: 'c-mixed-2', i: 100, o: null },
         { id: 'c-mixed-3', i: 0, o: 50 },
       ]);
-      expect(detail.turns[0]).toMatchObject({ search_used: true, search_source_count: 2 });
       expect('prompt_tokens' in detail.turns[0]!).toBe(false);
     });
 

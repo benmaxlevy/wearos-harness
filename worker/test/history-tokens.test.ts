@@ -33,8 +33,6 @@ async function seedTurnWithTokens(
     createdAt: string;
     promptTokens?: number | null;
     outputTokens?: number | null;
-    searchUsed?: boolean;
-    searchSourceCount?: number;
     actions?: Array<{ domain: "tasks" | "calendar" | "keep"; op: "create" | "update" | "delete"; title: string; external_id: string; detail: string }>;
     responseJson?: string;
   },
@@ -47,8 +45,6 @@ async function seedTurnWithTokens(
     answer: input.answer,
     createdAt: input.createdAt,
     actions: input.actions ?? [],
-    searchUsed: input.searchUsed,
-    searchSourceCount: input.searchSourceCount,
     responseJson: input.responseJson,
   });
   await db
@@ -485,8 +481,6 @@ describe("WKR-076 history list and per-turn token charts", () => {
       createdAt: "2026-12-20T10:00:00.000Z",
       promptTokens: 120,
       outputTokens: null,
-      searchUsed: true,
-      searchSourceCount: 3,
       actions: [
         { domain: "calendar", op: "create", title: "Lunch", external_id: "evt-1", detail: "Added lunch at noon" },
       ],
@@ -544,7 +538,6 @@ describe("WKR-076 history list and per-turn token charts", () => {
     expect(html).toContain("In 50");
     expect(html).toContain("Out 0");
     // Existing actions, sources, stopped state, and deletion preserved
-    expect(html).toContain("Searched the web · 3 sources");
     expect(html).toContain("Added lunch at noon");
     expect(html).toContain("You stopped this response.");
     expect(html).not.toContain("Added milk to your list.");

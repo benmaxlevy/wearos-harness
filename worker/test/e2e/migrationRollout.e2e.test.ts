@@ -128,7 +128,6 @@ beforeEach(() => {
   env = {
     DB: db,
     GEMINI_MODEL: "test-model",
-    GEMINI_SEARCH_ENABLED: "false",
     GEMINI_API_KEY: "gemini-key",
     GOOGLE_CLIENT_ID: "signin-client-id",
     GOOGLE_CLIENT_SECRET: "signin-client-secret",
@@ -329,7 +328,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0020 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0021 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -354,6 +353,7 @@ it("applies migrations 0001 through 0020 in order with expected tables, indexes,
     "0018_notification_targets.sql",
     "0019_capture_stop.sql",
     "0020_output_tokens.sql",
+    "0021_remove_gemini_grounding.sql",
   ]);
 
   const tableRows = await db
@@ -400,7 +400,6 @@ it("applies migrations 0001 through 0020 in order with expected tables, indexes,
     expect.objectContaining({ name: "stop_requested_at", type: "TEXT", notnull: 0 }),
     expect.objectContaining({ name: "previous_client_capture_id", type: "TEXT", notnull: 0 }),
     expect.objectContaining({ name: "stopped_transcript", type: "TEXT", notnull: 0 }),
-    expect.objectContaining({ name: "search_source_count", type: "INTEGER", notnull: 0 }),
   ]));
 
   const indexRows = await db

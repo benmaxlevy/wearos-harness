@@ -14,12 +14,11 @@ describe('durable history D1', () => {
   });
   afterAll(async () => { await dispose?.(); });
   it('isolates equal IDs across owners, supports retry, bounded context, pagination and deletion', async () => {
-    const turn = {clientCaptureId:'same',question:'First question',answer:'First answer',searchUsed:true,searchSourceCount:2,createdAt:'2026-01-01T00:00:00.000Z',actions:[]};
+    const turn = {clientCaptureId:'same',question:'First question',answer:'First answer',createdAt:'2026-01-01T00:00:00.000Z',actions:[]};
     expect(await Promise.all([saveHistoryTurn(db,{...turn,userId:'one'}),saveHistoryTurn(db,{...turn,userId:'one'}),saveHistoryTurn(db,{...turn,userId:'two'})])).toEqual(['same','same','same']);
     for (let i=1;i<=3;i++) await saveHistoryTurn(db,{...turn,userId:'one',clientCaptureId:`turn${i}`,previousClientCaptureId:i===1?'same':`turn${i-1}`,createdAt:`2026-01-0${i+1}T00:00:00.000Z`});
     expect((await getConversation(db,'one','same'))?.turns).toHaveLength(4);
     expect((await getConversation(db,'two','same'))?.turns).toHaveLength(1);
-    expect((await getConversation(db,'two','same'))?.turns[0]).toMatchObject({search_used:true,search_source_count:2});
     expect((await getHistoryContext(db,'one','turn3',2))?.turns.map(t=>t.client_capture_id)).toEqual(['turn2','turn3']);
     await saveHistoryTurn(db,{...turn,userId:'one',clientCaptureId:'other',createdAt:'2026-02-01T00:00:00.000Z'});
     const first = await listConversations(db,'one',1);
