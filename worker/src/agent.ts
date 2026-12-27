@@ -23,7 +23,6 @@ import type {
   GeminiContent,
   GeminiGenerateResponse,
   GeminiFunctionDeclaration,
-  GeminiGroundingMetadata,
   GeminiJournalTurn,
   GeminiToolDiscovery,
   GeminiPart,
@@ -174,245 +173,6 @@ function toolStageLabel(
   return connection ? `Checking ${connection}...` : "Running tool...";
 }
 
-function isServerToolPart(
-  part: unknown,
-): part is Extract<GeminiPart, { toolCall: unknown } | { toolResponse: unknown }> {
-  return !!part && typeof part === "object" && ("toolCall" in part || "toolResponse" in part);
-}
-
-function hasGroundingActivity(entry: NonNullable<GeminiGenerateResponse["candidates"]>[number] | undefined): boolean {
-  if (Array.isArray(entry?.content?.parts) && entry.content.parts.some(isServerToolPart)) return true;
-  const meta = entry?.groundingMetadata;
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
-  if (
-    Array.isArray(meta.webSearchQueries) &&
-    meta.webSearchQueries.some((q) => typeof q === "string" && q.trim().length > 0)
-  ) {
-    return true;
-  }
-  if (Array.isArray(meta.groundingChunks) && meta.groundingChunks.length > 0) return true;
-  if (Array.isArray(meta.groundingSupports) && meta.groundingSupports.length > 0) return true;
-  if (typeof meta.searchEntryPoint?.renderedContent === "string" && meta.searchEntryPoint.renderedContent.trim().length > 0) {
-    return true;
-  }
-  return false;
-}
-
-function isUpperCode(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value);
-}
-
-function sanitizeKeyList(value: unknown, max = 16): string[] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-  return Object.keys(value).slice(0, max).map((key) => key.slice(0, 64));
-}
-
-function hasNonEmptyString(values: unknown): boolean {
-  return Array.isArray(values) && values.some((value) => typeof value === "string" && value.trim().length > 0);
-}
-
-function extractSuggestionsHtml(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    return value.trim() ? value : undefined;
-  }
-  if (Array.isArray(value)) {
-    const joined = value
-      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-      .join("\n");
-    return joined || undefined;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    if (typeof record.renderedContent === "string" && record.renderedContent.trim()) {
-      return record.renderedContent;
-    }
-    if (Array.isArray(record.htmls)) {
-      const joined = record.htmls
-        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-        .join("\n");
-      if (joined) return joined;
-    }
-  }
-  return undefined;
-}
-
-function extractSearchAttribution(
-  metadata: GeminiGroundingMetadata | undefined,
-  parts: GeminiPart[],
-): { hasQueries: boolean; suggestionsHtml?: string } {
-  let hasQueries = hasNonEmptyString(metadata?.webSearchQueries);
-  let suggestionsHtml =
-    typeof metadata?.searchEntryPoint?.renderedContent === "string" &&
-    metadata.searchEntryPoint.renderedContent.trim()
-      ? metadata.searchEntryPoint.renderedContent
-      : undefined;
-
-  for (const part of parts) {
-    if (!isServerToolPart(part)) continue;
-    if ("toolCall" in part && part.toolCall && typeof part.toolCall === "object" && !Array.isArray(part.toolCall)) {
-      const call = part.toolCall as Record<string, unknown>;
-      const isGoogleSearch = call.toolType === undefined || call.toolType === "GOOGLE_SEARCH_WEB";
-      const args = call.args;
-      if (isGoogleSearch && args && typeof args === "object" && !Array.isArray(args)) {
-        if (hasNonEmptyString((args as Record<string, unknown>).queries)) {
-          hasQueries = true;
-        }
-      }
-    }
-    if (
-      "toolResponse" in part &&
-      part.toolResponse &&
-      typeof part.toolResponse === "object" &&
-      !Array.isArray(part.toolResponse)
-    ) {
-      const resp = part.toolResponse as Record<string, unknown>;
-      const isGoogleSearch = resp.toolType === undefined || resp.toolType === "GOOGLE_SEARCH_WEB";
-      const body = resp.response ?? resp.result;
-      if (isGoogleSearch && body && typeof body === "object" && !Array.isArray(body)) {
-        const searchSuggestions = (body as Record<string, unknown>).search_suggestions;
-        if (searchSuggestions !== undefined) {
-          if (!suggestionsHtml) {
-            suggestionsHtml = extractSuggestionsHtml(searchSuggestions);
-          }
-          if (
-            !hasQueries &&
-            searchSuggestions &&
-            typeof searchSuggestions === "object" &&
-            !Array.isArray(searchSuggestions)
-          ) {
-            const queries = (searchSuggestions as Record<string, unknown>).webSearchQueries;
-            if (
-              Array.isArray(queries) &&
-              queries.some((entry) =>
-                typeof entry === "string"
-                  ? entry.trim().length > 0
-                  : entry &&
-                    typeof entry === "object" &&
-                    typeof (entry as Record<string, unknown>).query === "string" &&
-                    ((entry as Record<string, unknown>).query as string).trim().length > 0,
-              )
-            ) {
-              hasQueries = true;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    hasQueries,
-    ...(suggestionsHtml ? { suggestionsHtml } : {}),
-  };
-}
-
-function summarizeNestedServerPayload(value: unknown, depth = 0): Record<string, unknown> | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return { type: "null" as const };
-  if (Array.isArray(value)) return { type: "array" as const, length: value.length };
-  if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const keys = sanitizeKeyList(record);
-    const arrayLengths: Record<string, number> = {};
-    for (const key of keys) {
-      if (Array.isArray(record[key])) arrayLengths[key] = (record[key] as unknown[]).length;
-    }
-    const statusCode = isUpperCode(record.status) ? record.status : undefined;
-    const outcomeCode = isUpperCode(record.outcome) ? record.outcome : undefined;
-    const errorCode = isUpperCode(record.error)
-      ? record.error
-      : record.error && typeof record.error === "object" && !Array.isArray(record.error)
-        ? (() => {
-            const err = record.error as Record<string, unknown>;
-            return isUpperCode(err.code) ? err.code : isUpperCode(err.status) ? err.status : undefined;
-          })()
-        : undefined;
-    const suggestionsSummary =
-      depth === 0 && record.search_suggestions !== undefined
-        ? summarizeNestedServerPayload(record.search_suggestions, depth + 1)
-        : undefined;
-    return {
-      type: "object" as const,
-      keys,
-      ...(Object.keys(arrayLengths).length ? { arrayLengths } : {}),
-      ...(statusCode ? { statusCode } : {}),
-      ...(outcomeCode ? { outcomeCode } : {}),
-      ...(record.error !== undefined ? { hasError: true } : {}),
-      ...(errorCode ? { errorCode } : {}),
-      ...(suggestionsSummary ? { searchSuggestions: suggestionsSummary } : {}),
-    };
-  }
-  if (typeof value === "string") return { type: "string" as const, length: value.length };
-  return { type: typeof value };
-}
-
-function summarizeServerToolPayload(payload: unknown) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const record = payload as Record<string, unknown>;
-  const toolType = typeof record.toolType === "string" ? record.toolType.slice(0, 64) : undefined;
-  const statusCode = isUpperCode(record.status) ? record.status : undefined;
-  const outcomeCode = isUpperCode(record.outcome) ? record.outcome : undefined;
-  const argsSummary = summarizeNestedServerPayload(record.args);
-  const responseSummary = summarizeNestedServerPayload(record.response ?? record.result);
-  return {
-    ...(toolType ? { toolType } : {}),
-    keys: sanitizeKeyList(record),
-    ...(statusCode ? { statusCode } : {}),
-    ...(outcomeCode ? { outcomeCode } : {}),
-    ...(record.error !== undefined ? { hasError: true } : {}),
-    ...(argsSummary ? { args: argsSummary } : {}),
-    ...(responseSummary ? { response: responseSummary } : {}),
-  };
-}
-
-function summarizeGroundingForLog(candidates: NonNullable<GeminiGenerateResponse["candidates"]>) {
-  return candidates.map((entry, index) => {
-    const meta = entry?.groundingMetadata;
-    const isMetaObject = !!meta && typeof meta === "object" && !Array.isArray(meta);
-    const parts = Array.isArray(entry?.content?.parts) ? entry.content.parts : [];
-    const serverParts = parts.filter(isServerToolPart);
-    const serverToolCalls = serverParts
-      .filter((part): part is Extract<GeminiPart, { toolCall: unknown }> => "toolCall" in part)
-      .map((part) => summarizeServerToolPayload(part.toolCall))
-      .filter((item): item is NonNullable<typeof item> => Boolean(item));
-    const serverToolResponses = serverParts
-      .filter((part): part is Extract<GeminiPart, { toolResponse: unknown }> => "toolResponse" in part)
-      .map((part) => summarizeServerToolPayload(part.toolResponse))
-      .filter((item): item is NonNullable<typeof item> => Boolean(item));
-    return {
-      index,
-      finishReason: entry?.finishReason,
-      hasGroundingMetadata: isMetaObject,
-      metadataKeys: isMetaObject ? Object.keys(meta) : [],
-      webSearchQueryCount: Array.isArray(meta?.webSearchQueries) ? meta.webSearchQueries.length : 0,
-      nonEmptyQueryCount: Array.isArray(meta?.webSearchQueries)
-        ? meta.webSearchQueries.filter((q) => typeof q === "string" && q.trim().length > 0).length
-        : 0,
-      groundingChunkCount: Array.isArray(meta?.groundingChunks) ? meta.groundingChunks.length : 0,
-      groundingSupportCount: Array.isArray(meta?.groundingSupports) ? meta.groundingSupports.length : 0,
-      hasSearchEntryPoint:
-        typeof meta?.searchEntryPoint?.renderedContent === "string" &&
-        meta.searchEntryPoint.renderedContent.trim().length > 0,
-      serverPartCount: serverParts.length,
-      serverPartKeys: [...new Set(serverParts.flatMap((part) => Object.keys(part)))],
-      serverToolTypes: [
-        ...new Set(
-          serverParts
-            .map((part) => {
-              const call = "toolCall" in part ? part.toolCall : part.toolResponse;
-              return call && typeof call === "object" && "toolType" in call && typeof call.toolType === "string"
-                ? call.toolType.slice(0, 64)
-                : undefined;
-            })
-            .filter((t): t is string => Boolean(t)),
-        ),
-      ],
-      ...(serverToolCalls.length ? { serverToolCalls } : {}),
-      ...(serverToolResponses.length ? { serverToolResponses } : {}),
-    };
-  });
-}
-
 function parseModelJson(text: string): Record<string, unknown> {
   const trimmed = text.trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
@@ -553,17 +313,10 @@ export async function runCaptureAgent(
         .filter(Boolean).join(", ") || "No changes",
     );
   };
-  const searchEnabled = env.GEMINI_SEARCH_ENABLED === "true";
-  let searched = false;
   const loadedTools = new Set<string>();
   let discoveryTurns = 0;
   let discoveryCorrectionTurn = -1;
-  let mixedSearchCorrectionTurn = -1;
-  let lastCorrectionReason: "discovery" | "mixed" | null = null;
   let executionTurns = 0;
-  let sawServerSearch = false;
-  let suggestions: string | undefined;
-  const sources = new Set<string>();
 
   const stoppedResult = (failure?: unknown): AgentResult => ({
     status: "stopped",
@@ -572,42 +325,30 @@ export async function runCaptureAgent(
     ...(mcpActions.length ? { mcpActions } : {}),
     ...(recalledMemoryIds.size ? { memory_recall_count: recalledMemoryIds.size } : {}),
     ...(diagnostics ? { toolSchemaDiagnostics: diagnostics } : {}),
-    ...(searched ? { search_used: true, ...(sources.size ? { search_source_count: sources.size } : {}) } : {}),
     ...(failure !== undefined ? { failure } : {}),
     display_summary: formatDisplaySummary(STOPPED_DISPLAY_SUMMARY),
     display_subtitle: "",
   });
 
   const run = async (): Promise<AgentResult> => {
-    if (journal && (await journal.get("search-nonreplayable")))
-      throw new UpstreamError(409, "search_replay_unavailable");
     for (let turn = 0; turn < MAX_AGENT_TURNS + MAX_DISCOVERY_TURNS; turn++) {
       await ensureAdmitted();
       if (Date.now() >= deadlineMs) throw new UpstreamError(502, "upstream_error");
-      if (sawServerSearch) {
-        emitStage("searching_web", "Searching the web...");
-      } else if (executionTurns > 0) {
+      if (executionTurns > 0) {
         emitStage("generating", "Writing answer...");
       } else if (turn === 0) {
         emitStage("analyzing", "Thinking...");
       }
-      // Grounding data cannot be journaled. Mark the request before dispatching any
-      // calls from a grounded turn so a retry cannot regenerate different writes.
-      const previous =
-        journal && !searched
-          ? await journal.get<GeminiJournalTurn>(`gemini-${turn}`)
-          : null;
+      const previous = journal ? await journal.get<GeminiJournalTurn>(`gemini-${turn}`) : null;
       const exposed = allDeclarations.filter((declaration) => loadedTools.has(declaration.name));
       const loaderAvailable =
         exposed.length < allDeclarations.length && discoveryTurns < MAX_DISCOVERY_TURNS;
       const declarations = [...MEMORY_TOOLS, ...ASSISTANT_MEMORY_TOOLS, ...exposed, ...(loaderAvailable ? [LOAD_TOOLS] : [])];
-      const allowSearch = searchEnabled && mixedSearchCorrectionTurn !== turn;
       const isInitialLiveAudioTurn =
         Boolean(onStreamEvent) &&
         input.kind === "audio" &&
         turn === 0 &&
-        !previous &&
-        !searched;
+        !previous;
       const augmentedToolNames = new Set<string>();
       const requestDeclarations = isInitialLiveAudioTurn
         ? declarations.map((declaration) => {
@@ -616,21 +357,16 @@ export async function runCaptureAgent(
             return augmented.declaration;
           })
         : declarations;
-      const tools = [
-        ...(requestDeclarations.length ? [{ functionDeclarations: requestDeclarations }] : []),
-        ...(allowSearch ? [{ googleSearch: {} }] : []),
-      ];
+      const tools = requestDeclarations.length ? [{ functionDeclarations: requestDeclarations }] : [];
       // In current runCaptureAgent, MEMORY_TOOLS and ASSISTANT_MEMORY_TOOLS are always
       // declared on every turn so tools.length is non-zero and answer text is buffered
       // until complete validation. Live pre-EOF streaming activates automatically if a
-      // future turn disables all tools without pending grounding or retry corrections.
+      // future turn disables all tools without pending retry corrections.
       const canStreamFinalJson =
         Boolean(onStreamEvent) &&
         !previous &&
         tools.length === 0 &&
-        !allowSearch &&
-        !sawServerSearch &&
-        lastCorrectionReason === null;
+        discoveryCorrectionTurn < 0;
       let bufferedCandidates: StreamingJsonCandidate[] = [];
       let bufferedChars = 0;
       let bufferOverflowed = false;
@@ -649,17 +385,13 @@ export async function runCaptureAgent(
                 (augmentedToolNames.size > 0
                   ? "\nWhen calling a function that includes a transcript parameter, put the full spoken utterance from the audio in that transcript argument in the original language."
                   : "") +
-                (lastCorrectionReason === "discovery" && discoveryCorrectionTurn === turn
+                (discoveryCorrectionTurn === turn
                   ? "\nYour previous response attempted invalid tool discovery. Generate a corrected response following the current tool availability."
-                  : "") +
-                (lastCorrectionReason === "mixed" && mixedSearchCorrectionTurn === turn
-                  ? "\nThe previous response was rejected. Use only the tools available this turn and wait for required results before taking dependent actions."
                   : ""),
             },
           ],
         },
         ...(tools.length ? { tools } : {}),
-        ...(allowSearch ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
         generationConfig: { temperature: 0.1 },
       });
       const generate = async () => {
@@ -788,42 +520,14 @@ export async function runCaptureAgent(
       const candidates = Array.isArray(response?.candidates) ? response.candidates : [];
       const candidate = candidates[0];
       const finishReason = candidate?.finishReason;
-      const metadata = candidate?.groundingMetadata;
-      const logSearchAttributionUnavailable = (
-        reason: "search_disabled" | "missing_suggestions" | "max_turns_after_search",
-        extra: Record<string, unknown> = {},
-      ) => {
-        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-        console.error("[capture-agent] Search attribution unavailable", {
-          captureId: fallbackCaptureId,
-          turn,
-          model: env.GEMINI_MODEL,
-          finishReason,
-          reason,
-          searchEnabled,
-          sawServerSearch,
-          hasSuggestions: Boolean(suggestions),
-          sourceCount: sources.size,
-          partKeys: [...new Set(parts.flatMap((part) => (part && typeof part === "object" ? Object.keys(part) : [])))],
-          ...extra,
-          grounding: summarizeGroundingForLog(candidates),
-        });
-      };
-      const grounded = candidates.some(hasGroundingActivity);
-      if (grounded && !searchEnabled) {
-        if (!searched && journal) await journal.put("search-nonreplayable", true);
-        logSearchAttributionUnavailable("search_disabled");
-        throw new UpstreamError(502, "search_attribution_unavailable");
-      }
       const saveTurn = async (discovery?: GeminiToolDiscovery, alreadyAdmitted = false) => {
         if (!alreadyAdmitted) {
           await ensureAdmitted();
         }
-        if (journal && !previous && !searched && candidate) {
-          const { groundingMetadata: _ignored, ...sanitizedCandidate } = candidate;
+        if (journal && !previous && candidate) {
           await journal.put(`gemini-${turn}`, {
             lazyLoading: true,
-            value: { candidates: [{ ...sanitizedCandidate, content: cleanContent }] },
+            value: { candidates: [{ content: cleanContent, ...(candidate.finishReason ? { finishReason: candidate.finishReason } : {}) }] },
             ...(discovery ? { discovery } : {}),
           } satisfies GeminiJournalTurn);
         }
@@ -833,7 +537,6 @@ export async function runCaptureAgent(
         !Array.isArray(content?.parts) ||
         content.parts.some((part) => !part || typeof part !== "object")
       ) {
-        if (grounded && !searched && journal) await journal.put("search-nonreplayable", true);
         console.error("[capture-agent] Gemini response missing valid content parts", {
           captureId: fallbackCaptureId,
           turn,
@@ -853,7 +556,6 @@ export async function runCaptureAgent(
               Array.isArray(part.functionCall)),
         )
       ) {
-        if (grounded && !searched && journal) await journal.put("search-nonreplayable", true);
         console.error("[capture-agent] Gemini response contained malformed functionCall", {
           captureId: fallbackCaptureId,
           turn,
@@ -868,62 +570,11 @@ export async function runCaptureAgent(
       const calls = cleanContent.parts
         .filter((p): p is GeminiPart & { functionCall: Call } => "functionCall" in p)
         .map((p) => ({ ...p.functionCall, args: p.functionCall.args ?? {} }));
-      if (grounded) {
-        if (calls.length) {
-          const willRetry =
-            !previous &&
-            !searched &&
-            mixedSearchCorrectionTurn === -1 &&
-            Date.now() + 2_000 < deadlineMs;
-          console.warn("[capture-agent] Mixed grounded response and functionCall", {
-            captureId: fallbackCaptureId,
-            turn,
-            model: env.GEMINI_MODEL,
-            finishReason,
-            retrying: willRetry,
-            callNames: calls.map((c) => c.name),
-            grounding: summarizeGroundingForLog(candidates),
-          });
-          if (willRetry) {
-            await ensureAdmitted();
-            mixedSearchCorrectionTurn = turn;
-            lastCorrectionReason = "mixed";
-            turn--;
-            continue;
-          }
-          if (!searched && journal) await journal.put("search-nonreplayable", true);
-          throw new UpstreamError(409, "search_mixed_unavailable");
-        }
-        const attribution = extractSearchAttribution(metadata, cleanContent.parts);
-        const candidateSuggestions =
-          attribution.hasQueries && attribution.suggestionsHtml
-            ? attribution.suggestionsHtml
-            : undefined;
-        emitStage("searching_web", "Searching the web...");
-        if (!searched && journal) await journal.put("search-nonreplayable", true);
-        for (const chunk of Array.isArray(metadata?.groundingChunks) ? metadata.groundingChunks : []) {
-          if (typeof chunk?.web?.uri === "string" && chunk.web.uri.trim()) {
-            sources.add(chunk.web.uri);
-          }
-        }
-        sawServerSearch = true;
-        searched = true;
-        if (candidateSuggestions) {
-          suggestions = candidateSuggestions;
-        }
-      }
       const text = cleanContent.parts
         .filter((p) => "text" in p && !p.thought)
         .map((p) => ("text" in p ? p.text : ""))
         .join("");
       const final = () => {
-        if (sawServerSearch && !suggestions) {
-          logSearchAttributionUnavailable("missing_suggestions", {
-            callsCount: calls.length,
-            textLength: text.length,
-            returningWithoutAttribution: true,
-          });
-        }
         let parsed: Record<string, unknown>;
         try {
           parsed = parseModelJson(text);
@@ -977,23 +628,12 @@ export async function runCaptureAgent(
           ...(typeof parsed.answer === "string" && parsed.answer.trim()
             ? { answer: parsed.answer }
             : {}),
-          ...(searched
-            ? {
-                search_used: true,
-                ...(suggestions
-                  ? {
-                      search_suggestions_html: suggestions,
-                      ...(sources.size ? { search_source_count: sources.size } : {}),
-                    }
-                  : {}),
-              }
-            : {}),
         };
       };
       if (!calls.length) {
         const summary = final();
         await saveTurn();
-        if (journal && !previous && !searched && candidate) {
+        if (journal && !previous && candidate) {
           await ensureAdmitted();
         }
         if (!canStreamFinalJson && !bufferOverflowed) {
@@ -1016,10 +656,9 @@ export async function runCaptureAgent(
             loaderCallCount: loaderCalls.length,
             callCount: calls.length,
           });
-          if (!previous && !searched && discoveryCorrectionTurn !== turn && Date.now() + 2_000 < deadlineMs) {
+          if (!previous && discoveryCorrectionTurn !== turn && Date.now() + 2_000 < deadlineMs) {
             await ensureAdmitted();
             discoveryCorrectionTurn = turn;
-            lastCorrectionReason = "discovery";
             turn--;
             continue;
           }
@@ -1220,12 +859,6 @@ export async function runCaptureAgent(
         throw new UpstreamError(502, "answer_unavailable");
       if (executionTurns === MAX_AGENT_TURNS) {
         await ensureAdmitted();
-        if (sawServerSearch) {
-          logSearchAttributionUnavailable("max_turns_after_search", {
-            callsCount: calls.length,
-          });
-          throw new UpstreamError(502, "search_attribution_unavailable");
-        }
         return synthesize();
       }
     }

@@ -77,13 +77,12 @@ function jsonResponse(payload: unknown): Response {
   });
 }
 
-function modelTurn(parts: unknown[], extra?: { finishReason?: string; groundingMetadata?: Record<string, unknown>; usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number } }) {
+function modelTurn(parts: unknown[], extra?: { finishReason?: string; usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number } }) {
   return {
     candidates: [
       {
         content: { role: "model", parts },
         ...(extra?.finishReason ? { finishReason: extra.finishReason } : {}),
-        ...(extra?.groundingMetadata ? { groundingMetadata: extra.groundingMetadata } : {}),
       },
     ],
     ...(extra?.usageMetadata ? { usageMetadata: extra.usageMetadata } : {}),
@@ -214,7 +213,6 @@ beforeEach(async () => {
     GOOGLE_CLIENT_ID: "cid",
     GOOGLE_CLIENT_SECRET: "csecret",
     INTEGRATION_ENCRYPTION_KEY: TEST_INTEGRATION_KEY,
-    GEMINI_SEARCH_ENABLED: "false",
   };
   await seedGoogleMcpConnection({
     db,
@@ -300,6 +298,10 @@ describe("runCaptureAgent streaming events", () => {
     }
 
     // Turn 0 augmented declarations + system instruction; later turns did NOT.
+    for (const body of routed.geminiBodies) {
+      expect(JSON.stringify(body)).not.toContain("googleSearch");
+      expect(body).not.toHaveProperty("toolConfig");
+    }
     const turn0Decls = getDeclaredTools(routed.geminiBodies[0]!);
     const loadDecl0 = turn0Decls.find((d) => d.name === "load_tools")!;
     expect(loadDecl0.parameters.properties?.transcript).toBeDefined();
@@ -569,45 +571,7 @@ describe("runCaptureAgent streaming events", () => {
     ]);
   });
 
-  it("suppresses buffered answer_delta and rejected-call transcript on mixed search and discovery retries", async () => {
-    env.GEMINI_SEARCH_ENABLED = "true";
-    const eventsMixed: CaptureStreamEvent[] = [];
-    createRoutingFetch([
-      sseResponse([
-        modelTurn(
-          [
-            { text: '{"status":"ok","transcript":"wrong","display_summary":"x","display_subtitle":"","answer":"Bad mixed text"}' },
-            { functionCall: { name: "recall", args: { query: "weather", transcript: "Rejected mixed transcript" } } },
-          ],
-          { groundingMetadata: { webSearchQueries: ["weather"] } },
-        ),
-      ]),
-      sseResponse([
-        modelTurn([{ functionCall: { name: "recall", args: { query: "weather", transcript: "Accepted transcript" } } }]),
-      ]),
-      sseResponse([
-        modelTurn([{ text: '{"status":"ok","transcript":"Accepted transcript","display_summary":"Sunny","display_subtitle":"","answer":"It is sunny."}' }]),
-      ]),
-    ]);
-
-    const mixedRes = await runCaptureAgent(
-      env,
-      userId,
-      audioInput({
-        clientCaptureId: `mixed-retry-${seq}`,
-        onStreamEvent: (e) => eventsMixed.push(e),
-      }),
-    );
-    expect(mixedRes.answer).toBe("It is sunny.");
-    expect(eventsMixed.filter((e) => e.type === "answer_delta")).toEqual([
-      { type: "answer_delta", data: { text: "It is sunny." } },
-    ]);
-    expect(eventsMixed.filter((e) => e.type === "transcript")).toEqual([
-      { type: "transcript", data: { text: "Accepted transcript" } },
-    ]);
-
-    // Discovery retry (load_tools mixed with another functionCall).
-    env.GEMINI_SEARCH_ENABLED = "false";
+  it("suppresses buffered answer_delta and rejected-call transcript on discovery retries", async () => {
     const createFn = await toolFnName("create_task");
     const eventsDisc: CaptureStreamEvent[] = [];
     createRoutingFetch([
@@ -680,49 +644,6 @@ describe("runCaptureAgent streaming events", () => {
     expect(events.filter((e) => e.type === "answer_delta")).toEqual([
       { type: "answer_delta", data: { text: "Held " } },
       { type: "answer_delta", data: { text: "until EOF." } },
-    ]);
-  });
-
-  it("emits searching_web and returns answer with search_used when attribution is missing", async () => {
-    env.GEMINI_SEARCH_ENABLED = "true";
-    const events: CaptureStreamEvent[] = [];
-    createRoutingFetch([
-      sseResponse([
-        modelTurn(
-          [{ text: '{"status":"ok","transcript":"Weather?","display_summary":"Sunny","display_subtitle":"","answer":"Sunny 72F."}' }],
-          {
-            finishReason: "STOP",
-            groundingMetadata: {
-              webSearchQueries: ["weather today"],
-              groundingChunks: [{ web: { uri: "https://example.com/weather" } }],
-              // searchEntryPoint intentionally missing -> return answer without source count/suggestions
-            },
-          },
-        ),
-      ]),
-    ]);
-
-    const res = await runCaptureAgent(
-      env,
-      userId,
-      audioInput({
-        clientCaptureId: `grounding-fail-${seq}`,
-        onStreamEvent: (e) => events.push(e),
-      }),
-    );
-
-    expect(res).toMatchObject({
-      status: "ok",
-      answer: "Sunny 72F.",
-      search_used: true,
-    });
-    expect(res.search_source_count).toBeUndefined();
-    expect(res.search_suggestions_html).toBeUndefined();
-    expect(events).toEqual([
-      { type: "stage", data: { stage: "analyzing", label: "Thinking..." } },
-      { type: "stage", data: { stage: "searching_web", label: "Searching the web..." } },
-      { type: "transcript", data: { text: "Weather?" } },
-      { type: "answer_delta", data: { text: "Sunny 72F." } },
     ]);
   });
 
@@ -933,7 +854,7 @@ describe("runCaptureAgent streaming events", () => {
       const events: CaptureStreamEvent[] = [];
 
       const agentPromise = runIsolated(
-        { ...env, GEMINI_SEARCH_ENABLED: "false" },
+        env,
         emptyUser,
         audioInput({
           clientCaptureId: `live-pre-eof-${seq}`,

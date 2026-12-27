@@ -19,30 +19,21 @@ export type GeminiPart = { thoughtSignature?: string; thought?: boolean } & (
   | { text: string }
   | { inlineData: { mimeType: string; data: string } }
   | { functionCall: { name: string; args: Record<string, unknown>; id?: string } }
-  | { toolCall: Record<string, unknown> }
-  | { toolResponse: Record<string, unknown> }
   | { functionResponse: { name: string; response: Record<string, unknown>; id?: string } }
 );
 export type GeminiContent = { role?: "user" | "model"; parts: GeminiPart[] };
 export type GeminiGenerateRequest = {
   contents: GeminiContent[];
   systemInstruction?: GeminiContent;
-  tools?: ({ functionDeclarations: GeminiFunctionDeclaration[] } | { googleSearch: Record<string, never> })[];
-  toolConfig?: { includeServerSideToolInvocations: boolean };
+  tools?: { functionDeclarations: GeminiFunctionDeclaration[] }[];
   generationConfig?: { temperature?: number; responseMimeType?: string };
-};
-export type GeminiGroundingMetadata = {
-  webSearchQueries?: string[];
-  searchEntryPoint?: { renderedContent?: string };
-  groundingChunks?: { web?: { uri?: string } }[];
-  groundingSupports?: unknown[];
 };
 export type GeminiUsageMetadata = {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
 };
 export type GeminiGenerateResponse = {
-  candidates?: { content: GeminiContent; finishReason?: string; groundingMetadata?: GeminiGroundingMetadata }[];
+  candidates?: { content: GeminiContent; finishReason?: string }[];
   usageMetadata?: GeminiUsageMetadata;
 };
 export type GeminiToolDiscovery = { toolNames: string[]; parts: GeminiPart[] };
@@ -58,9 +49,6 @@ export type AgentFinalSummary = {
   display_summary: string;
   display_subtitle: string;
   answer?: string;
-  search_used?: boolean;
-  search_source_count?: number;
-  search_suggestions_html?: string;
   memory_recall_count?: number;
 };
 export type AgentInput = (
