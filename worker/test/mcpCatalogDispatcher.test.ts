@@ -741,14 +741,16 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         },
       }).ok,
     ).toBe(true);
-    // 2020-12 $ref validation siblings are allowed by sanitization (co-evaluation lands in WKR-091).
+    // 2020-12 $ref validation siblings are allowed by sanitization and co-evaluated in WKR-091.
     const refSiblingSchema = {
       type: "object",
       $defs: { count: { type: "integer" } },
       properties: { n: { $ref: "#/$defs/count", minimum: 1 } },
     };
     expect(sanitizeMcpInputSchemaForGemini(refSiblingSchema).ok).toBe(true);
-    expect(validateMcpArguments(refSiblingSchema, { n: 5 }).ok).toBe(false);
+    expect(validateMcpArguments(refSiblingSchema, { n: 5 }).ok).toBe(true);
+    expect(validateMcpArguments(refSiblingSchema, { n: 0 }).ok).toBe(false);
+    expect(validateMcpArguments(refSiblingSchema, { n: 2.5 }).ok).toBe(false);
     // Annotation siblings like readOnly/deprecated alongside $ref (used by Google Tasks MCP) are accepted.
     const refAnnotationSchema = {
       type: "object",
@@ -797,6 +799,286 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         { v: null },
       ).ok,
     ).toBe(false);
+  });
+
+  it("validates JSON Schema 2020-12 boolean schemas, combinators, arrays, dependencies, and step budgets", () => {
+    // Boolean schemas in properties and items.
+    const boolSchema = {
+      type: "object",
+      properties: {
+        allowed: true,
+        forbidden: false,
+        emptyOnly: { type: "array", items: false },
+      },
+    };
+    expect(validateMcpArguments(boolSchema, { allowed: "anything", emptyOnly: [] }).ok).toBe(true);
+    expect(validateMcpArguments(boolSchema, { allowed: 123 }).ok).toBe(true);
+    expect(validateMcpArguments(boolSchema, { forbidden: 1 }).ok).toBe(false);
+    expect(validateMcpArguments(boolSchema, { emptyOnly: ["x"] }).ok).toBe(false);
+
+    // $ref sibling co-evaluation + $ref to boolean schema + nullable $ref.
+    const refSchema = {
+      type: "object",
+      $defs: {
+        count: { type: "integer", maximum: 10 },
+        never: false,
+        always: true,
+        str: { type: "string", minLength: 2 },
+      },
+      properties: {
+        n: { $ref: "#/$defs/count", minimum: 5 },
+        blocked: { $ref: "#/$defs/never" },
+        free: { $ref: "#/$defs/always" },
+        optStr: { $ref: "#/$defs/str", nullable: true },
+        narrowStr: { $ref: "#/$defs/str", type: ["string", "null"] },
+      },
+    };
+    expect(validateMcpArguments(refSchema, { n: 5, free: { any: true }, optStr: null, narrowStr: "hi" }).ok).toBe(true);
+    expect(validateMcpArguments(refSchema, { n: 10 }).ok).toBe(true);
+    expect(validateMcpArguments(refSchema, { n: 4 }).ok).toBe(false);
+    expect(validateMcpArguments(refSchema, { n: 11 }).ok).toBe(false);
+    expect(validateMcpArguments(refSchema, { n: 5.5 }).ok).toBe(false);
+    expect(validateMcpArguments(refSchema, { blocked: "x" }).ok).toBe(false);
+    expect(validateMcpArguments(refSchema, { narrowStr: null }).ok).toBe(false);
+
+    // Prototype-safe $ref and Object.hasOwn checks.
+    const protoRefSchema = {
+      type: "object",
+      $defs: { ok: { type: "string" } },
+      properties: {
+        bad: { $ref: "#/$defs/__proto__" },
+        ctor: { $ref: "#/$defs/constructor" },
+      },
+      required: ["toString"],
+    };
+    expect(validateMcpArguments(protoRefSchema, { bad: "x" }).ok).toBe(false);
+    expect(validateMcpArguments(protoRefSchema, { ctor: "x" }).ok).toBe(false);
+    expect(validateMcpArguments(protoRefSchema, {}).ok).toBe(false);
+    expect(validateMcpArguments(protoRefSchema, { toString: "own" }).ok).toBe(true);
+
+    // Circular $ref is rejected cleanly without infinite recursion.
+    const circularRefSchema = {
+      type: "object",
+      $defs: {
+        a: { $ref: "#/$defs/b" },
+        b: { $ref: "#/$defs/a" },
+      },
+      properties: { x: { $ref: "#/$defs/a" } },
+    };
+    expect(validateMcpArguments(circularRefSchema, { x: 1 }).ok).toBe(false);
+
+    // Combinators: allOf, anyOf (including Tavily-style enum-or-null), oneOf, not, if/then/else.
+    const combinatorSchema = {
+      type: "object",
+      properties: {
+        bounded: {
+          type: "integer",
+          allOf: [{ minimum: 10 }, { maximum: 20 }],
+        },
+        topic: {
+          anyOf: [{ type: "string", enum: ["general", "news"] }, { type: "null" }],
+        },
+        exactOne: {
+          oneOf: [
+            { type: "integer", multipleOf: 2 },
+            { type: "integer", multipleOf: 3 },
+          ],
+        },
+        notAdmin: {
+          type: "string",
+          not: { const: "admin" },
+        },
+        cond: {
+          type: "object",
+          if: { properties: { kind: { const: "range" } }, required: ["kind"] },
+          then: { required: ["min", "max"] },
+          else: { required: ["value"] },
+        },
+      },
+    };
+    expect(
+      validateMcpArguments(combinatorSchema, {
+        bounded: 15,
+        topic: "news",
+        exactOne: 4,
+        notAdmin: "member",
+        cond: { kind: "range", min: 1, max: 5 },
+      }).ok,
+    ).toBe(true);
+    expect(validateMcpArguments(combinatorSchema, { topic: null }).ok).toBe(true);
+    expect(validateMcpArguments(combinatorSchema, { topic: "sports" }).ok).toBe(false);
+    // allOf must still run even after type-branch handling (integer check must not early-return).
+    expect(validateMcpArguments(combinatorSchema, { bounded: 5 }).ok).toBe(false);
+    expect(validateMcpArguments(combinatorSchema, { bounded: 25 }).ok).toBe(false);
+    // oneOf: 0 matches (5), 1 match (4, 9), 2 matches (6).
+    expect(validateMcpArguments(combinatorSchema, { exactOne: 5 }).ok).toBe(false);
+    expect(validateMcpArguments(combinatorSchema, { exactOne: 9 }).ok).toBe(true);
+    expect(validateMcpArguments(combinatorSchema, { exactOne: 6 }).ok).toBe(false);
+    // not must run even after string type-branch handling.
+    expect(validateMcpArguments(combinatorSchema, { notAdmin: "admin" }).ok).toBe(false);
+    // if/then/else.
+    expect(validateMcpArguments(combinatorSchema, { cond: { kind: "range", min: 1 } }).ok).toBe(false);
+    expect(validateMcpArguments(combinatorSchema, { cond: { kind: "single", value: 42 } }).ok).toBe(true);
+    expect(validateMcpArguments(combinatorSchema, { cond: { kind: "single" } }).ok).toBe(false);
+
+    // Arrays: prefixItems + items: false / Schema, draft-07 tuple items + additionalItems: false.
+    const arraySchema = {
+      type: "object",
+      properties: {
+        pair: {
+          type: "array",
+          prefixItems: [{ type: "string" }, { type: "integer" }],
+          items: false,
+        },
+        headAndNums: {
+          type: "array",
+          prefixItems: [{ type: "string" }],
+          items: { type: "number", minimum: 0 },
+        },
+        legacyTuple: {
+          type: "array",
+          items: [{ type: "boolean" }, { type: "string" }],
+          additionalItems: false,
+        },
+        withContains: {
+          type: "array",
+          contains: { type: "integer", minimum: 10 },
+          minContains: 2,
+          maxContains: 3,
+        },
+        defaultContains: {
+          type: "array",
+          contains: { type: "string" },
+        },
+      },
+    };
+    expect(validateMcpArguments(arraySchema, { pair: ["a", 1] }).ok).toBe(true);
+    expect(validateMcpArguments(arraySchema, { pair: ["a", 1, "extra"] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { pair: [123, 1] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { headAndNums: ["tag", 1, 2.5] }).ok).toBe(true);
+    expect(validateMcpArguments(arraySchema, { headAndNums: ["tag", -1] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { legacyTuple: [true, "ok"] }).ok).toBe(true);
+    expect(validateMcpArguments(arraySchema, { legacyTuple: [true, "ok", 9] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { withContains: [1, 10, 12] }).ok).toBe(true);
+    expect(validateMcpArguments(arraySchema, { withContains: [1, 10] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { withContains: [10, 11, 12, 13] }).ok).toBe(false);
+    expect(validateMcpArguments(arraySchema, { defaultContains: [1, "ok"] }).ok).toBe(true);
+    expect(validateMcpArguments(arraySchema, { defaultContains: [1, 2] }).ok).toBe(false);
+
+    // Objects: dependentRequired, dependentSchemas, dependencies, propertyNames.
+    const depSchema = {
+      type: "object",
+      properties: {
+        a: { type: "string" },
+        b: { type: "string" },
+        c: { type: "integer" },
+        d: { type: "integer" },
+      },
+      dependentRequired: { a: ["b"] },
+      dependentSchemas: {
+        c: {
+          properties: { c: { minimum: 10 }, d: { type: "integer" } },
+          required: ["d"],
+        },
+      },
+      propertyNames: { minLength: 1, maxLength: 5, pattern: "^[a-z]+$" },
+    };
+    expect(validateMcpArguments(depSchema, { a: "x", b: "y" }).ok).toBe(true);
+    expect(validateMcpArguments(depSchema, { a: "x" }).ok).toBe(false);
+    expect(validateMcpArguments(depSchema, { c: 12, d: 1 }).ok).toBe(true);
+    expect(validateMcpArguments(depSchema, { c: 12 }).ok).toBe(false);
+    expect(validateMcpArguments(depSchema, { c: 5, d: 1 }).ok).toBe(false);
+    // propertyNames enforces minLength/maxLength while skipping regex `pattern`.
+    expect(validateMcpArguments(depSchema, { toolongkey: 1 }).ok).toBe(false);
+    expect(validateMcpArguments(depSchema, { "": 1 }).ok).toBe(false);
+    expect(validateMcpArguments(depSchema, { A_1: 1 }).ok).toBe(true);
+
+    // No false-positive rejection when additionalProperties: false is paired with
+    // patternProperties, unevaluatedProperties, allOf, anyOf, or if/then.
+    const deferCases: Array<{ schema: Record<string, unknown>; args: Record<string, unknown> }> = [
+      {
+        schema: {
+          type: "object",
+          properties: { known: { type: "string" } },
+          patternProperties: { "^x_": { type: "number" } },
+          additionalProperties: false,
+        },
+        args: { known: "ok", x_custom: 42 },
+      },
+      {
+        schema: {
+          type: "object",
+          properties: { known: { type: "string" } },
+          unevaluatedProperties: false,
+          additionalProperties: false,
+        },
+        args: { known: "ok", extra: true },
+      },
+      {
+        schema: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          allOf: [{ properties: { b: { type: "number" } } }],
+          additionalProperties: false,
+        },
+        args: { a: "hi", b: 1 },
+      },
+      {
+        schema: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          anyOf: [{ properties: { b: { type: "boolean" } } }],
+          additionalProperties: false,
+        },
+        args: { a: "hi", b: true },
+      },
+      {
+        schema: {
+          type: "object",
+          properties: { mode: { type: "string" } },
+          if: { properties: { mode: { const: "ext" } } },
+          then: { properties: { extVal: { type: "string" } } },
+          additionalProperties: false,
+        },
+        args: { mode: "ext", extVal: "abc" },
+      },
+    ];
+    for (const { schema: deferSchema, args: deferArgs } of deferCases) {
+      expect(validateMcpArguments(deferSchema, deferArgs).ok).toBe(true);
+    }
+    // Known declared properties are still validated strictly even when additionalProperties is deferred.
+    expect(
+      validateMcpArguments(deferCases[0]!.schema, { known: 123, x_custom: 42 }).ok,
+    ).toBe(false);
+
+    // Step-budget cutoff on a small diamond-$ref DAG (<= max depth, > MAX_VALIDATION_STEPS) and large uniqueItems.
+    const blowupSchema: Record<string, unknown> = {
+      type: "object",
+      $defs: {
+        l3: { allOf: Array.from({ length: 15 }, () => ({ type: "integer", minimum: 0 })) },
+        l2: { allOf: Array.from({ length: 15 }, () => ({ $ref: "#/$defs/l3" })) },
+        l1: { allOf: Array.from({ length: 15 }, () => ({ $ref: "#/$defs/l2" })) },
+      },
+      properties: {
+        v: { $ref: "#/$defs/l1" },
+      },
+    };
+    const blowupResult = validateMcpArguments(blowupSchema, { v: 1 });
+    expect(blowupResult.ok).toBe(false);
+    if (!blowupResult.ok) {
+      expect(blowupResult.errors).toHaveLength(1);
+      expect(blowupResult.errors[0]).toContain("schema validation complexity limit exceeded");
+    }
+
+    const hugeUniqueResult = validateMcpArguments(
+      { type: "object", properties: { arr: { type: "array", uniqueItems: true } } },
+      { arr: Array.from({ length: 2_500 }, (_, i) => i) },
+    );
+    expect(hugeUniqueResult.ok).toBe(false);
+    if (!hugeUniqueResult.ok) {
+      expect(hugeUniqueResult.errors).toHaveLength(1);
+      expect(hugeUniqueResult.errors[0]).toContain("schema validation complexity limit exceeded");
+    }
   });
 
   it("redacts sensitive values and bounds preview and tool output independently", () => {

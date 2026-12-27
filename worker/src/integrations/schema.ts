@@ -11,7 +11,7 @@ import type {
   ToolSchemaDiagnosticReason,
 } from "../types/integrations";
 import type { McpToolCallOutcome } from "../types/mcpClient";
-import { canonicalizeValue, isReadOnlyHint } from "./helpers";
+import { isReadOnlyHint } from "./helpers";
 export { isReadOnlyHint };
 
 export const MAX_DYNAMIC_TOOLS = 48;
@@ -29,7 +29,21 @@ const MAX_PREVIEW_KEYS = 20;
 const MAX_PREVIEW_ARRAY_ITEMS = 10;
 const MAX_PREVIEW_STRING_CHARS = 120;
 
-const ALLOWED_REF_SIBLINGS = new Set(["$ref", "description", "title", "nullable", "readOnly", "deprecated"]);
+const MAX_VALIDATION_STEPS = 2_000;
+const MAX_VALIDATION_ERRORS = 10;
+
+const ADDITIONAL_PROPS_DEFER_KEYWORDS = [
+  "patternProperties",
+  "unevaluatedProperties",
+  "allOf",
+  "anyOf",
+  "oneOf",
+  "if",
+  "then",
+  "else",
+  "dependentSchemas",
+  "dependencies",
+] as const;
 
 const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -171,7 +185,7 @@ function resolveLocalRef(
   rootSchema: Record<string, unknown>,
   ref: string,
   path: string,
-): SchemaResult<Record<string, unknown>> {
+): SchemaResult<Record<string, unknown> | boolean> {
   if (!ref.startsWith("#/")) {
     return {
       ok: false,
@@ -220,12 +234,12 @@ function resolveLocalRef(
     }
     current = current[seg];
   }
-  if (!isPlainObject(current)) {
+  if (!isPlainObject(current) && typeof current !== "boolean") {
     return {
       ok: false,
       failure: {
         reason: "invalid_schema_node",
-        message: `Resolved $ref "${ref}" must be an object schema`,
+        message: `Resolved $ref "${ref}" must be an object or boolean schema`,
         path,
       },
     };
@@ -421,6 +435,16 @@ function verifyRootRefResolvesToObject(
     const resolved = resolveLocalRef(rootSchema, currentRef, "$");
     if (!resolved.ok) return resolved;
     const target = resolved.value;
+    if (!isPlainObject(target)) {
+      return {
+        ok: false,
+        failure: {
+          reason: "unsupported_root_schema",
+          message: `Root $ref "${initialRef}" must resolve to type "object"`,
+          path: "$",
+        },
+      };
+    }
     if (target.type !== undefined) {
       if (target.type !== "object") {
         return {
@@ -1076,8 +1100,69 @@ export async function buildDynamicToolCatalog(
   return { declarations, byFunctionName, promptSummaries, diagnostics };
 }
 
-function deepJsonEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(canonicalizeValue(a)) === JSON.stringify(canonicalizeValue(b));
+type ValidationBudget = {
+  steps: number;
+  maxSteps: number;
+  limitExceeded: boolean;
+  limitPath: string;
+};
+
+function consumeValidationStep(
+  budget: ValidationBudget,
+  path: string,
+  amount = 1,
+): boolean {
+  if (budget.limitExceeded) return false;
+  budget.steps += amount;
+  if (budget.steps > budget.maxSteps) {
+    budget.limitExceeded = true;
+    budget.limitPath = path;
+    return false;
+  }
+  return true;
+}
+
+function canonicalizeWithBudget(
+  value: unknown,
+  budget: ValidationBudget,
+  path: string,
+  depth = 0,
+): unknown {
+  if (!consumeValidationStep(budget, path)) return undefined;
+  if (depth > MAX_SCHEMA_DEPTH + 4) {
+    budget.limitExceeded = true;
+    budget.limitPath = path;
+    return undefined;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeWithBudget(item, budget, path, depth + 1));
+  }
+  if (isPlainObject(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      if (PROTO_POLLUTION_KEYS.has(key)) continue;
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeWithBudget(entry, budget, path, depth + 1);
+      }
+      if (budget.limitExceeded) return undefined;
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function deepJsonEqual(
+  a: unknown,
+  b: unknown,
+  budget: ValidationBudget,
+  path: string,
+): boolean {
+  const canonA = canonicalizeWithBudget(a, budget, path);
+  if (budget.limitExceeded) return false;
+  const canonB = canonicalizeWithBudget(b, budget, path);
+  if (budget.limitExceeded) return false;
+  return JSON.stringify(canonA) === JSON.stringify(canonB);
 }
 
 function matchesJsonType(value: unknown, expectedType: string): boolean {
@@ -1108,82 +1193,118 @@ function validateValueAgainstSchema(
   path: string,
   depth: number,
   activeRefs: Set<string>,
+  budget: ValidationBudget,
   errors: string[],
 ): void {
+  if (!consumeValidationStep(budget, path)) return;
+
   if (depth > MAX_SCHEMA_DEPTH + 2) {
     errors.push(`${path}: nesting depth exceeded`);
     return;
   }
+
+  // JSON Schema 2020-12 boolean schemas.
+  if (rawSchema === true) return;
+  if (rawSchema === false) {
+    errors.push(`${path}: value disallowed by false schema`);
+    return;
+  }
+
   if (!isPlainObject(rawSchema)) {
     errors.push(`${path}: invalid schema definition`);
     return;
   }
 
-  let schema = rawSchema;
-  let pushedRef: string | undefined;
+  const schema = rawSchema;
+
+  // Preserve intentional OpenAPI 3.0 `nullable: true` contract:
+  // when declared directly on this node, `null` is accepted without failing
+  // sibling `type`, `enum`, or `$ref` constraints.
+  if (value === null && schema.nullable === true) return;
+
+  // JSON Schema 2020-12 `$ref` co-evaluation: validate the resolved target AND
+  // continue evaluating all sibling keywords on `schema`.
   if (typeof schema.$ref === "string") {
     const ref = schema.$ref;
-    const unsupportedSibling = Object.keys(schema).find((key) => !ALLOWED_REF_SIBLINGS.has(key));
-    if (unsupportedSibling) {
-      errors.push(`${path}: unsupported sibling keyword "${unsupportedSibling}" alongside $ref`);
-      return;
-    }
     if (activeRefs.has(ref)) {
       errors.push(`${path}: circular $ref "${ref}"`);
-      return;
+    } else {
+      const resolved = resolveLocalRef(rootSchema, ref, path);
+      if (!resolved.ok) {
+        errors.push(`${path}: ${resolved.failure.message}`);
+      } else {
+        activeRefs.add(ref);
+        try {
+          validateValueAgainstSchema(
+            rootSchema,
+            resolved.value,
+            value,
+            path,
+            depth + 1,
+            activeRefs,
+            budget,
+            errors,
+          );
+        } finally {
+          activeRefs.delete(ref);
+        }
+      }
     }
-    const resolved = resolveLocalRef(rootSchema, ref, path);
-    if (!resolved.ok) {
-      errors.push(`${path}: ${resolved.failure.message}`);
-      return;
-    }
-    activeRefs.add(ref);
-    pushedRef = ref;
-    schema = schema.nullable === true ? { ...resolved.value, nullable: true } : resolved.value;
+    if (budget.limitExceeded) return;
   }
 
-  try {
-    const allowsNull =
-      schema.nullable === true || (Array.isArray(schema.type) && schema.type.includes("null"));
-    if (value === null && allowsNull) return;
+  const nodeTypeAllowsNull = Array.isArray(schema.type) && schema.type.includes("null");
 
-    if (schema.type !== undefined) {
-      const allowedTypes = Array.isArray(schema.type)
-        ? schema.type.filter((item): item is string => typeof item === "string")
-        : typeof schema.type === "string"
-          ? [schema.type]
-          : [];
-      if (allowedTypes.length > 0 && !allowedTypes.some((type) => matchesJsonType(value, type))) {
-        errors.push(`${path}: expected ${allowedTypes.join(" | ")}`);
-        return;
-      }
+  if (schema.type !== undefined) {
+    const allowedTypes = Array.isArray(schema.type)
+      ? schema.type.filter((item): item is string => typeof item === "string")
+      : typeof schema.type === "string"
+        ? [schema.type]
+        : [];
+    if (allowedTypes.length > 0 && !allowedTypes.some((type) => matchesJsonType(value, type))) {
+      errors.push(`${path}: expected ${allowedTypes.join(" | ")}`);
     }
+  }
 
-    if (schema.const !== undefined && !deepJsonEqual(value, schema.const)) {
+  if (schema.const !== undefined) {
+    const equal = deepJsonEqual(value, schema.const, budget, path);
+    if (budget.limitExceeded) return;
+    if (!equal) {
       errors.push(`${path}: must equal constant value`);
-      return;
     }
+  }
 
-    if (Array.isArray(schema.enum) && !schema.enum.some((entry) => deepJsonEqual(value, entry))) {
+  // Preserve intentional nullable + enum alignment contract (see mcpCatalogDispatcher.test.ts):
+  // when a node declares `type: [..., "null"]`, `null` satisfies its `enum` even if `null`
+  // is not duplicated inside the `enum` array.
+  if (Array.isArray(schema.enum) && !(value === null && nodeTypeAllowsNull)) {
+    let matchedEnum = false;
+    for (const entry of schema.enum) {
+      const equal = deepJsonEqual(value, entry, budget, path);
+      if (budget.limitExceeded) return;
+      if (equal) {
+        matchedEnum = true;
+        break;
+      }
+    }
+    if (!matchedEnum) {
       errors.push(`${path}: must be one of the allowed enum values`);
-      return;
     }
+  }
 
-    if (typeof value === "string") {
-      if (typeof schema.minLength === "number" && value.length < schema.minLength) {
-        errors.push(`${path}: string length must be >= ${schema.minLength}`);
-      }
-      if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
-        errors.push(`${path}: string length must be <= ${schema.maxLength}`);
-      }
-      return;
+  // Type-scoped assertions (no early returns so combinators always evaluate).
+  // `pattern` and `format` are intentionally delegated to the remote MCP server (no dynamic RegExp).
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+      errors.push(`${path}: string length must be >= ${schema.minLength}`);
     }
-
-    if (typeof value === "number") {
-      if (!Number.isFinite(value)) {
-        errors.push(`${path}: number must be finite`);
-        return;
-      }
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
+      errors.push(`${path}: string length must be <= ${schema.maxLength}`);
+    }
+  } else if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      errors.push(`${path}: number must be finite`);
+    } else {
       if (typeof schema.minimum === "number" && value < schema.minimum) {
         errors.push(`${path}: must be >= ${schema.minimum}`);
       }
@@ -1214,29 +1335,47 @@ function validateValueAgainstSchema(
           errors.push(`${path}: must be a multiple of ${schema.multipleOf}`);
         }
       }
-      return;
     }
-
-    if (Array.isArray(value)) {
-      if (typeof schema.minItems === "number" && value.length < schema.minItems) {
-        errors.push(`${path}: array length must be >= ${schema.minItems}`);
-      }
-      if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
-        errors.push(`${path}: array length must be <= ${schema.maxItems}`);
-      }
-      if (schema.uniqueItems === true) {
-        const seen = new Set<string>();
-        for (const item of value) {
-          const key = JSON.stringify(canonicalizeValue(item));
-          if (seen.has(key)) {
-            errors.push(`${path}: array items must be unique`);
-            break;
-          }
-          seen.add(key);
+  } else if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      errors.push(`${path}: array length must be >= ${schema.minItems}`);
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      errors.push(`${path}: array length must be <= ${schema.maxItems}`);
+    }
+    if (schema.uniqueItems === true) {
+      const seen = new Set<string>();
+      for (const item of value) {
+        const canonical = canonicalizeWithBudget(item, budget, path);
+        if (budget.limitExceeded) return;
+        const key = JSON.stringify(canonical);
+        if (seen.has(key)) {
+          errors.push(`${path}: array items must be unique`);
+          break;
         }
+        seen.add(key);
       }
-      if (isPlainObject(schema.items)) {
-        for (let i = 0; i < value.length; i++) {
+    }
+    if (Array.isArray(schema.prefixItems)) {
+      const prefixLen = Math.min(value.length, schema.prefixItems.length);
+      for (let i = 0; i < prefixLen; i++) {
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.prefixItems[i],
+          value[i],
+          `${path}[${i}]`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
+      for (let i = schema.prefixItems.length; i < value.length; i++) {
+        if (!consumeValidationStep(budget, `${path}[${i}]`)) return;
+        if (schema.items === false) {
+          errors.push(`${path}[${i}]: additional array item not allowed`);
+        } else if (isPlainObject(schema.items)) {
           validateValueAgainstSchema(
             rootSchema,
             schema.items,
@@ -1244,45 +1383,213 @@ function validateValueAgainstSchema(
             `${path}[${i}]`,
             depth + 1,
             activeRefs,
+            budget,
             errors,
           );
+          if (budget.limitExceeded) return;
         }
       }
-      return;
+    } else if (Array.isArray(schema.items)) {
+      const tupleLen = Math.min(value.length, schema.items.length);
+      for (let i = 0; i < tupleLen; i++) {
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.items[i],
+          value[i],
+          `${path}[${i}]`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
+      for (let i = schema.items.length; i < value.length; i++) {
+        if (!consumeValidationStep(budget, `${path}[${i}]`)) return;
+        if (schema.additionalItems === false) {
+          errors.push(`${path}[${i}]: additional array item not allowed`);
+        } else if (isPlainObject(schema.additionalItems)) {
+          validateValueAgainstSchema(
+            rootSchema,
+            schema.additionalItems,
+            value[i],
+            `${path}[${i}]`,
+            depth + 1,
+            activeRefs,
+            budget,
+            errors,
+          );
+          if (budget.limitExceeded) return;
+        }
+      }
+    } else if (schema.items === false) {
+      if (value.length > 0) {
+        errors.push(`${path}[0]: value disallowed by false schema`);
+      }
+    } else if (isPlainObject(schema.items)) {
+      for (let i = 0; i < value.length; i++) {
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.items,
+          value[i],
+          `${path}[${i}]`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
     }
-
-    if (isPlainObject(value)) {
-      const properties = isPlainObject(schema.properties) ? schema.properties : {};
-      const keys = Object.keys(value);
-      if (typeof schema.minProperties === "number" && keys.length < schema.minProperties) {
-        errors.push(`${path}: must have at least ${schema.minProperties} properties`);
+    if (schema.contains !== undefined) {
+      const minContains = typeof schema.minContains === "number" ? schema.minContains : 1;
+      const maxContains = typeof schema.maxContains === "number" ? schema.maxContains : undefined;
+      let matchCount = 0;
+      for (let i = 0; i < value.length; i++) {
+        const itemErrors: string[] = [];
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.contains,
+          value[i],
+          `${path}[${i}]`,
+          depth + 1,
+          activeRefs,
+          budget,
+          itemErrors,
+        );
+        if (budget.limitExceeded) return;
+        if (itemErrors.length === 0) matchCount++;
       }
-      if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) {
-        errors.push(`${path}: must have at most ${schema.maxProperties} properties`);
+      if (matchCount < minContains) {
+        errors.push(`${path}: array must contain at least ${minContains} matching item(s)`);
       }
-      if (Array.isArray(schema.required)) {
-        for (const requiredKey of schema.required) {
+      if (maxContains !== undefined && matchCount > maxContains) {
+        errors.push(`${path}: array must contain at most ${maxContains} matching item(s)`);
+      }
+    }
+  } else if (isPlainObject(value)) {
+    const properties = isPlainObject(schema.properties) ? schema.properties : {};
+    const keys = Object.keys(value);
+    if (typeof schema.minProperties === "number" && keys.length < schema.minProperties) {
+      errors.push(`${path}: must have at least ${schema.minProperties} properties`);
+    }
+    if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) {
+      errors.push(`${path}: must have at most ${schema.maxProperties} properties`);
+    }
+    if (Array.isArray(schema.required)) {
+      for (const requiredKey of schema.required) {
+        if (
+          typeof requiredKey === "string" &&
+          (!Object.hasOwn(value, requiredKey) || value[requiredKey] === undefined)
+        ) {
+          errors.push(`${path}.${requiredKey}: required property missing`);
+        }
+      }
+    }
+    if (isPlainObject(schema.dependentRequired)) {
+      for (const triggerKey of Object.keys(schema.dependentRequired)) {
+        if (!consumeValidationStep(budget, path)) return;
+        if (PROTO_POLLUTION_KEYS.has(triggerKey)) continue;
+        if (!Object.hasOwn(value, triggerKey) || value[triggerKey] === undefined) continue;
+        const requiredList = schema.dependentRequired[triggerKey];
+        if (!Array.isArray(requiredList)) continue;
+        for (const reqKey of requiredList) {
           if (
-            typeof requiredKey === "string" &&
-            (!Object.hasOwn(value, requiredKey) || value[requiredKey] === undefined)
+            typeof reqKey === "string" &&
+            (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined)
           ) {
-            errors.push(`${path}.${requiredKey}: required property missing`);
+            errors.push(`${path}.${reqKey}: required when "${triggerKey}" is present`);
           }
         }
       }
-      for (const [key, entry] of Object.entries(value)) {
-        if (entry === undefined) continue;
-        if (Object.hasOwn(properties, key)) {
+    }
+    if (isPlainObject(schema.dependentSchemas)) {
+      for (const triggerKey of Object.keys(schema.dependentSchemas)) {
+        if (!consumeValidationStep(budget, path)) return;
+        if (PROTO_POLLUTION_KEYS.has(triggerKey)) continue;
+        if (!Object.hasOwn(value, triggerKey) || value[triggerKey] === undefined) continue;
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.dependentSchemas[triggerKey],
+          value,
+          path,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
+    }
+    if (isPlainObject(schema.dependencies)) {
+      for (const triggerKey of Object.keys(schema.dependencies)) {
+        if (!consumeValidationStep(budget, path)) return;
+        if (PROTO_POLLUTION_KEYS.has(triggerKey)) continue;
+        if (!Object.hasOwn(value, triggerKey) || value[triggerKey] === undefined) continue;
+        const dep = schema.dependencies[triggerKey];
+        if (Array.isArray(dep)) {
+          for (const reqKey of dep) {
+            if (
+              typeof reqKey === "string" &&
+              (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined)
+            ) {
+              errors.push(`${path}.${reqKey}: required when "${triggerKey}" is present`);
+            }
+          }
+        } else {
           validateValueAgainstSchema(
             rootSchema,
-            properties[key],
-            entry,
-            `${path}.${key}`,
+            dep,
+            value,
+            path,
             depth + 1,
             activeRefs,
+            budget,
             errors,
           );
-        } else if (schema.additionalProperties === false) {
+          if (budget.limitExceeded) return;
+        }
+      }
+    }
+    if (schema.propertyNames !== undefined) {
+      for (const [key, entry] of Object.entries(value)) {
+        if (entry === undefined) continue;
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.propertyNames,
+          key,
+          `${path}.${key}`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
+    }
+    // Skip strict additionalProperties enforcement when keywords that can declare or allow
+    // properties outside `properties` (regex, annotation-dependent, combinator, conditional,
+    // or dependent schemas) are present on this node to prevent false-positive local rejections.
+    const deferAdditionalProperties = ADDITIONAL_PROPS_DEFER_KEYWORDS.some(
+      (kw) => Object.hasOwn(schema, kw) && schema[kw] !== undefined,
+    );
+    for (const [key, entry] of Object.entries(value)) {
+      if (!consumeValidationStep(budget, `${path}.${key}`)) return;
+      if (entry === undefined) continue;
+      if (Object.hasOwn(properties, key)) {
+        validateValueAgainstSchema(
+          rootSchema,
+          properties[key],
+          entry,
+          `${path}.${key}`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      } else if (!deferAdditionalProperties) {
+        if (schema.additionalProperties === false) {
           errors.push(`${path}.${key}: additional property not allowed`);
         } else if (isPlainObject(schema.additionalProperties)) {
           validateValueAgainstSchema(
@@ -1292,13 +1599,144 @@ function validateValueAgainstSchema(
             `${path}.${key}`,
             depth + 1,
             activeRefs,
+            budget,
             errors,
           );
+          if (budget.limitExceeded) return;
         }
       }
     }
-  } finally {
-    if (pushedRef) activeRefs.delete(pushedRef);
+  }
+
+  // Combinators & conditionals (always evaluated across all value types).
+  if (Array.isArray(schema.allOf)) {
+    for (let i = 0; i < schema.allOf.length; i++) {
+      validateValueAgainstSchema(
+        rootSchema,
+        schema.allOf[i],
+        value,
+        path,
+        depth + 1,
+        activeRefs,
+        budget,
+        errors,
+      );
+      if (budget.limitExceeded) return;
+    }
+  }
+
+  if (Array.isArray(schema.anyOf)) {
+    let matched = false;
+    for (let i = 0; i < schema.anyOf.length; i++) {
+      const branchErrors: string[] = [];
+      validateValueAgainstSchema(
+        rootSchema,
+        schema.anyOf[i],
+        value,
+        path,
+        depth + 1,
+        activeRefs,
+        budget,
+        branchErrors,
+      );
+      if (budget.limitExceeded) return;
+      if (branchErrors.length === 0) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      errors.push(`${path}: value does not match any schema in anyOf`);
+    }
+  }
+
+  if (Array.isArray(schema.oneOf)) {
+    let matchCount = 0;
+    for (let i = 0; i < schema.oneOf.length; i++) {
+      const branchErrors: string[] = [];
+      validateValueAgainstSchema(
+        rootSchema,
+        schema.oneOf[i],
+        value,
+        path,
+        depth + 1,
+        activeRefs,
+        budget,
+        branchErrors,
+      );
+      if (budget.limitExceeded) return;
+      if (branchErrors.length === 0) {
+        matchCount++;
+        if (matchCount > 1) break;
+      }
+    }
+    if (matchCount !== 1) {
+      errors.push(
+        matchCount === 0
+          ? `${path}: value does not match any schema in oneOf`
+          : `${path}: value matches more than one schema in oneOf`,
+      );
+    }
+  }
+
+  if (schema.not !== undefined) {
+    const branchErrors: string[] = [];
+    validateValueAgainstSchema(
+      rootSchema,
+      schema.not,
+      value,
+      path,
+      depth + 1,
+      activeRefs,
+      budget,
+      branchErrors,
+    );
+    if (budget.limitExceeded) return;
+    if (branchErrors.length === 0) {
+      errors.push(`${path}: value must not match schema in not`);
+    }
+  }
+
+  if (schema.if !== undefined) {
+    const ifErrors: string[] = [];
+    validateValueAgainstSchema(
+      rootSchema,
+      schema.if,
+      value,
+      path,
+      depth + 1,
+      activeRefs,
+      budget,
+      ifErrors,
+    );
+    if (budget.limitExceeded) return;
+    if (ifErrors.length === 0) {
+      if (schema.then !== undefined) {
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.then,
+          value,
+          path,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (budget.limitExceeded) return;
+      }
+    } else if (schema.else !== undefined) {
+      validateValueAgainstSchema(
+        rootSchema,
+        schema.else,
+        value,
+        path,
+        depth + 1,
+        activeRefs,
+        budget,
+        errors,
+      );
+      if (budget.limitExceeded) return;
+    }
   }
 }
 
@@ -1311,10 +1749,22 @@ export function validateMcpArguments(
     return { ok: false, errors: ["$: arguments must be a JSON object"] };
   }
   const errors: string[] = [];
+  const budget: ValidationBudget = {
+    steps: 0,
+    maxSteps: MAX_VALIDATION_STEPS,
+    limitExceeded: false,
+    limitPath: "$",
+  };
   const rootSchema =
     Object.keys(inputSchema).length === 0 ? { type: "object", properties: {} } : inputSchema;
-  validateValueAgainstSchema(rootSchema, rootSchema, args, "$", 0, new Set(), errors);
-  return errors.length === 0 ? { ok: true } : { ok: false, errors: errors.slice(0, 10) };
+  validateValueAgainstSchema(rootSchema, rootSchema, args, "$", 0, new Set(), budget, errors);
+  if (budget.limitExceeded) {
+    return {
+      ok: false,
+      errors: [`${budget.limitPath}: schema validation complexity limit exceeded`],
+    };
+  }
+  return errors.length === 0 ? { ok: true } : { ok: false, errors: errors.slice(0, MAX_VALIDATION_ERRORS) };
 }
 
 function normalizeKeyName(key: string): string {
