@@ -9,8 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -87,6 +89,30 @@ class AnswerReadingScreenTest {
         val action = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult]
         assertTrue("Expected GetTextLayoutResult for $tag", action.action!!.invoke(layouts))
         return layouts.single()
+    }
+
+    private fun assertInsideRoundFixture(description: String, bounds: Rect, fixture: Rect) {
+        val radius = fixture.width / 2f
+        val centerX = fixture.center.x
+        val centerY = fixture.center.y
+        for (x in listOf(bounds.left, bounds.right)) {
+            for (y in listOf(bounds.top, bounds.bottom)) {
+                val distance = kotlin.math.hypot(x - centerX, y - centerY)
+                assertTrue("$description corner ($x, $y) lies outside the ${fixture.width}px circle (distance=$distance)", distance <= radius + 1f)
+            }
+        }
+    }
+
+    private fun assertBadgeTextFits(text: String) {
+        val node = compose.onNodeWithText(text).fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        val action = node.config[SemanticsActions.GetTextLayoutResult]
+        assertTrue("Expected text layout for $text", action.action!!.invoke(layouts))
+        val layout = layouts.single()
+        assertEquals("$text must stay on one line", 1, layout.lineCount)
+        assertFalse("$text must not be clipped horizontally", layout.didOverflowWidth)
+        assertFalse("$text must not be clipped vertically", layout.didOverflowHeight)
+        assertTrue("$text line exceeds its layout width", layout.getLineRight(0) <= layout.size.width + 1f)
     }
 
     private fun centerLineScreenY(tag: String, viewportCenterY: Float): Pair<Int, Float> {
@@ -911,13 +937,14 @@ class AnswerReadingScreenTest {
     }
 
     @Test
+    // The 480px fixtures require an emulator viewport of at least 480x480 pixels.
     fun combinedBadgesAndLongAnswerFit480x480RoundScreenWithLargeFont() {
         lateinit var reading: AnswerReadingState
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(density = 2f, fontScale = 1.4f)) {
                 WearHarnessTheme {
                     reading = rememberAnswerReadingState("src-480-large", finished = true)
-                    Box(Modifier.size(240.dp)) {
+                    Box(Modifier.size(240.dp).testTag("badge_fixture")) {
                         AnswerReadingScreen(
                             streaming = null,
                             answer = answer(
@@ -936,6 +963,9 @@ class AnswerReadingScreenTest {
             }
         }
 
+        val fixtureBounds = compose.onNodeWithTag("badge_fixture").fetchSemanticsNode().boundsInRoot
+        assertEquals("Fixture width", 480f, fixtureBounds.width, 1f)
+        assertEquals("Fixture height", 480f, fixtureBounds.height, 1f)
         val backBounds = compose.onNodeWithContentDescription("Back").fetchSemanticsNode().boundsInRoot
         val memoryBounds = compose.onNodeWithContentDescription("Memories used").fetchSemanticsNode().boundsInRoot
         val sourceBounds = compose.onNodeWithContentDescription("5 sources").fetchSemanticsNode().boundsInRoot
@@ -948,8 +978,10 @@ class AnswerReadingScreenTest {
         assertTrue("Left badge must not overlap Back button", memoryBounds.right <= backBounds.left + 1f)
         assertTrue("Right badge must not overlap Back button", sourceBounds.left >= backBounds.right - 1f)
         assertTrue("Source count must sit right of globe icon", countBounds.left >= sourceBounds.right - 1f)
-        assertTrue("Source badge must stay inside 480px width", countBounds.right <= 480f)
-        assertTrue("Source badge must stay on a single line", countBounds.height <= 64f)
+        assertInsideRoundFixture("Memory icon", memoryBounds, fixtureBounds)
+        assertInsideRoundFixture("Source icon", sourceBounds, fixtureBounds)
+        assertInsideRoundFixture("Source count", countBounds, fixtureBounds)
+        assertBadgeTextFits("5")
 
         saveScreenshot("12_source_badges_480_large_font")
 
@@ -963,18 +995,27 @@ class AnswerReadingScreenTest {
 
     @Test
     fun maxTwoDigitSourceBadgeFits480x480RoundCircleWithLargeFont() {
+        assertTwoDigitBadgesFit(480)
+    }
+
+    @Test
+    fun combinedTwoDigitBadgesFit384x384RoundScreenWithLargeFont() {
+        assertTwoDigitBadgesFit(384)
+    }
+
+    private fun assertTwoDigitBadgesFit(sizePx: Int) {
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(density = 2f, fontScale = 1.4f)) {
                 WearHarnessTheme {
-                    val reading = rememberAnswerReadingState("src-480-max", finished = true)
-                    Box(Modifier.size(240.dp)) {
+                    val reading = rememberAnswerReadingState("badges-$sizePx", finished = true)
+                    Box(Modifier.size((sizePx / 2).dp).testTag("badge_fixture")) {
                         AnswerReadingScreen(
                             streaming = null,
                             answer = answer(
-                                text = coffeeAnswer.repeat(2),
+                                text = coffeeAnswer,
                                 transcript = coffeeQuestion,
-                                clientCaptureId = "src-480-max",
-                                memoryRecallCount = 2,
+                                clientCaptureId = "badges-$sizePx",
+                                memoryRecallCount = 42,
                                 sourceCount = 50,
                             ),
                             reading = reading,
@@ -986,14 +1027,22 @@ class AnswerReadingScreenTest {
             }
         }
 
-        val countBounds = compose.onNodeWithText("50").fetchSemanticsNode().boundsInRoot
-        val centerX = 240f
-        val centerY = 240f
-        val radius = 240f
-        val topRightDist = kotlin.math.hypot(countBounds.right - centerX, countBounds.top - centerY)
-        val bottomRightDist = kotlin.math.hypot(countBounds.right - centerX, countBounds.bottom - centerY)
-        assertTrue("Top-right of '50' must fit inside 480px circle (dist=$topRightDist)", topRightDist <= radius)
-        assertTrue("Bottom-right of '50' must fit inside 480px circle (dist=$bottomRightDist)", bottomRightDist <= radius)
-        assertTrue("'50' badge must stay on a single line (height=${countBounds.height})", countBounds.height <= 64f)
+        val fixtureBounds = compose.onNodeWithTag("badge_fixture").fetchSemanticsNode().boundsInRoot
+        assertEquals("Fixture width", sizePx.toFloat(), fixtureBounds.width, 1f)
+        assertEquals("Fixture height", sizePx.toFloat(), fixtureBounds.height, 1f)
+        val memoryIcon = compose.onNodeWithContentDescription("Memories used").fetchSemanticsNode().boundsInRoot
+        val sourceIcon = compose.onNodeWithContentDescription("50 sources").fetchSemanticsNode().boundsInRoot
+        val memoryCount = compose.onNodeWithText("42").fetchSemanticsNode().boundsInRoot
+        val sourceCount = compose.onNodeWithText("50").fetchSemanticsNode().boundsInRoot
+        val back = compose.onNodeWithContentDescription("Back").fetchSemanticsNode().boundsInRoot
+        assertTrue("Memory badge must not overlap Back", memoryIcon.right <= back.left + 1f && memoryCount.right <= back.left + 1f)
+        assertTrue("Source badge must not overlap Back", sourceIcon.left >= back.right - 1f && sourceCount.left >= back.right - 1f)
+        assertInsideRoundFixture("Memory icon", memoryIcon, fixtureBounds)
+        assertInsideRoundFixture("Memory count", memoryCount, fixtureBounds)
+        assertInsideRoundFixture("Source icon", sourceIcon, fixtureBounds)
+        assertInsideRoundFixture("Source count", sourceCount, fixtureBounds)
+        assertBadgeTextFits("42")
+        assertBadgeTextFits("50")
+        saveScreenshot("two_digit_badges_${sizePx}_large_font")
     }
 }

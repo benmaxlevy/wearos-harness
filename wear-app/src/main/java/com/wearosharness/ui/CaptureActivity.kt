@@ -1633,10 +1633,13 @@ internal fun AnswerReadingScreen(
         }
         val backTouchSize = maxOf(48.dp, (44 * scale).dp)
         val backTopPadding = ((34 * scale).dp - backTouchSize / 2).coerceAtLeast(0.dp)
-        val headerBadgeFontSize = with(LocalDensity.current) {
-            ((13 * scale) * minOf(fontScale, 1.15f) / fontScale).sp
+        // The circle widens below the top bezel. Keep Back and the live dot
+        // centered while allowing both counts to grow at large font sizes.
+        val headerBadgeOffset = if (finished) (6 * scale).dp else 0.dp
+        val headerBadgeFontSize = with(density) {
+            minOf((13 * scale).sp.toDp(), (19.5f * scale).dp).toSp()
         }
-        val headerBadgeIconSize = (16 * scale).dp
+        val headerBadgeIconSize = (18 * scale).dp
         Box(
             Modifier.fillMaxSize()
                 .onFocusChanged { if (it.hasFocus) reading.restoreControls() }
@@ -1645,7 +1648,7 @@ internal fun AnswerReadingScreen(
         ) {
             Row(Modifier.align(Alignment.TopCenter).padding(top = backTopPadding),
                 verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterEnd) {
+                Box(Modifier.width((60 * scale).dp).offset(y = headerBadgeOffset), contentAlignment = Alignment.CenterEnd) {
                     answer?.memoryRecallCount?.takeIf { it > 0 }?.let {
                         ProvenanceBadge(WearIcons.Brain, "Memories used", it, headerBadgeIconSize, headerBadgeFontSize, FontWeight.Medium)
                     }
@@ -1660,7 +1663,7 @@ internal fun AnswerReadingScreen(
                     touchTargetSize = backTouchSize,
                     backgroundColor = WearPalette.Surface,
                 )
-                Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.width((60 * scale).dp).offset(y = headerBadgeOffset), contentAlignment = Alignment.CenterStart) {
                     if (!finished) Box(
                         Modifier.padding(start = (5 * scale).dp).size((6 * scale).dp)
                             .graphicsLayer { alpha = dotAlpha }

@@ -28,6 +28,7 @@ type ParserState =
   | "expect_value"
   | "in_string"
   | "in_number"
+  | "in_source_count_tail"
   | "expect_comma_or_end"
   | "done";
 
@@ -98,6 +99,7 @@ export function createStreamingJsonExtractor(
   let unicodeHex = "";
   let pendingSurrogate: { code: number; escaped: boolean } | null = null;
   let answerDelta = "";
+  let sourceCountTail = "";
 
   const fail = (nextStatus: "unsupported" | "overflowed" | "malformed") => {
     status = nextStatus;
@@ -106,6 +108,7 @@ export function createStreamingJsonExtractor(
     unicodeHex = "";
     pendingSurrogate = null;
     answerDelta = "";
+    sourceCountTail = "";
   };
 
   const appendStringUnit = (text: string): boolean => {
@@ -372,6 +375,15 @@ export function createStreamingJsonExtractor(
         }
         const ch = chunk[i]!;
 
+        if (state === "in_source_count_tail") {
+          if (sourceCountTail.length >= maxBufferChars) {
+            fail("overflowed");
+          } else {
+            sourceCountTail += ch;
+          }
+          continue;
+        }
+
         if (state === "in_string") {
           handleStringChar(ch, emitted);
           continue;
@@ -436,7 +448,10 @@ export function createStreamingJsonExtractor(
                 state = "in_number";
                 numberPhase = "int_digits";
               } else {
-                fail("unsupported");
+                // Validate the bounded remainder at EOF; the complete response
+                // determines whether this value is a usable count.
+                state = "in_source_count_tail";
+                sourceCountTail = ch;
               }
               break;
             }
@@ -466,6 +481,19 @@ export function createStreamingJsonExtractor(
     },
 
     finish(): StreamingJsonCandidate[] {
+      if (status === "active" && state === "in_source_count_tail") {
+        try {
+          // Only the final field may be ignored. Parsing its value alone
+          // rejects trailing keys and incomplete JSON, even across chunks.
+          let end = sourceCountTail.length - 1;
+          while (end >= 0 && isJsonWhitespace(sourceCountTail[end]!)) end--;
+          if (sourceCountTail[end] !== "}") throw new Error("Missing closing brace");
+          JSON.parse(sourceCountTail.slice(0, end));
+          state = "done";
+        } catch {
+          fail("malformed");
+        }
+      }
       if (status === "active") {
         if (pendingSurrogate !== null || state !== "done") {
           fail("malformed");

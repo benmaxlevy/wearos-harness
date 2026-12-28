@@ -716,6 +716,11 @@ describe("runCaptureAgent streaming events", () => {
       ["valid", ['"source_c', 'ount": ', "3", "}"], 3],
       ["clamped", ['"source_count":', "7", "5}"], 50],
       ["overflow", ['"source_count":', "1e", "999}"], undefined],
+      ["string", ['"source_count":', '"3"}'], undefined],
+      ["null", ['"source_count":', "nu", "ll}"], undefined],
+      ["boolean", ['"source_count":', "true}"], undefined],
+      ["object", ['"source_count":', '{"nested":[1,', '{"x":"}"}]}', "}"], undefined],
+      ["array", ['"source_count":', '[null,', '{"x":[1,2]}]}'], undefined],
     ] as const) {
       const events: CaptureStreamEvent[] = [];
       createRoutingFetch([

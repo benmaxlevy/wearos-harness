@@ -338,7 +338,30 @@ describe("createStreamingJsonExtractor", () => {
     expect(withoutAnswer.failed).toBe(false);
   });
 
-  it("rejects malformed numeric source_count values and preserves unsupported fallback for extra or non-numeric fields", () => {
+  it("accepts non-numeric source_count values across chunk boundaries", () => {
+    for (const value of ["3", null, true, false, { nested: [1, { text: "} ," }] }, [null, { x: [1, 2] }]]) {
+      const json = JSON.stringify({ status: "ok", transcript: "hi", answer: "hello", source_count: value });
+      const extractor = createStreamingJsonExtractor();
+      const events = feedByChunks(extractor, [...json]);
+      expect(extractor.status, json).toBe("done");
+      expect(events.filter((e) => e.type === "transcript")).toEqual([{ type: "transcript", data: { text: "hi" } }]);
+      expect(events.filter((e) => e.type === "answer_delta").map((e) => e.data.text).join("")).toBe("hello");
+    }
+  });
+
+  it("limits ignored source_count values and rejects extra fields or malformed JSON", () => {
+    const prefix = '{"answer":"hello","source_count":';
+    for (const tail of ['null,"extra":true}', 'null,"source_count":2}', 'NaN}', 'Infinity}', 'true', '{"x":1}', '[1,]}']) {
+      const extractor = createStreamingJsonExtractor();
+      feedByChunks(extractor, [prefix, tail]);
+      expect(extractor.status, tail).toBe("malformed");
+    }
+    const bounded = createStreamingJsonExtractor({ maxBufferChars: 32 });
+    feedByChunks(bounded, [prefix, '"', "x".repeat(40), '"}']);
+    expect(bounded.overflowed).toBe(true);
+  });
+
+  it("rejects malformed numeric source_count values and preserves unsupported fallback for extra fields", () => {
     const malformed = [
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":01}',
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":-}',
@@ -361,16 +384,10 @@ describe("createStreamingJsonExtractor", () => {
     }
 
     const unsupported = [
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":"3"}',
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":null}',
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":true}',
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":{}}',
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,"extra":"x"}',
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,"source_count":4}',
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","source_count":3,"answer":"a"}',
       '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,}',
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":NaN}',
-      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":Infinity}',
     ];
     for (const input of unsupported) {
       const extractor = createStreamingJsonExtractor();
