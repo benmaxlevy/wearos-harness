@@ -1581,6 +1581,123 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect((await getInvocationById(db, userId, secondJson.approval.id))?.status).toBe("denied");
   });
 
+  it("replays a read-only lookup once across write approval resume and emits source_count only on the final answer", async () => {
+    const conn = await createConnection(db, userId, {
+      name: "Research",
+      endpointUrl: "https://research.example/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, userId, conn.id, {
+      tools: [
+        {
+          name: "search_web",
+          annotations: { readOnlyHint: true },
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["query"],
+            properties: { query: { type: "string" } },
+          },
+        },
+        {
+          name: "save_report",
+          annotations: { readOnlyHint: false },
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["title"],
+            properties: { title: { type: "string" } },
+          },
+        },
+      ],
+    });
+    await setConnectionEnabled(db, userId, conn.id, true);
+    await setToolPermission(db, userId, conn.id, "search_web", "allow");
+    await setToolPermission(db, userId, conn.id, "save_report", "ask");
+
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const searchFn = catalog.declarations.find((d) => catalog.byFunctionName.get(d.name)?.toolName === "search_web")!.name;
+    const saveFn = catalog.declarations.find((d) => catalog.byFunctionName.get(d.name)?.toolName === "save_report")!.name;
+
+    let searchCalls = 0;
+    let saveCalls = 0;
+    let geminiCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("generativelanguage.googleapis.com")) {
+          geminiCalls++;
+          if (geminiCalls === 1) return geminiLoad(searchFn, saveFn);
+          if (geminiCalls === 2) return geminiReply({ functionCall: { name: searchFn, args: { query: "status" } } });
+          if (geminiCalls === 3) return geminiReply({ functionCall: { name: saveFn, args: { title: "Summary" } } });
+          return geminiReply({
+            text: JSON.stringify({
+              status: "ok",
+              transcript: "Look up status and save report",
+              display_summary: "Report saved",
+              display_subtitle: "",
+              answer: "Status confirmed and report saved.",
+              source_count: 4,
+            }),
+          });
+        }
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          if (rpc.params.name === "search_web") {
+            searchCalls++;
+            return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "4 results" }] }));
+          }
+          if (rpc.params.name === "save_report") {
+            saveCalls++;
+            return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "saved" }] }));
+          }
+        }
+        throw new Error(`Unexpected ${url}`);
+      }),
+    );
+
+    const capId = nextUuid();
+    const pendingRes = await postCapture("Look up status and save report", capId);
+    expect(pendingRes.status).toBe(409);
+    const pendingJson = (await pendingRes.json()) as {
+      error: string;
+      source_count?: number;
+      approval: DynamicMcpApprovalPrompt;
+    };
+    expect(pendingJson.error).toBe("approval_required");
+    expect(pendingJson.source_count).toBeUndefined();
+    expect("source_count" in pendingJson).toBe(false);
+    expect(searchCalls).toBe(1);
+    expect(saveCalls).toBe(0);
+
+    const approvedRes = await postCapture("Look up status and save report", capId, {
+      "X-Approval-Id": pendingJson.approval.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(approvedRes.status).toBe(201);
+    const approvedJson = (await approvedRes.json()) as {
+      answer: string;
+      source_count?: number;
+      mcp_actions: Array<{ toolName: string; isReadOnly: boolean; isError: boolean }>;
+    };
+    expect(searchCalls).toBe(1);
+    expect(saveCalls).toBe(1);
+    expect(approvedJson.answer).toBe("Status confirmed and report saved.");
+    expect(approvedJson.source_count).toBe(4);
+    expect(approvedJson.mcp_actions.map((a) => ({ tool: a.toolName, read: a.isReadOnly, err: a.isError }))).toEqual([
+      { tool: "search_web", read: true, err: false },
+      { tool: "save_report", read: false, err: false },
+    ]);
+
+    const replayRes = await postCapture("Look up status and save report", capId);
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toEqual(approvedJson);
+    expect(searchCalls).toBe(1);
+    expect(saveCalls).toBe(1);
+  });
+
   it("enforces Deny even on cached Gemini responses, cancels pending on Deny, and rejects invalid arguments before network", async () => {
     const conn = await createConnection(db, userId, {
       name: "Tracker",

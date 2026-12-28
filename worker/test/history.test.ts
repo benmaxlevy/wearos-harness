@@ -70,4 +70,44 @@ describe('durable history D1', () => {
     }
   });
 
+  it('projects valid source_count in 1..50 per turn for non-stopped nonblank answers and omits invalid/out-of-range values', async () => {
+    const base = { userId: 'one', answer: 'Web answer', createdAt: '2026-05-01T00:00:00.000Z', actions: [] };
+    await saveHistoryTurn(db, { ...base, clientCaptureId: 'sc-min', question: 'min', responseJson: JSON.stringify({ source_count: 1 }) });
+    await saveHistoryTurn(db, { ...base, clientCaptureId: 'sc-max', previousClientCaptureId: 'sc-min', question: 'max', createdAt: '2026-05-01T00:01:00.000Z', responseJson: JSON.stringify({ source_count: 50 }) });
+    await saveHistoryTurn(db, { ...base, clientCaptureId: 'sc-followup', previousClientCaptureId: 'sc-max', question: 'followup', createdAt: '2026-05-01T00:02:00.000Z', responseJson: JSON.stringify({ answer: 'No read' }) });
+    expect((await getConversation(db, 'one', 'sc-min'))?.turns.map(t => t.source_count)).toEqual([1, 50, undefined]);
+    expect((await getHistoryContext(db, 'one', 'sc-followup', 3))?.turns.map(t => t.source_count)).toEqual([1, 50, undefined]);
+
+    const omittedCases: Array<{ id: string; answer?: string; responseJson?: string }> = [
+      { id: 'sc-legacy', responseJson: undefined },
+      { id: 'sc-missing', responseJson: JSON.stringify({ answer: 'ok' }) },
+      { id: 'sc-zero', responseJson: JSON.stringify({ source_count: 0 }) },
+      { id: 'sc-neg', responseJson: JSON.stringify({ source_count: -2 }) },
+      { id: 'sc-over', responseJson: JSON.stringify({ source_count: 51 }) },
+      { id: 'sc-float', responseJson: JSON.stringify({ source_count: 1.5 }) },
+      { id: 'sc-str', responseJson: JSON.stringify({ source_count: '2' }) },
+      { id: 'sc-bool', responseJson: JSON.stringify({ source_count: true }) },
+      { id: 'sc-null', responseJson: JSON.stringify({ source_count: null }) },
+      { id: 'sc-unsafe', responseJson: JSON.stringify({ source_count: Number.MAX_SAFE_INTEGER + 1 }) },
+      { id: 'sc-stopped', answer: 'Stored answer', responseJson: JSON.stringify({ outcome: 'stopped', source_count: 3 }) },
+      { id: 'sc-blank', answer: '   ', responseJson: JSON.stringify({ source_count: 3 }) },
+      { id: 'sc-null-ans', answer: undefined, responseJson: JSON.stringify({ source_count: 3 }) },
+    ];
+    for (const tc of omittedCases) {
+      await saveHistoryTurn(db, {
+        userId: 'one',
+        clientCaptureId: tc.id,
+        question: tc.id,
+        answer: tc.answer,
+        createdAt: '2026-05-01T00:00:00.000Z',
+        actions: [],
+        responseJson: tc.responseJson,
+      });
+      const turn = (await getConversation(db, 'one', tc.id))?.turns[0];
+      expect(turn, tc.id).toBeDefined();
+      expect(turn!.source_count, tc.id).toBeUndefined();
+      expect('source_count' in turn!, tc.id).toBe(false);
+    }
+  });
+
 });

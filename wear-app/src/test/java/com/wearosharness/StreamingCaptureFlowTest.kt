@@ -605,6 +605,60 @@ class StreamingCaptureFlowTest {
         assertEquals("Still working…", formatQueueSyncError("  STILL WORKING...  "))
     }
 
+    @Test
+    fun forwardsSourceCountOnStreamingCompletionAndClearsOnMissingInvalidOrStopped() = runTest {
+        val controller = newController(this)
+        controller.initialize()
+
+        val cap1 = "cap-src-1"
+        files.put("/tmp/$cap1.m4a", byteArrayOf(1, 2))
+        server.enqueue(
+            sseResponse(
+                frame("stage", """{"stage":"generating","label":"Writing answer…"}""") +
+                    frame("answer_delta", """{"text":"Sunny."}""") +
+                    frame("result", """{"capture_id":"srv-src-1","client_capture_id":"$cap1","transcript":"Weather?","answer":"Sunny.","actions":[],"display_summary":"Sunny","display_subtitle":"","source_count":5,"memory_recall_count":2}"""),
+            ),
+        )
+        val first = controller.submitRecording(cap1, "/tmp/$cap1.m4a") as CaptureState.Answer
+        assertEquals(5, first.sourceCount)
+        assertEquals(2, first.memoryRecallCount)
+
+        // Follow-up missing source_count must not leak prior turn's sourceCount
+        val cap2 = "cap-src-2"
+        files.put("/tmp/$cap2.m4a", byteArrayOf(3, 4))
+        server.enqueue(
+            sseResponse(
+                frame("answer_delta", """{"text":"Local answer."}""") +
+                    frame("result", """{"capture_id":"srv-src-2","client_capture_id":"$cap2","transcript":"Follow up","answer":"Local answer.","actions":[],"display_summary":"Local","display_subtitle":""}"""),
+            ),
+        )
+        val second = controller.submitRecording(cap2, "/tmp/$cap2.m4a") as CaptureState.Answer
+        assertNull(second.sourceCount)
+        assertNull(second.memoryRecallCount)
+
+        // Out-of-bounds source_count on terminal SSE result yields null
+        val cap3 = "cap-src-3"
+        files.put("/tmp/$cap3.m4a", byteArrayOf(5, 6))
+        server.enqueue(
+            sseResponse(
+                frame("result", """{"capture_id":"srv-src-3","client_capture_id":"$cap3","transcript":"Too many","answer":"Answer.","actions":[],"display_summary":"Answer","display_subtitle":"","source_count":51}"""),
+            ),
+        )
+        val third = controller.submitRecording(cap3, "/tmp/$cap3.m4a") as CaptureState.Answer
+        assertNull(third.sourceCount)
+
+        // Stopped outcome with source_count yields null sourceCount even if answer text is present
+        val cap4 = "cap-src-4"
+        files.put("/tmp/$cap4.m4a", byteArrayOf(7, 8))
+        server.enqueue(
+            sseResponse(
+                frame("result", """{"capture_id":"srv-src-4","client_capture_id":"$cap4","transcript":"Stop me","answer":"Partial","outcome":"stopped","actions":[],"display_summary":"Stopped","display_subtitle":"","source_count":4}"""),
+            ),
+        )
+        val fourth = controller.submitRecording(cap4, "/tmp/$cap4.m4a") as CaptureState.Answer
+        assertNull(fourth.sourceCount)
+    }
+
     private fun sseResponse(body: String): MockResponse =
         MockResponse()
             .setResponseCode(200)

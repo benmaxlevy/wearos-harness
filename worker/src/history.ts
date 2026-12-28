@@ -1,4 +1,4 @@
-import type { CaptureAction } from './types/capture';
+import { MAX_SOURCE_COUNT, type CaptureAction } from './types/capture';
 import { primaryD1 } from './db';
 import { prepareOutboxInsert } from './outbox';
 import type { ConversationDetail, ConversationRow, TurnRow, HistoryTurn, SaveTurn } from './types/history';
@@ -36,6 +36,16 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
   const outcome = ["answer", "completed", "partial", "failed", "unknown", "no_changes", "stopped"].includes(String(response.outcome))
     ? response.outcome as HistoryTurn["outcome"]
     : undefined;
+  const sourceCount =
+    outcome !== "stopped" &&
+    typeof r.answer === "string" &&
+    r.answer.trim().length > 0 &&
+    typeof response.source_count === "number" &&
+    Number.isSafeInteger(response.source_count) &&
+    response.source_count >= 1 &&
+    response.source_count <= MAX_SOURCE_COUNT
+      ? response.source_count
+      : undefined;
   return {
     client_capture_id: r.client_capture_id,
     question: r.question,
@@ -55,6 +65,7 @@ function historyTurn(r: StoredHistoryTurn): HistoryTurn {
     ...(typeof response.total_reverted_count === "number" && Number.isFinite(response.total_reverted_count) ? { total_reverted_count: response.total_reverted_count } : {}),
     ...(typeof response.remaining_count === "number" && Number.isFinite(response.remaining_count) ? { remaining_count: response.remaining_count } : {}),
     ...(typeof response.memory_recall_count === "number" && Number.isSafeInteger(response.memory_recall_count) && response.memory_recall_count > 0 ? { memory_recall_count: response.memory_recall_count } : {}),
+    ...(sourceCount !== undefined ? { source_count: sourceCount } : {}),
     input_tokens: r.prompt_tokens ?? null,
     output_tokens: r.output_tokens ?? null,
   };

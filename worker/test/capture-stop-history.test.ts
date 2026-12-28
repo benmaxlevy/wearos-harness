@@ -805,4 +805,50 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
     expect(await countPushOutbox()).toBe(0);
   });
 
+  it("omits web source count badge for stopped turns even when source_count and answer are valid, while rendering it for non-stopped turns", () => {
+    const nav = { signedIn: true, userLabel: "alice", csrfToken: "csrf", activeTab: "history" as const };
+    const stoppedHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: id1,
+      title: "Stopped search",
+      turns: [
+        {
+          client_capture_id: id1,
+          question: "Search the web",
+          answer: "Partial answer with sources",
+          created_at: "2026-12-28T04:00:00.000Z",
+          actions: [],
+          outcome: "stopped",
+          confirmed_action_count: 1,
+          source_count: 3,
+          input_tokens: 10,
+          output_tokens: 5,
+        } as Parameters<typeof renderHistoryDetailHtml>[0]["turns"][number],
+      ],
+    });
+    expect(stoppedHtml).toContain("You stopped this response.");
+    expect(stoppedHtml).toContain("1 action completed before stop");
+    expect(stoppedHtml).not.toContain("🌐");
+    expect(stoppedHtml).not.toMatch(/\d+\s+sources?/);
+
+    const completedHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: id2,
+      title: "Completed search",
+      turns: [
+        {
+          client_capture_id: id2,
+          question: "Search the web",
+          answer: "Final answer with sources",
+          created_at: "2026-12-28T04:00:00.000Z",
+          actions: [],
+          source_count: 3,
+          input_tokens: 10,
+          output_tokens: 5,
+        } as Parameters<typeof renderHistoryDetailHtml>[0]["turns"][number],
+      ],
+    });
+    expect(completedHtml).toContain('<p class="outcome-pill">🌐 3 sources</p>');
+  });
+
 });

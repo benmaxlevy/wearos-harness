@@ -703,6 +703,83 @@ describe("runCaptureAgent streaming events", () => {
     expect(eventsOverflow.some((e) => e.type === "answer_delta")).toBe(false);
   });
 
+  it("preserves transcript and answer_delta when trailing source_count is chunked and keeps full JSON authoritative", async () => {
+    await seedGoogleMcpConnection({
+      db, env, userId, service: "tasks", name: "Reference lookup",
+      extraTools: [
+        { name: "find_bulletin", description: "Find current info", inputSchema: { type: "object", properties: { topic: { type: "string" } } }, annotations: { readOnlyHint: true } },
+      ],
+    });
+    const findFn = await toolFnName("find_bulletin");
+
+    for (const [label, tailChunks, expectedCount] of [
+      ["valid", ['"source_c', 'ount": ', "3", "}"], 3],
+      ["clamped", ['"source_count":', "7", "5}"], 50],
+      ["overflow", ['"source_count":', "1e", "999}"], undefined],
+    ] as const) {
+      const events: CaptureStreamEvent[] = [];
+      createRoutingFetch([
+        sseResponse([
+          modelTurn([{ functionCall: { name: "load_tools", args: { tool_names: [findFn], transcript: "Check latest news" } } }]),
+        ]),
+        sseResponse([
+          modelTurn([{ functionCall: { name: findFn, args: { topic: label } } }]),
+        ]),
+        sseResponse([
+          modelTurn([{ text: '{"status":"ok","transcript":"Check latest news","display_summary":"News","display_subtitle":"","answer":"Latest ' }]),
+          modelTurn([{ text: 'update.",' }]),
+          ...tailChunks.map((text) => modelTurn([{ text }])),
+        ]),
+      ]);
+
+      const res = await runCaptureAgent(
+        env,
+        userId,
+        audioInput({
+          clientCaptureId: `src-stream-${label}-${seq}`,
+          onStreamEvent: (e) => events.push(e),
+        }),
+      );
+
+      expect(res.answer, label).toBe("Latest update.");
+      expect(res.source_count, label).toBe(expectedCount);
+      expect(events.filter((e) => e.type === "transcript"), label).toEqual([
+        { type: "transcript", data: { text: "Check latest news" } },
+      ]);
+      expect(
+        events
+          .filter((e) => e.type === "answer_delta")
+          .map((e) => e.data.text)
+          .join(""),
+        label,
+      ).toBe("Latest update.");
+      expect(
+        events.every((e) => e.type === "stage" || e.type === "transcript" || e.type === "answer_delta"),
+        label,
+      ).toBe(true);
+    }
+
+    // Unrelated extra key still triggers fallback (clears buffered deltas).
+    const extraEvents: CaptureStreamEvent[] = [];
+    createRoutingFetch([
+      sseResponse([
+        modelTurn([{ text: '{"status":"ok","transcript":"Hi","display_summary":"Hi","display_subtitle":"","answer":"Fallback answer.","source_count":2,"extra":"x"}' }]),
+      ]),
+    ]);
+    const extraRes = await runCaptureAgent(
+      env,
+      userId,
+      audioInput({
+        clientCaptureId: `src-stream-extra-${seq}`,
+        onStreamEvent: (e) => extraEvents.push(e),
+      }),
+    );
+    expect(extraRes.answer).toBe("Fallback answer.");
+    expect(extraRes.source_count).toBeUndefined();
+    expect(extraEvents.some((e) => e.type === "transcript")).toBe(false);
+    expect(extraEvents.some((e) => e.type === "answer_delta")).toBe(false);
+  });
+
   it("remains compatible with existing journal replay without injected transcript", async () => {
     const createFn = await toolFnName("create_task");
     const { journal, store } = makeMemoryJournal();

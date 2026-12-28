@@ -65,6 +65,7 @@ export type AgentFinalSummary = {
   display_subtitle: string;
   answer?: string;
   memory_recall_count?: number;
+  source_count?: number;
 };
 export type AgentInput = (
   | { kind: "audio"; buffer: ArrayBuffer; mimeType: string }

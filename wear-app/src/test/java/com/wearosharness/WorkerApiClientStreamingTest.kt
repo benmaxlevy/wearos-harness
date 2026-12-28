@@ -542,6 +542,47 @@ class WorkerApiClientStreamingTest {
         assertEquals("Busy", retry.message)
     }
 
+    @Test
+    fun parsesSourceCountOnTerminalSseResultAndIgnoresInvalidOrMissingValues() = runBlocking {
+        for (valid in listOf(1, 5, 50)) {
+            server.enqueue(
+                sseResponse(
+                    frame("stage", """{"stage":"generating","label":"Writing answer..."}""") +
+                        frame("result", """{"capture_id":"cap-sse-$valid","client_capture_id":"c-sse-$valid","transcript":"Hi","answer":"Done","actions":[],"display_summary":"Done","display_subtitle":"","source_count":$valid,"memory_recall_count":2}"""),
+                ),
+            )
+            val outcome = client.uploadCaptureStreaming(
+                "token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-sse-$valid",
+            ) as CaptureApiOutcome.Success
+            assertEquals(valid, outcome.response.sourceCount)
+            assertEquals(2, outcome.response.memoryRecallCount)
+        }
+
+        // Missing source_count after a positive SSE result yields null
+        server.enqueue(
+            sseResponse(
+                frame("result", """{"capture_id":"cap-sse-missing","client_capture_id":"c-sse-missing","transcript":"Hi","answer":"Plain","actions":[],"display_summary":"Plain","display_subtitle":""}"""),
+            ),
+        )
+        val missing = client.uploadCaptureStreaming(
+            "token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-sse-missing",
+        ) as CaptureApiOutcome.Success
+        assertNull(missing.response.sourceCount)
+
+        for ((index, rawValue) in listOf("null", "0", "-1", "51", "1.5", "2.0", """"3"""", "true", "9007199254740993", "99999999999999999999999999").withIndex()) {
+            server.enqueue(
+                sseResponse(
+                    frame("result", """{"capture_id":"cap-sse-bad-$index","client_capture_id":"c-sse-bad-$index","transcript":"Hi","answer":"Still ok","actions":[],"display_summary":"Ok","display_subtitle":"","source_count":$rawValue}"""),
+                ),
+            )
+            val outcome = client.uploadCaptureStreaming(
+                "token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-sse-bad-$index",
+            ) as CaptureApiOutcome.Success
+            assertNull("SSE source_count=$rawValue should be ignored", outcome.response.sourceCount)
+            assertEquals("Still ok", outcome.response.answer)
+        }
+    }
+
     private fun sseResponse(body: String): MockResponse =
         MockResponse()
             .setResponseCode(200)

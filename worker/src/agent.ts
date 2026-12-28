@@ -14,7 +14,7 @@ import { invalidatePendingApprovalsForCapture } from "./integrations/journal";
 import { listEnabledCatalogToolsForUser } from "./integrations/registry";
 import { buildDynamicToolCatalog, sanitizeInlineText } from "./integrations/schema";
 import { admitCaptureWork } from "./db";
-import { STOPPED_DISPLAY_SUMMARY, type CaptureAgentJournal } from "./types/capture";
+import { MAX_SOURCE_COUNT, STOPPED_DISPLAY_SUMMARY, type CaptureAgentJournal } from "./types/capture";
 import type { Env } from "./types/env";
 import type {
   AgentInput,
@@ -233,6 +233,12 @@ function toolStageLabel(
     ? sanitizeInlineText(binding.connectionName, MAX_STAGE_CONNECTION_NAME_CHARS)
     : "";
   return connection ? `Checking ${connection}...` : "Running tool...";
+}
+
+function normalizeSourceCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? Math.min(value, MAX_SOURCE_COUNT)
+    : undefined;
 }
 
 function parseModelJson(text: string): Record<string, unknown> {
@@ -678,6 +684,16 @@ export async function runCaptureAgent(
           });
           throw new UpstreamError(502, "gemini", "invalid_response_shape");
         }
+        const answer =
+          typeof parsed.answer === "string" && parsed.answer.trim()
+            ? parsed.answer
+            : undefined;
+        const sourceCount =
+          parsed.status === "ok" &&
+          answer !== undefined &&
+          mcpActions.some((action) => action.isReadOnly && !action.isError)
+            ? normalizeSourceCount(parsed.source_count)
+            : undefined;
         return {
           ...result(
             parsed.status as AgentStatus,
@@ -687,9 +703,8 @@ export async function runCaptureAgent(
             parsed.display_subtitle as string,
             parsed.transcript as string,
           ),
-          ...(typeof parsed.answer === "string" && parsed.answer.trim()
-            ? { answer: parsed.answer }
-            : {}),
+          ...(answer !== undefined ? { answer } : {}),
+          ...(sourceCount !== undefined ? { source_count: sourceCount } : {}),
         };
       };
       if (!calls.length) {

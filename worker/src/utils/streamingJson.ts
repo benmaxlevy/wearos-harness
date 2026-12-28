@@ -17,7 +17,8 @@ type FieldKey =
   | "transcript"
   | "display_summary"
   | "display_subtitle"
-  | "answer";
+  | "answer"
+  | "source_count";
 
 type ParserState =
   | "before_object"
@@ -26,8 +27,19 @@ type ParserState =
   | "expect_colon"
   | "expect_value"
   | "in_string"
+  | "in_number"
   | "expect_comma_or_end"
   | "done";
+
+type NumberPhase =
+  | "after_minus"
+  | "after_zero"
+  | "int_digits"
+  | "after_dot"
+  | "frac_digits"
+  | "after_exp"
+  | "after_exp_sign"
+  | "exp_digits";
 
 type StringTarget = "key" | FieldKey;
 type StringMode = "normal" | "escape" | "unicode";
@@ -38,6 +50,7 @@ const EXPECTED_KEYS: readonly FieldKey[] = [
   "display_summary",
   "display_subtitle",
   "answer",
+  "source_count",
 ];
 
 const DEFAULT_MAX_BUFFER_CHARS = 65_536;
@@ -46,6 +59,16 @@ const DEFAULT_MAX_TOTAL_CHARS = 131_072;
 
 const isJsonWhitespace = (ch: string): boolean =>
   ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+
+const isDigit = (ch: string): boolean => {
+  const code = ch.charCodeAt(0);
+  return code >= 0x30 && code <= 0x39;
+};
+
+const isNonZeroDigit = (ch: string): boolean => {
+  const code = ch.charCodeAt(0);
+  return code >= 0x31 && code <= 0x39;
+};
 
 const isHexDigit = (code: number): boolean =>
   (code >= 0x30 && code <= 0x39) ||
@@ -64,6 +87,7 @@ export function createStreamingJsonExtractor(
 
   let status: StreamingJsonStatus = "active";
   let state: ParserState = "before_object";
+  let numberPhase: NumberPhase = "int_digits";
   let stringTarget: StringTarget = "key";
   let stringMode: StringMode = "normal";
   let keyIndex = 0;
@@ -235,6 +259,105 @@ export function createStreamingJsonExtractor(
     appendCodeUnit(code, false);
   };
 
+  const handleCommaOrEnd = (ch: string): void => {
+    if (ch === ",") {
+      keyIndex += 1;
+      if (keyIndex >= EXPECTED_KEYS.length) {
+        fail("unsupported");
+      } else {
+        state = "expect_next_key";
+      }
+    } else if (ch === "}") {
+      state = "done";
+    } else {
+      fail("malformed");
+    }
+  };
+
+  const handleNumberChar = (ch: string): void => {
+    switch (numberPhase) {
+      case "after_minus":
+        if (ch === "0") {
+          numberPhase = "after_zero";
+        } else if (isNonZeroDigit(ch)) {
+          numberPhase = "int_digits";
+        } else {
+          fail("malformed");
+        }
+        return;
+      case "after_zero":
+        if (ch === ".") {
+          numberPhase = "after_dot";
+        } else if (ch === "e" || ch === "E") {
+          numberPhase = "after_exp";
+        } else if (isJsonWhitespace(ch)) {
+          state = "expect_comma_or_end";
+        } else {
+          handleCommaOrEnd(ch);
+        }
+        return;
+      case "int_digits":
+        if (isDigit(ch)) {
+          return;
+        }
+        if (ch === ".") {
+          numberPhase = "after_dot";
+        } else if (ch === "e" || ch === "E") {
+          numberPhase = "after_exp";
+        } else if (isJsonWhitespace(ch)) {
+          state = "expect_comma_or_end";
+        } else {
+          handleCommaOrEnd(ch);
+        }
+        return;
+      case "after_dot":
+        if (isDigit(ch)) {
+          numberPhase = "frac_digits";
+        } else {
+          fail("malformed");
+        }
+        return;
+      case "frac_digits":
+        if (isDigit(ch)) {
+          return;
+        }
+        if (ch === "e" || ch === "E") {
+          numberPhase = "after_exp";
+        } else if (isJsonWhitespace(ch)) {
+          state = "expect_comma_or_end";
+        } else {
+          handleCommaOrEnd(ch);
+        }
+        return;
+      case "after_exp":
+        if (ch === "+" || ch === "-") {
+          numberPhase = "after_exp_sign";
+        } else if (isDigit(ch)) {
+          numberPhase = "exp_digits";
+        } else {
+          fail("malformed");
+        }
+        return;
+      case "after_exp_sign":
+        if (isDigit(ch)) {
+          numberPhase = "exp_digits";
+        } else {
+          fail("malformed");
+        }
+        return;
+      case "exp_digits":
+        if (isDigit(ch)) {
+          return;
+        }
+        if (isJsonWhitespace(ch)) {
+          state = "expect_comma_or_end";
+        } else {
+          handleCommaOrEnd(ch);
+        }
+        return;
+    }
+  };
+
   return {
     push(chunk: string): StreamingJsonCandidate[] {
       if (status !== "active" || chunk.length === 0) return [];
@@ -251,6 +374,11 @@ export function createStreamingJsonExtractor(
 
         if (state === "in_string") {
           handleStringChar(ch, emitted);
+          continue;
+        }
+
+        if (state === "in_number") {
+          handleNumberChar(ch);
           continue;
         }
 
@@ -291,13 +419,28 @@ export function createStreamingJsonExtractor(
               fail("malformed");
             }
             break;
-          case "expect_value":
-            if (ch === '"') {
-              const target = EXPECTED_KEYS[keyIndex];
-              if (!target) {
+          case "expect_value": {
+            const target = EXPECTED_KEYS[keyIndex];
+            if (!target) {
+              fail("unsupported");
+              break;
+            }
+            if (target === "source_count") {
+              if (ch === "-") {
+                state = "in_number";
+                numberPhase = "after_minus";
+              } else if (ch === "0") {
+                state = "in_number";
+                numberPhase = "after_zero";
+              } else if (isNonZeroDigit(ch)) {
+                state = "in_number";
+                numberPhase = "int_digits";
+              } else {
                 fail("unsupported");
-                break;
               }
+              break;
+            }
+            if (ch === '"') {
               stringTarget = target;
               stringMode = "normal";
               state = "in_string";
@@ -305,19 +448,9 @@ export function createStreamingJsonExtractor(
               fail("unsupported");
             }
             break;
+          }
           case "expect_comma_or_end":
-            if (ch === ",") {
-              keyIndex += 1;
-              if (keyIndex >= EXPECTED_KEYS.length) {
-                fail("unsupported");
-              } else {
-                state = "expect_next_key";
-              }
-            } else if (ch === "}") {
-              state = "done";
-            } else {
-              fail("malformed");
-            }
+            handleCommaOrEnd(ch);
             break;
           case "done":
             fail("malformed");

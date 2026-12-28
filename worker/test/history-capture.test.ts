@@ -190,3 +190,67 @@ it('persists and replays memory_recall_count in capture responses and durable hi
   const stateReplay = await (await capture(stateOnlyId)).json() as Record<string, unknown>;
   expect(stateReplay.memory_recall_count).toBe(1);
 });
+
+it('persists and replays source_count per turn without adding it to follow-up model context', async () => {
+  const srcRootId = '550e8400-e29b-41d4-a716-446655440040';
+  const srcFollowupId = '550e8400-e29b-41d4-a716-446655440041';
+  const srcStateId = '550e8400-e29b-41d4-a716-446655440042';
+
+  vi.mocked(runCaptureAgent).mockReset().mockResolvedValueOnce({
+    status: 'ok', transcript: 'Search weather', answer: 'Rain tomorrow.', actions: [],
+    memory_recall_count: 1,
+    source_count: 3,
+    display_summary: 'Rain tomorrow', display_subtitle: '',
+  });
+  const live = await capture(srcRootId);
+  expect(live.status).toBe(201);
+  const liveBody = await live.json() as Record<string, unknown>;
+  expect(liveBody).toMatchObject({ conversation_id: srcRootId, memory_recall_count: 1, source_count: 3 });
+
+  const replay = await capture(srcRootId);
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toEqual(liveBody);
+
+  vi.mocked(runCaptureAgent).mockResolvedValueOnce({
+    status: 'ok', transcript: 'Thanks, summarize that', answer: 'Bring an umbrella.', actions: [],
+    display_summary: 'Umbrella', display_subtitle: '',
+  });
+  const followUp = await capture(srcFollowupId, srcRootId);
+  expect(followUp.status).toBe(201);
+  const followUpBody = await followUp.json() as Record<string, unknown>;
+  expect(followUpBody.source_count).toBeUndefined();
+  expect('source_count' in followUpBody).toBe(false);
+  const followUpContext = JSON.stringify(vi.mocked(runCaptureAgent).mock.calls[1]?.[2].context ?? []);
+  expect(followUpContext).not.toContain('source_count');
+
+  const detail = await app.request(`/v1/conversations/${srcRootId}`, { headers: { Authorization: 'Bearer token' } }, env);
+  expect(detail.status).toBe(200);
+  const turns = (await detail.json() as { turns: Record<string, unknown>[] }).turns;
+  expect(turns.map((t) => t.source_count)).toEqual([3, undefined]);
+  expect('source_count' in turns[1]!).toBe(false);
+  expect(turns[0]?.memory_recall_count).toBe(1);
+
+  // Replay from capture_state.response_json preserves source_count.
+  const fp = await sha256Hex(JSON.stringify(['2026-12-15T17:33:00-05:00', 'America/New_York', 'text', 'A question', '']));
+  const statePayload = {
+    capture_id: 'cap_src_json_state',
+    client_capture_id: srcStateId,
+    transcript: 'A question',
+    actions: [],
+    undo_available: 'unavailable',
+    confirmed_action_count: 0,
+    outcome: 'answer',
+    answer: 'From state.',
+    source_count: 5,
+    display_summary: 'From state',
+    display_subtitle: '',
+  };
+  const nowIso = new Date().toISOString();
+  await db.prepare(
+    `INSERT INTO capture_state(user_id,client_capture_id,capture_id,fingerprint,response_json,response_status,created_at,expires_at)
+     VALUES('alice',?,'cap_src_json_state',?,?,200,?,?)`,
+  ).bind(srcStateId, fp, JSON.stringify(statePayload), nowIso, new Date(Date.now() + 60_000).toISOString()).run();
+  const stateReplay = await capture(srcStateId);
+  expect(stateReplay.status).toBe(200);
+  expect(await stateReplay.json()).toEqual(statePayload);
+});

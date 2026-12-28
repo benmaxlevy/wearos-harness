@@ -1299,6 +1299,8 @@ class CaptureController(
                                 ?: "Action completed"
                         }
                     } else null
+                    val resolvedSourceCount = if (response.outcome == "stopped" || response.answer.isNullOrBlank()) null
+                        else response.sourceCount?.takeIf { it in 1..WorkerApiClient.MAX_SOURCE_COUNT }
                     CaptureState.Answer(
                         clientCaptureId = clientCaptureId,
                         captureId = response.captureId,
@@ -1318,6 +1320,7 @@ class CaptureController(
                                 outcome = response.outcome,
                                 confirmedActionCount = response.confirmedActionCount,
                                 memoryRecallCount = response.memoryRecallCount,
+                                sourceCount = resolvedSourceCount,
                             ),
                         ) + previousAnswer!!.historyTurns else emptyList(),
                         memoryRecallCount = response.memoryRecallCount,
@@ -1327,6 +1330,7 @@ class CaptureController(
                         mcpActions = response.mcpActions,
                         actions = response.actions,
                         transcript = response.transcript.takeIf { it.isNotBlank() },
+                        sourceCount = resolvedSourceCount,
                     )
                 } else if (isUnknown) {
                     CaptureState.UnknownOutcome(

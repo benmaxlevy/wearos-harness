@@ -92,6 +92,7 @@ sealed interface CaptureState {
         val actions: List<CaptureActionDto> = emptyList(),
         val transcript: String? = null,
         val errorCode: String? = null,
+        val sourceCount: Int? = null,
     ) : CaptureState
 
     data class Confirmed(

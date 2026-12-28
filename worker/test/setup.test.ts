@@ -2,7 +2,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { sha256Hex } from "../src/auth";
 import { app } from "../src/index";
 import type { Env } from "../src/types/env";
+import type { HistoryTurn } from "../src/types/history";
 import type { SetupUserRow } from "../src/types/setup";
+import { renderHistoryDetailHtml } from "../src/ui/historyView";
 import { createMockD1, resetMockD1 } from "./helpers/mockD1";
 import { mockFetch } from "./helpers/mockFetch";
 import { createMockOidcSigner } from "./helpers/mockOidc";
@@ -788,5 +790,154 @@ describe("WKR-014 setup page and Google OIDC sign-in (with legacy consent remove
     const api404 = await req("/pairing/nonexistent");
     expect(api404.status).toBe(404);
     expect(await api404.json()).toEqual({ error: "not_found", display_summary: "Not found" });
+  });
+});
+
+describe("WKR-095 history detail source count pill", () => {
+  const nav = { signedIn: true, userLabel: "owner@example.com", csrfToken: "csrf", activeTab: "history" as const };
+  const baseTurn = (overrides: Partial<HistoryTurn> & Record<string, unknown> = {}): HistoryTurn =>
+    ({
+      client_capture_id: "turn-1",
+      question: "Latest <b>news</b>?",
+      answer: "Here is the <script>summary</script>.",
+      created_at: "2026-12-28T04:00:00.000Z",
+      actions: [],
+      input_tokens: 120,
+      output_tokens: 45,
+      ...overrides,
+    }) as HistoryTurn;
+
+  it("renders singular and plural source count pills after the answer and before action and MCP summaries while preserving escaping and token charts", () => {
+    const singularHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: "conv-src-1",
+      title: "One source",
+      turns: [baseTurn({ source_count: 1 })],
+    });
+    expect(singularHtml).toContain('<p class="outcome-pill">🌐 1 source</p>');
+    expect(singularHtml).not.toContain("1 sources");
+
+    const pluralHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: "conv-src-many",
+      title: "Many sources",
+      turns: [
+        baseTurn({
+          source_count: 4,
+          actions: [
+            {
+              domain: "tasks",
+              op: "create",
+              title: "Read <article>",
+              external_id: "t1",
+              detail: "Saved <link>",
+            },
+          ],
+          mcp_actions: [
+            {
+              invocationId: "inv_1",
+              connectionId: "conn_1",
+              connectionName: "Docs <MCP>",
+              toolName: "search_docs",
+              isReadOnly: true,
+              isError: false,
+              summary: "Found <items>",
+              truncated: false,
+              undoAvailable: false,
+            },
+          ],
+        }),
+      ],
+    });
+
+    const pill = '<p class="outcome-pill">🌐 4 sources</p>';
+    expect(pluralHtml).toContain(pill);
+
+    const answerIdx = pluralHtml.indexOf("Here is the &lt;script&gt;summary&lt;/script&gt;.");
+    const pillIdx = pluralHtml.indexOf(pill);
+    const actionsIdx = pluralHtml.indexOf("<h2>Actions</h2>");
+    const mcpIdx = pluralHtml.indexOf("<h2>Integrations</h2>");
+    expect(answerIdx).toBeGreaterThan(-1);
+    expect(pillIdx).toBeGreaterThan(answerIdx);
+    expect(actionsIdx).toBeGreaterThan(pillIdx);
+    expect(mcpIdx).toBeGreaterThan(actionsIdx);
+
+    // Existing escaping, actions, MCP summaries, and token badges/chart tab stay intact
+    expect(pluralHtml).toContain("Latest &lt;b&gt;news&lt;/b&gt;?");
+    expect(pluralHtml).not.toContain("<script>summary</script>");
+    expect(pluralHtml).toContain("Saved &lt;link&gt;");
+    expect(pluralHtml).toContain("Docs &lt;MCP&gt; · Read");
+    expect(pluralHtml).toContain("Found &lt;items&gt;");
+    expect(pluralHtml).toContain("In 120");
+    expect(pluralHtml).toContain("Out 45");
+
+    const maxBoundaryHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: "conv-src-50",
+      title: "Max sources",
+      turns: [baseTurn({ source_count: 50 })],
+    });
+    expect(maxBoundaryHtml).toContain('<p class="outcome-pill">🌐 50 sources</p>');
+
+    const tokensTabHtml = renderHistoryDetailHtml({
+      nav,
+      conversationId: "conv-src-tokens",
+      title: "Tokens tab",
+      activeTab: "tokens",
+      turns: [baseTurn({ source_count: 3 })],
+    });
+    expect(tokensTabHtml).toContain('id="history-turn-token-chart"');
+    expect(tokensTabHtml).toContain("In 120");
+    expect(tokensTabHtml).toContain("Out 45");
+    expect(tokensTabHtml).not.toContain("🌐");
+  });
+
+  it("omits source count pill for missing, null, blank, or whitespace-only answers", () => {
+    const cases: Array<Record<string, unknown>> = [
+      { answer: null, source_count: 3 },
+      { answer: undefined, source_count: 3 },
+      { answer: "", source_count: 3 },
+      { answer: "   \t\n  ", source_count: 3 },
+    ];
+    for (const overrides of cases) {
+      const html = renderHistoryDetailHtml({
+        nav,
+        conversationId: "conv-omit-answer",
+        title: "No answer",
+        turns: [baseTurn(overrides)],
+      });
+      expect(html).not.toContain("🌐");
+      expect(html).not.toMatch(/\d+\s+sources?/);
+    }
+  });
+
+  it("omits source count pill for absent, non-positive, fractional, non-finite, unsafe, or >50 counts", () => {
+    const invalidCounts: unknown[] = [
+      undefined,
+      null,
+      true,
+      false,
+      0,
+      -0,
+      -1,
+      -5,
+      2.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      51,
+      "3",
+    ];
+    for (const source_count of invalidCounts) {
+      const html = renderHistoryDetailHtml({
+        nav,
+        conversationId: "conv-omit-count",
+        title: "Invalid count",
+        turns: [baseTurn({ source_count: source_count as number | undefined })],
+      });
+      expect(html).not.toContain("🌐");
+      expect(html).not.toMatch(/\d+\s+sources?/);
+    }
   });
 });

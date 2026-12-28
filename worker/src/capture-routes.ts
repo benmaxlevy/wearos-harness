@@ -1335,6 +1335,7 @@ captureRoutes.post("/capture", async (c) => {
         outcome,
         ...(result.answer ? { answer: result.answer } : {}),
         ...(result.memory_recall_count ? { memory_recall_count: result.memory_recall_count } : {}),
+        ...(result.source_count ? { source_count: result.source_count } : {}),
         ...(failure && {
           error: failure.error,
           ...(failure.message ? { message: failure.message } : {}),

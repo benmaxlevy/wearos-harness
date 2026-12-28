@@ -306,6 +306,79 @@ describe("createStreamingJsonExtractor", () => {
     expect(totalOverflow.overflowed).toBe(true);
     expect(totalOverflow.failed).toBe(true);
   });
+
+  it("accepts optional trailing numeric source_count across chunk boundaries without emitting a count event", () => {
+    for (const literal of ["3", "0", "50", "51", "-1", "-0", "1.5", "1e2", "1E+2", "1e-2", "1e999", "9007199254740992"]) {
+      const json = `{"status":"ok","transcript":"Check news","display_summary":"News","display_subtitle":"","answer":"Summary here.", "source_count" : ${literal} }`;
+      const extractor = createStreamingJsonExtractor();
+      const events = feedByChunks(extractor, [...json]);
+      expect(events.filter((e) => e.type === "transcript"), literal).toEqual([
+        { type: "transcript", data: { text: "Check news" } },
+      ]);
+      expect(
+        events
+          .filter((e) => e.type === "answer_delta")
+          .map((e) => e.data.text)
+          .join(""),
+        literal,
+      ).toBe("Summary here.");
+      expect(events.every((e) => e.type === "transcript" || e.type === "answer_delta"), literal).toBe(true);
+      expect(extractor.status, literal).toBe("done");
+      expect(extractor.failed, literal).toBe(false);
+    }
+
+    const withoutAnswer = createStreamingJsonExtractor();
+    const noAnswerEvents = feedByChunks(withoutAnswer, [
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","source_count":',
+      "4",
+      "}",
+    ]);
+    expect(noAnswerEvents).toEqual([{ type: "transcript", data: { text: "hi" } }]);
+    expect(withoutAnswer.status).toBe("done");
+    expect(withoutAnswer.failed).toBe(false);
+  });
+
+  it("rejects malformed numeric source_count values and preserves unsupported fallback for extra or non-numeric fields", () => {
+    const malformed = [
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":01}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":-}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1.}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1e}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1e+}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1 2}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":- 1}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1. 2}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1e 2}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":1e+ 2}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":0 1}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":12',
+    ];
+    for (const input of malformed) {
+      const extractor = createStreamingJsonExtractor();
+      feedByChunks(extractor, [input]);
+      expect(extractor.status, input).toBe("malformed");
+      expect(extractor.failed, input).toBe(true);
+    }
+
+    const unsupported = [
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":"3"}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":null}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":true}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":{}}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,"extra":"x"}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,"source_count":4}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","source_count":3,"answer":"a"}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":3,}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":NaN}',
+      '{"status":"ok","transcript":"hi","display_summary":"s","display_subtitle":"d","answer":"a","source_count":Infinity}',
+    ];
+    for (const input of unsupported) {
+      const extractor = createStreamingJsonExtractor();
+      feedByChunks(extractor, [input]);
+      expect(extractor.status, input).toBe("unsupported");
+      expect(extractor.failed, input).toBe(true);
+    }
+  });
 });
 
 describe("streamGeminiGenerateContent", () => {

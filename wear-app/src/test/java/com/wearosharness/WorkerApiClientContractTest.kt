@@ -226,6 +226,80 @@ class WorkerApiClientContractTest {
         }
     }
 
+    @Test fun parsesSourceCountInBoundsAndIgnoresInvalidValuesWithoutAffectingMemoryCount() = runBlocking {
+        for (valid in listOf(1, 5, 50)) {
+            server.enqueue(MockResponse().setResponseCode(201).setBody(
+                """{"capture_id":"cap-src-$valid","client_capture_id":"c-src-$valid","transcript":"q","answer":"a","source_count":$valid,"memory_recall_count":51}""",
+            ))
+            val res = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-src-$valid") as CaptureApiOutcome.Success
+            assertEquals(valid, res.response.sourceCount)
+            assertEquals(51, res.response.memoryRecallCount)
+        }
+
+        // Missing source_count immediately after a positive source_count yields null (no stale value)
+        server.enqueue(MockResponse().setResponseCode(201).setBody(
+            """{"capture_id":"cap-src-older","client_capture_id":"c-src-older","transcript":"q","answer":"a"}""",
+        ))
+        val older = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-src-older") as CaptureApiOutcome.Success
+        assertNull(older.response.sourceCount)
+        assertNull(older.response.memoryRecallCount)
+
+        val invalidValues = listOf(
+            null,
+            "null",
+            "0",
+            "-1",
+            "51",
+            "1.5",
+            "2.0",
+            """"3"""",
+            "true",
+            "false",
+            "9007199254740993",
+            "99999999999999999999999999",
+            "1e2",
+            "[]",
+            "{}",
+        )
+        for ((index, rawValue) in invalidValues.withIndex()) {
+            val field = if (rawValue == null) "" else ""","source_count":$rawValue"""
+            server.enqueue(MockResponse().setResponseCode(201).setBody(
+                """{"capture_id":"cap-src-bad-$index","client_capture_id":"c-bad-$index","transcript":"q","answer":"a"$field}""",
+            ))
+            val res = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-28T00:00:00Z", "UTC", "c-bad-$index") as CaptureApiOutcome.Success
+            assertNull("capture source_count=$rawValue should be ignored", res.response.sourceCount)
+            assertEquals("a", res.response.answer)
+        }
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{
+          "conversation_id":"conv-src","title":"Weather","updated_at":"2026-12-28T00:00:00Z",
+          "turns":[
+            {"client_capture_id":"t-1","question":"q1","answer":"a1","created_at":"2026-12-28T00:00:00Z","actions":[],"source_count":1},
+            {"client_capture_id":"t-5","question":"q2","answer":"a2","created_at":"2026-12-28T00:01:00Z","actions":[],"source_count":5},
+            {"client_capture_id":"t-missing-after-pos","question":"q3","answer":"a3","created_at":"2026-12-28T00:02:00Z","actions":[]},
+            {"client_capture_id":"t-50","question":"q4","answer":"a4","created_at":"2026-12-28T00:03:00Z","actions":[],"source_count":50},
+            {"client_capture_id":"t-51","question":"q5","answer":"a5","created_at":"2026-12-28T00:04:00Z","actions":[],"source_count":51},
+            {"client_capture_id":"t-null","question":"q6","answer":"a6","created_at":"2026-12-28T00:05:00Z","actions":[],"source_count":null},
+            {"client_capture_id":"t-zero","question":"q7","answer":"a7","created_at":"2026-12-28T00:06:00Z","actions":[],"source_count":0},
+            {"client_capture_id":"t-neg","question":"q8","answer":"a8","created_at":"2026-12-28T00:07:00Z","actions":[],"source_count":-1},
+            {"client_capture_id":"t-float","question":"q9","answer":"a9","created_at":"2026-12-28T00:08:00Z","actions":[],"source_count":1.5},
+            {"client_capture_id":"t-float-zero","question":"q10","answer":"a10","created_at":"2026-12-28T00:09:00Z","actions":[],"source_count":2.0},
+            {"client_capture_id":"t-str","question":"q11","answer":"a11","created_at":"2026-12-28T00:10:00Z","actions":[],"source_count":"3"},
+            {"client_capture_id":"t-bool","question":"q12","answer":"a12","created_at":"2026-12-28T00:11:00Z","actions":[],"source_count":true},
+            {"client_capture_id":"t-unsafe","question":"q13","answer":"a13","created_at":"2026-12-28T00:12:00Z","actions":[],"source_count":9007199254740993},
+            {"client_capture_id":"t-huge","question":"q14","answer":"a14","created_at":"2026-12-28T00:13:00Z","actions":[],"source_count":99999999999999999999999999}
+          ]
+        }"""))
+        val detail = client.getConversation("token", "conv-src") as HistoryResult.Success
+        val turns = detail.value.turns.associateBy { it.clientCaptureId }
+        assertEquals(1, turns.getValue("t-1").sourceCount)
+        assertEquals(5, turns.getValue("t-5").sourceCount)
+        assertEquals(50, turns.getValue("t-50").sourceCount)
+        for (id in listOf("t-missing-after-pos", "t-51", "t-null", "t-zero", "t-neg", "t-float", "t-float-zero", "t-str", "t-bool", "t-unsafe", "t-huge")) {
+            assertNull("turn $id sourceCount should be null", turns.getValue(id).sourceCount)
+        }
+    }
+
     @Test fun mapsCaptureInProgressToRetryableAndKeepsBackgroundUpstreamErrorRetryable() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"capture_in_progress","display_summary":"Still working..."}"""))
         val inProgress = client.uploadCapture("token", byteArrayOf(1), "audio/mp4", "2026-12-26T00:00:00Z", "UTC", "client-busy") as CaptureApiOutcome.RetryableError

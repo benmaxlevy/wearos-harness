@@ -148,4 +148,65 @@ class ConversationHistoryTest {
             assertTrue(replyBody.contains("act-turn-1"))
         } finally { server.shutdown() }
     }
+
+    @Test fun propagatesSourceCountIncludingSourceOnlyStoppedAndMissingFollowUpTurns() = runTest {
+        val server = MockWebServer(); server.start()
+        try {
+            val api = WorkerApiClient(server.url("/").toString())
+            val store = InMemoryDeviceCredentialStore(StoredDeviceCredential("token", "user", "device", "Watch", "now"))
+            val files = InMemoryAudioFiles()
+            val queue = CaptureQueueManager(store, InMemoryPendingCaptureDao(), api, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            var nextId = 0
+            val controller = CaptureController(api, store, queue, this, uuidProvider = { "src-fu-${++nextId}" }, readAudioBytes = files.reader, deleteAudioFile = files.deleter)
+            controller.initialize()
+
+            server.enqueue(MockResponse().setBody("""{
+              "conversation_id":"conv-src","title":"News","updated_at":"now",
+              "turns":[
+                {"client_capture_id":"t-source-only","question":"Q1","answer":"A1","created_at":"now","actions":[],"source_count":1},
+                {"client_capture_id":"t-both","question":"Q2","answer":"A2","created_at":"now","actions":[],"memory_recall_count":2,"source_count":5}
+              ]
+            }"""))
+            controller.openConversation("conv-src")
+            val opened = controller.state.value as CaptureState.Answer
+            assertEquals(5, opened.sourceCount)
+            assertEquals(2, opened.memoryRecallCount)
+            assertEquals(listOf(5, 1), opened.historyTurns.map { it.sourceCount })
+            assertEquals(listOf(2, null), opened.historyTurns.map { it.memoryRecallCount })
+
+            // Follow-up with source_count: 50 constructs ConversationTurn and Answer with 50
+            val r1 = controller.beginRecording()!!; files.put("s1")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"c1","transcript":"Q3","answer":"A3","actions":[],"source_count":50}"""))
+            val fu50 = controller.submitRecording(r1.clientCaptureId, "s1") as CaptureState.Answer
+            assertEquals(50, fu50.sourceCount)
+            assertEquals(listOf(50, 5, 1), fu50.historyTurns.map { it.sourceCount })
+
+            // Follow-up missing source_count must not leak 50
+            val r2 = controller.beginRecording()!!; files.put("s2")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"c2","transcript":"Q4","answer":"A4","actions":[]}"""))
+            val fuMissing = controller.submitRecording(r2.clientCaptureId, "s2") as CaptureState.Answer
+            assertNull(fuMissing.sourceCount)
+            assertEquals(listOf(null, 50, 5, 1), fuMissing.historyTurns.map { it.sourceCount })
+
+            // Action-only follow-up in history with blank answer drops source_count
+            val r3 = controller.beginRecording()!!; files.put("s3")
+            server.enqueue(MockResponse().setBody("""{"capture_id":"c3","transcript":"Add milk","answer":null,"actions":[{"domain":"tasks","op":"create","title":"Milk","external_id":"tk1","detail":"Today"}],"source_count":3}"""))
+            val fuBlank = controller.submitRecording(r3.clientCaptureId, "s3") as CaptureState.Answer
+            assertNull(fuBlank.sourceCount)
+            assertNull(fuBlank.historyTurns.first().sourceCount)
+
+            // Reopening a conversation whose latest turn was stopped omits latest sourceCount while preserving older turn
+            server.enqueue(MockResponse().setBody("""{
+              "conversation_id":"conv-stopped-src","title":"Stopped","updated_at":"now",
+              "turns":[
+                {"client_capture_id":"old-src","question":"Q1","answer":"A1","created_at":"now","actions":[],"source_count":2},
+                {"client_capture_id":"new-stop","question":"Q2","answer":null,"created_at":"now","actions":[],"outcome":"stopped","source_count":4}
+              ]
+            }"""))
+            controller.openConversation("conv-stopped-src")
+            val stopped = controller.state.value as CaptureState.Answer
+            assertNull(stopped.sourceCount)
+            assertEquals(2, stopped.historyTurns[1].sourceCount)
+        } finally { server.shutdown() }
+    }
 }

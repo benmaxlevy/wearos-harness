@@ -1,3 +1,4 @@
+import { MAX_SOURCE_COUNT } from "../types/capture";
 import type {
   ConversationRow,
   ConversationSort,
@@ -380,6 +381,18 @@ export function renderHistoryDetailHtml(input: {
             </div>`
           : "";
 
+      const hasAnswer =
+        typeof turn.answer === "string" && turn.answer.trim().length > 0;
+      const sourceCountHtml =
+        !isStopped &&
+        hasAnswer &&
+        typeof turn.source_count === "number" &&
+        Number.isSafeInteger(turn.source_count) &&
+        turn.source_count >= 1 &&
+        turn.source_count <= MAX_SOURCE_COUNT
+          ? `<p class="outcome-pill">🌐 ${turn.source_count} ${turn.source_count === 1 ? "source" : "sources"}</p>`
+          : "";
+
       const confirmedCountHtml =
         isStopped && (turn.confirmed_action_count ?? 0) > 0
           ? `<p class="outcome-pill">${turn.confirmed_action_count} ${turn.confirmed_action_count === 1 ? "action" : "actions"} completed before stop</p>`
@@ -431,6 +444,7 @@ export function renderHistoryDetailHtml(input: {
           </div>
           ${questionHtml}
           ${answerHtml}
+          ${sourceCountHtml}
           ${confirmedCountHtml}
           ${actionsHtml}
           ${mcpActionsHtml}

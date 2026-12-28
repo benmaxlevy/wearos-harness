@@ -1365,6 +1365,11 @@ internal fun AnswerReadingScreen(
     val transcript = (answer?.transcript ?: streaming?.transcript)?.takeIf { it.isNotBlank() }
     val text = answer?.text ?: streaming?.partialText.orEmpty()
     val history = answer?.fromHistory == true && answer.historyTurns.isNotEmpty()
+    val latestSourceCount = answer?.let { a ->
+        val latestStopped = a.outcome == "stopped" || (history && a.historyTurns.first().outcome == "stopped")
+        val latestText = if (history) a.historyTurns.first().answer else a.text
+        if (latestStopped) null else displaySourceCount(a.sourceCount, null, latestText)
+    }
     val anchorText = if (history) {
         val newest = answer.historyTurns.firstOrNull()
         if (newest?.outcome == "stopped") STOPPED_DISPLAY_SUMMARY else newest?.answer.orEmpty()
@@ -1571,20 +1576,32 @@ internal fun AnswerReadingScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        val turnMemoryCount = turn.memoryRecallCount
-                        if (index > 0 && turnMemoryCount != null && turnMemoryCount > 0) {
+                        val turnMemoryCount = turn.memoryRecallCount?.takeIf { it > 0 }
+                        val turnSourceCount = displaySourceCount(turn.sourceCount, turn.outcome, turn.answer)
+                        if (index > 0 && (turnMemoryCount != null || turnSourceCount != null)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(top = (2 * scale).dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy((8 * scale).dp),
                             ) {
-                                ProvenanceBadge(
-                                    icon = WearIcons.Brain,
-                                    contentDescription = "Memories used",
-                                    count = turnMemoryCount,
-                                    iconSize = (14 * scale).dp,
-                                    fontSize = (12 * scale).sp,
-                                )
+                                if (turnMemoryCount != null) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Brain,
+                                        contentDescription = "Memories used",
+                                        count = turnMemoryCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
+                                if (turnSourceCount != null) {
+                                    ProvenanceBadge(
+                                        icon = WearIcons.Language,
+                                        contentDescription = sourceCountDescription(turnSourceCount),
+                                        count = turnSourceCount,
+                                        iconSize = (14 * scale).dp,
+                                        fontSize = (12 * scale).sp,
+                                    )
+                                }
                             }
                         }
                         if (index < answer.historyTurns.lastIndex) {
@@ -1616,6 +1633,10 @@ internal fun AnswerReadingScreen(
         }
         val backTouchSize = maxOf(48.dp, (44 * scale).dp)
         val backTopPadding = ((34 * scale).dp - backTouchSize / 2).coerceAtLeast(0.dp)
+        val headerBadgeFontSize = with(LocalDensity.current) {
+            ((13 * scale) * minOf(fontScale, 1.15f) / fontScale).sp
+        }
+        val headerBadgeIconSize = (16 * scale).dp
         Box(
             Modifier.fillMaxSize()
                 .onFocusChanged { if (it.hasFocus) reading.restoreControls() }
@@ -1626,7 +1647,7 @@ internal fun AnswerReadingScreen(
                 verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.width((60 * scale).dp), contentAlignment = Alignment.CenterEnd) {
                     answer?.memoryRecallCount?.takeIf { it > 0 }?.let {
-                        ProvenanceBadge(WearIcons.Brain, "Memories used", it, (18 * scale).dp, (13 * scale).sp, FontWeight.Medium)
+                        ProvenanceBadge(WearIcons.Brain, "Memories used", it, headerBadgeIconSize, headerBadgeFontSize, FontWeight.Medium)
                     }
                 }
                 WearCircleButton(
@@ -1645,7 +1666,16 @@ internal fun AnswerReadingScreen(
                             .graphicsLayer { alpha = dotAlpha }
                             .background(WearPalette.Primary, CircleShape)
                             .semantics { contentDescription = "Streaming answer" }
-                    )
+                    ) else latestSourceCount?.let {
+                        ProvenanceBadge(
+                            icon = WearIcons.Language,
+                            contentDescription = sourceCountDescription(it),
+                            count = it,
+                            iconSize = headerBadgeIconSize,
+                            fontSize = headerBadgeFontSize,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
             val stopMinHeight = maxOf(48.dp, (44 * scale).dp)
@@ -1698,10 +1728,18 @@ private fun ProvenanceBadge(
                 fontSize = fontSize,
                 fontWeight = fontWeight,
                 maxLines = 1,
+                softWrap = false,
             )
         }
     }
 }
+
+private fun displaySourceCount(count: Int?, outcome: String?, answerText: String?): Int? =
+    if (outcome == "stopped" || answerText.isNullOrBlank()) null
+    else count?.takeIf { it in 1..WorkerApiClient.MAX_SOURCE_COUNT }
+
+private fun sourceCountDescription(count: Int): String =
+    if (count == 1) "1 source" else "$count sources"
 
 @Composable
 private fun HistoryHeader(title: String, onBack: () -> Unit) {

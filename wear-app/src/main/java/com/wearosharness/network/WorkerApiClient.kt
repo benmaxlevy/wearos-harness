@@ -46,6 +46,7 @@ data class CaptureResponseDto(
     val connectionId: String? = null,
     val connectionName: String? = null,
     val toolName: String? = null,
+    val sourceCount: Int? = null,
 )
 
 data class McpActionDto(
@@ -62,7 +63,7 @@ data class McpActionDto(
 data class NotificationMemory(val id: String, val content: String, val version: Long)
 
 data class ConversationSummary(val id: String, val title: String, val updatedAt: String)
-data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null)
+data class ConversationTurn(val clientCaptureId: String, val question: String, val answer: String?, val createdAt: String, val actions: List<CaptureActionDto>, val mcpActions: List<McpActionDto> = emptyList(), val captureId: String? = null, val errorCode: String? = null, val outcome: String? = null, val confirmedActionCount: Int? = null, val memoryRecallCount: Int? = null, val sourceCount: Int? = null)
 data class ConversationDetail(val id: String, val title: String, val turns: List<ConversationTurn>)
 sealed interface HistoryResult<out T> {
     data class Success<T>(val value: T) : HistoryResult<T>
@@ -269,7 +270,7 @@ class WorkerApiClient(
                     if (turn.isNull("answer")) null else turn.getString("answer"), turn.getString("created_at"),
                     parseActions(turn.optJSONArray("actions")),
                     parseMcpActions(turn.optJSONArray("mcp_actions")), optionalString(turn, "capture_id"), optionalString(turn, "error"),
-                    optionalString(turn, "outcome"), optionalInt(turn, "confirmed_action_count"), positiveCount(turn, "memory_recall_count"))
+                    optionalString(turn, "outcome"), optionalInt(turn, "confirmed_action_count"), positiveCount(turn, "memory_recall_count"), sourceCount(turn))
             })
         }
     }
@@ -826,6 +827,9 @@ class WorkerApiClient(
         else -> null
     }
 
+    private fun sourceCount(json: JSONObject): Int? =
+        positiveCount(json, "source_count")?.takeIf { it in 1..MAX_SOURCE_COUNT }
+
     private fun parseCaptureSuccess(json: JSONObject?, fallbackClientCaptureId: String): CaptureApiOutcome {
         if (json == null) return CaptureApiOutcome.RetryableError("Malformed capture response")
         val response = parseCaptureResponse(json, fallbackClientCaptureId)
@@ -855,6 +859,7 @@ class WorkerApiClient(
             connectionId = optionalString(json, "connection_id"),
             connectionName = optionalString(json, "connection_name"),
             toolName = optionalString(json, "tool_name"),
+            sourceCount = sourceCount(json),
         )
     }
 
@@ -971,6 +976,7 @@ class WorkerApiClient(
 
     companion object {
         const val DEFAULT_DEVICE_LABEL = "Galaxy Watch Ultra"
+        const val MAX_SOURCE_COUNT = 50
         const val ERROR_GOOGLE_AUTHORIZATION_REQUIRED = "google_authorization_required"
         const val ERROR_CONNECTION_AUTHORIZATION_REQUIRED = "connection_authorization_required"
         const val ERROR_APPROVAL_REQUIRED = "approval_required"

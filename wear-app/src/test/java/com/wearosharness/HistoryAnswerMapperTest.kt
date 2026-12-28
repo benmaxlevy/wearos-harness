@@ -45,4 +45,32 @@ class HistoryAnswerMapperTest {
         assertEquals(1, mappedRich.confirmedActionCount)
         assertEquals(listOf("c2", "c1"), mappedRich.historyTurns.map { it.clientCaptureId })
     }
+
+    @Test fun forwardsSourceCountAndOmitsForStoppedBlankOrInvalidTurns() {
+        val older = ConversationTurn("old", "q1", "a1", "1", emptyList(), sourceCount = 1)
+        val latestFive = ConversationTurn("new", "q2", "a2", "2", emptyList(), sourceCount = 5)
+        val mapped = historyAnswer(ConversationDetail("conv", "title", listOf(older, latestFive)))!!
+        assertEquals(5, mapped.sourceCount)
+        assertEquals(listOf(5, 1), mapped.historyTurns.map { it.sourceCount })
+
+        val latestOne = ConversationTurn("one", "q", "a", "2", emptyList(), sourceCount = 1)
+        assertEquals(1, historyAnswer(ConversationDetail("conv", "title", listOf(latestOne)))!!.sourceCount)
+
+        val latestNull = ConversationTurn("none", "q", "a", "2", emptyList(), sourceCount = null)
+        assertNull(historyAnswer(ConversationDetail("conv", "title", listOf(latestNull)))!!.sourceCount)
+
+        val stopped = ConversationTurn("stop", "q", "partial", "2", emptyList(), outcome = "stopped", sourceCount = 3)
+        assertNull(historyAnswer(ConversationDetail("conv", "title", listOf(stopped)))!!.sourceCount)
+
+        val blankNull = ConversationTurn("blank1", "q", null, "2", emptyList(), sourceCount = 3)
+        assertNull(historyAnswer(ConversationDetail("conv", "title", listOf(blankNull)))!!.sourceCount)
+
+        val blankSpaces = ConversationTurn("blank2", "q", "   ", "2", emptyList(), sourceCount = 3)
+        assertNull(historyAnswer(ConversationDetail("conv", "title", listOf(blankSpaces)))!!.sourceCount)
+
+        for (invalid in listOf(0, -1, 51)) {
+            val bad = ConversationTurn("bad-$invalid", "q", "a", "2", emptyList(), sourceCount = invalid)
+            assertNull("sourceCount=$invalid should be omitted", historyAnswer(ConversationDetail("conv", "title", listOf(bad)))!!.sourceCount)
+        }
+    }
 }

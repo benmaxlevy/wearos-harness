@@ -62,6 +62,7 @@ class AnswerReadingScreenTest {
         transcript: String? = null,
         clientCaptureId: String = "fixture",
         memoryRecallCount: Int? = null,
+        sourceCount: Int? = null,
         actionSummary: String? = null,
         outcome: String? = null,
         errorCode: String? = null,
@@ -78,6 +79,7 @@ class AnswerReadingScreenTest {
         outcome = outcome,
         transcript = transcript,
         errorCode = errorCode,
+        sourceCount = sourceCount,
     )
 
     private fun textLayout(tag: String): TextLayoutResult {
@@ -752,5 +754,246 @@ class AnswerReadingScreenTest {
         assertTrue(reading.controlsVisible)
         assertEquals("History restore drift", beforeY, lineScreenY("answer_text", anchorOffset), 1f)
         assertEquals(beforeLines, textLayout("answer_text").lineCount)
+    }
+
+    @Test
+    fun latestAnswerSourceCountHeaderShowsOneFiveNullAndPreservesStreamingDot() {
+        var streaming by mutableStateOf<CaptureState.StreamingAnswer?>(
+            CaptureState.StreamingAnswer("stream-src", "Checking...", "Weather?"),
+        )
+        var current by mutableStateOf<CaptureState.Answer?>(null)
+        compose.setContent {
+            WearHarnessTheme {
+                val reading = rememberAnswerReadingState("stream-src", finished = current != null)
+                Box(Modifier.size(240.dp)) {
+                    AnswerReadingScreen(
+                        streaming = streaming,
+                        answer = current,
+                        reading = reading,
+                        onBack = {},
+                        onAction = {},
+                    )
+                }
+            }
+        }
+
+        // Streaming state keeps live dot and shows no source badge
+        compose.onNodeWithContentDescription("Streaming answer").assertIsDisplayed()
+        assertEquals(0, compose.onAllNodesWithContentDescription("1 source").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithContentDescription("5 sources").fetchSemanticsNodes().size)
+
+        // Finished with sourceCount = 1
+        compose.runOnIdle {
+            streaming = null
+            current = answer("Sunny today.", "Weather?", clientCaptureId = "stream-src", sourceCount = 1)
+        }
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithContentDescription("Streaming answer").fetchSemanticsNodes().size)
+        compose.onNodeWithContentDescription("1 source").assertIsDisplayed()
+        compose.onNodeWithText("1").assertIsDisplayed()
+
+        // Finished with sourceCount = 5
+        compose.runOnIdle {
+            current = answer("Rain later.", "Weather?", clientCaptureId = "stream-src", sourceCount = 5)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("5 sources").assertIsDisplayed()
+        compose.onNodeWithText("5").assertIsDisplayed()
+
+        // Finished with null (older Worker)
+        compose.runOnIdle {
+            current = answer("No web results.", "Note?", clientCaptureId = "stream-src", sourceCount = null)
+        }
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithContentDescription("5 sources").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithContentDescription("1 source").fetchSemanticsNodes().size)
+
+        // Omitted for stopped, blank, and out-of-bounds counts
+        for (omitted in listOf(
+            answer("Partial text", "Q", clientCaptureId = "stream-src", outcome = "stopped", sourceCount = 5),
+            answer("   ", "Q", clientCaptureId = "stream-src", sourceCount = 5),
+            answer("Valid text", "Q", clientCaptureId = "stream-src", sourceCount = 0),
+            answer("Valid text", "Q", clientCaptureId = "stream-src", sourceCount = 51),
+        )) {
+            compose.runOnIdle { current = omitted }
+            compose.waitForIdle()
+            assertEquals(0, compose.onAllNodesWithContentDescription("5 sources").fetchSemanticsNodes().size)
+            assertEquals(0, compose.onAllNodesWithContentDescription("0 sources").fetchSemanticsNodes().size)
+            assertEquals(0, compose.onAllNodesWithContentDescription("51 sources").fetchSemanticsNodes().size)
+        }
+    }
+
+    @Test
+    fun historyShowsSourceOnlyAndCombinedOlderTurnsAndOmitsStoppedLatestAndOlder() {
+        val turns = listOf(
+            ConversationTurn(
+                clientCaptureId = "t-latest-stop",
+                question = "Latest stopped?",
+                answer = null,
+                createdAt = "2026-12-28T00:05:00Z",
+                actions = emptyList(),
+                captureId = "cap-5",
+                outcome = "stopped",
+                memoryRecallCount = 2,
+                sourceCount = 3,
+            ),
+            ConversationTurn(
+                clientCaptureId = "t-old-source-only",
+                question = "Single source?",
+                answer = "Found one article.",
+                createdAt = "2026-12-28T00:04:00Z",
+                actions = emptyList(),
+                captureId = "cap-4",
+                outcome = "answered",
+                memoryRecallCount = null,
+                sourceCount = 1,
+            ),
+            ConversationTurn(
+                clientCaptureId = "t-old-both",
+                question = "Both badges?",
+                answer = "Used memory and five web sources.",
+                createdAt = "2026-12-28T00:03:00Z",
+                actions = emptyList(),
+                captureId = "cap-3",
+                outcome = "answered",
+                memoryRecallCount = 2,
+                sourceCount = 5,
+            ),
+            ConversationTurn(
+                clientCaptureId = "t-old-stopped",
+                question = "Older stopped?",
+                answer = "Stopped earlier.",
+                createdAt = "2026-12-28T00:02:00Z",
+                actions = emptyList(),
+                captureId = "cap-2",
+                outcome = "stopped",
+                sourceCount = 4,
+            ),
+            ConversationTurn(
+                clientCaptureId = "t-old-blank",
+                question = "Older blank?",
+                answer = "  ",
+                createdAt = "2026-12-28T00:01:00Z",
+                actions = emptyList(),
+                captureId = "cap-1",
+                outcome = "answered",
+                sourceCount = 2,
+            ),
+        )
+        compose.setContent {
+            WearHarnessTheme {
+                val reading = rememberAnswerReadingState("hist-src", finished = true)
+                Box(Modifier.size(240.dp)) {
+                    AnswerReadingScreen(
+                        streaming = null,
+                        answer = answer(
+                            text = STOPPED_DISPLAY_SUMMARY,
+                            transcript = turns.first().question,
+                            clientCaptureId = "hist-src",
+                            memoryRecallCount = 2,
+                            sourceCount = 3,
+                            fromHistory = true,
+                            historyTurns = turns,
+                        ),
+                        reading = reading,
+                        onBack = {},
+                        onAction = {},
+                    )
+                }
+            }
+        }
+        assertEquals(2, compose.onAllNodesWithContentDescription("Memories used").fetchSemanticsNodes().size)
+        assertEquals(1, compose.onAllNodesWithContentDescription("1 source").fetchSemanticsNodes().size)
+        assertEquals(1, compose.onAllNodesWithContentDescription("5 sources").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithContentDescription("3 sources").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithContentDescription("4 sources").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithContentDescription("2 sources").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun combinedBadgesAndLongAnswerFit480x480RoundScreenWithLargeFont() {
+        lateinit var reading: AnswerReadingState
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 2f, fontScale = 1.4f)) {
+                WearHarnessTheme {
+                    reading = rememberAnswerReadingState("src-480-large", finished = true)
+                    Box(Modifier.size(240.dp)) {
+                        AnswerReadingScreen(
+                            streaming = null,
+                            answer = answer(
+                                text = coffeeAnswer.repeat(3),
+                                transcript = coffeeQuestion,
+                                clientCaptureId = "src-480-large",
+                                memoryRecallCount = 2,
+                                sourceCount = 5,
+                            ),
+                            reading = reading,
+                            onBack = {},
+                            onAction = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val backBounds = compose.onNodeWithContentDescription("Back").fetchSemanticsNode().boundsInRoot
+        val memoryBounds = compose.onNodeWithContentDescription("Memories used").fetchSemanticsNode().boundsInRoot
+        val sourceBounds = compose.onNodeWithContentDescription("5 sources").fetchSemanticsNode().boundsInRoot
+        val countBounds = compose.onNodeWithText("5").fetchSemanticsNode().boundsInRoot
+        compose.onNodeWithContentDescription("Memories used").assertIsDisplayed()
+        compose.onNodeWithContentDescription("5 sources").assertIsDisplayed()
+        compose.onNodeWithText("5").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Reply").assertIsDisplayed()
+
+        assertTrue("Left badge must not overlap Back button", memoryBounds.right <= backBounds.left + 1f)
+        assertTrue("Right badge must not overlap Back button", sourceBounds.left >= backBounds.right - 1f)
+        assertTrue("Source count must sit right of globe icon", countBounds.left >= sourceBounds.right - 1f)
+        assertTrue("Source badge must stay inside 480px width", countBounds.right <= 480f)
+        assertTrue("Source badge must stay on a single line", countBounds.height <= 64f)
+
+        saveScreenshot("12_source_badges_480_large_font")
+
+        compose.runOnIdle { reading.scroll.dispatchRawDelta(reading.scroll.maxValue.toFloat()) }
+        compose.waitForIdle()
+        assertTrue(
+            "Expected bottom reachable (val=${reading.scroll.value}, max=${reading.scroll.maxValue})",
+            reading.scroll.value >= reading.scroll.maxValue - 1,
+        )
+    }
+
+    @Test
+    fun maxTwoDigitSourceBadgeFits480x480RoundCircleWithLargeFont() {
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 2f, fontScale = 1.4f)) {
+                WearHarnessTheme {
+                    val reading = rememberAnswerReadingState("src-480-max", finished = true)
+                    Box(Modifier.size(240.dp)) {
+                        AnswerReadingScreen(
+                            streaming = null,
+                            answer = answer(
+                                text = coffeeAnswer.repeat(2),
+                                transcript = coffeeQuestion,
+                                clientCaptureId = "src-480-max",
+                                memoryRecallCount = 2,
+                                sourceCount = 50,
+                            ),
+                            reading = reading,
+                            onBack = {},
+                            onAction = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val countBounds = compose.onNodeWithText("50").fetchSemanticsNode().boundsInRoot
+        val centerX = 240f
+        val centerY = 240f
+        val radius = 240f
+        val topRightDist = kotlin.math.hypot(countBounds.right - centerX, countBounds.top - centerY)
+        val bottomRightDist = kotlin.math.hypot(countBounds.right - centerX, countBounds.bottom - centerY)
+        assertTrue("Top-right of '50' must fit inside 480px circle (dist=$topRightDist)", topRightDist <= radius)
+        assertTrue("Bottom-right of '50' must fit inside 480px circle (dist=$bottomRightDist)", bottomRightDist <= radius)
+        assertTrue("'50' badge must stay on a single line (height=${countBounds.height})", countBounds.height <= 64f)
     }
 }

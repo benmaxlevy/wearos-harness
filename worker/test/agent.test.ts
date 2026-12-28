@@ -722,3 +722,244 @@ describe("capability-based lookup scenarios", () => {
     expect(result.actions).toEqual([]);
   });
 });
+
+describe("source_count gating, validation, and clamping", () => {
+  async function lookupTools() {
+    await seedGoogleMcpConnection({
+      db, env, userId, service: "tasks", name: "Lookup catalog",
+      extraTools: [
+        { name: "find_bulletin", description: "Find current public information", inputSchema: { type: "object", properties: { topic: { type: "string" } } }, annotations: { readOnlyHint: true } },
+      ],
+    });
+    return { find: await toolFnName("find_bulletin"), create: await toolFnName("create_task") };
+  }
+
+  const finalRaw = (rawJson: string) => reply({ text: rawJson });
+
+  it("emits source_count for successful read + answer, mixed read/write, and journal replay, and preserves memory_recall_count", async () => {
+    const { find, create } = await lookupTools();
+    const { createAssistantMemory } = await import("../src/assistant-memory/repository");
+    await createAssistantMemory(db, userId, `src-mem-${seq}`, { content: "User likes concise summaries", core: false }, { clientCaptureId: `seed-src-${seq}`, stepKey: "seed", fingerprint: "seed" });
+
+    // Successful read + answer + memory recall
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call("recall", { query: "summaries" }), call(find, { topic: "weather" })),
+      finalRaw('{"status":"ok","transcript":"weather","display_summary":"Sunny","display_subtitle":"","answer":"Sunny today.","source_count":4}'),
+    ]);
+    const readRes = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-read-${seq}` });
+    expect(readRes.source_count).toBe(4);
+    expect(readRes.memory_recall_count).toBe(1);
+
+    // Mixed read + write
+    createRoutingFetch([
+      reply(load(find, create)),
+      reply(call(find, { topic: "deadline" }), call(create, { title: "Follow up" })),
+      finalRaw('{"status":"ok","transcript":"check and add","display_summary":"Done","display_subtitle":"","answer":"Deadline is Friday.","source_count":2}'),
+    ]);
+    const mixedRes = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-mixed-${seq}` });
+    expect(mixedRes.source_count).toBe(2);
+
+    // Journal replay of a completed read still gates source_count using the current capture's summaries
+    const { journal } = makeMemoryJournal();
+    const replayId = `src-replay-${seq}`;
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call(find, { topic: "replay topic" })),
+      new Response("quota", { status: 429 }),
+    ]);
+    const partial = await runCaptureAgent(env, userId, { ...input, clientCaptureId: replayId }, journal);
+    expect(partial.failure).toMatchObject({ status: 429 });
+    expect(partial.source_count).toBeUndefined();
+
+    const replayFetch = createRoutingFetch([
+      finalRaw('{"status":"ok","transcript":"replay","display_summary":"Done","display_subtitle":"","answer":"Replayed result.","source_count":3}'),
+    ]);
+    const resumed = await runCaptureAgent(env, userId, { ...input, clientCaptureId: replayId }, journal);
+    expect(replayFetch.mcpCalls).toHaveLength(0);
+    expect(resumed.source_count).toBe(3);
+  });
+
+  it("omits source_count for no read, write-only, errored read, blank answer, non-ok status, stopped turn, and follow-up without fresh read", async () => {
+    const { find, create } = await lookupTools();
+
+    // No read
+    createRoutingFetch([
+      finalRaw('{"status":"ok","transcript":"hi","display_summary":"Hi","display_subtitle":"","answer":"Hello.","source_count":5}'),
+    ]);
+    const noRead = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-none-${seq}` });
+    expect(noRead.source_count).toBeUndefined();
+    expect("source_count" in noRead).toBe(false);
+
+    // Write-only
+    createRoutingFetch([
+      reply(load(create)),
+      reply(call(create, { title: "Buy milk" })),
+      finalRaw('{"status":"ok","transcript":"add task","display_summary":"Added","display_subtitle":"","answer":"Added milk.","source_count":3}'),
+    ]);
+    const writeOnly = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-write-${seq}` });
+    expect(writeOnly.source_count).toBeUndefined();
+
+    // Errored read + successful write
+    createRoutingFetch(
+      [
+        reply(load(find, create)),
+        reply(call(find, { topic: "missing" }), call(create, { title: "Check later" })),
+        finalRaw('{"status":"ok","transcript":"check","display_summary":"Checked","display_subtitle":"","answer":"Lookup failed.","source_count":3}'),
+      ],
+      (tool, _args, id) => tool === "find_bulletin"
+        ? Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", isError: true, content: [{ type: "text", text: "Unavailable" }] } })
+        : mcpCompleteResponse(id, { ok: true }),
+    );
+    const errRead = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-err-${seq}` });
+    expect(errRead.source_count).toBeUndefined();
+
+    // Blank answer with successful read
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call(find, { topic: "blank" })),
+      finalRaw('{"status":"ok","transcript":"blank","display_summary":"Done","display_subtitle":"","answer":"   ","source_count":3}'),
+    ]);
+    const blankAns = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-blank-${seq}` });
+    expect(blankAns.answer).toBeUndefined();
+    expect(blankAns.source_count).toBeUndefined();
+
+    // Non-ok status with successful read and answer -> wrapped as failure without source_count
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call(find, { topic: "missing" })),
+      finalRaw('{"status":"target_not_found","transcript":"missing","display_summary":"Not found","display_subtitle":"","answer":"Nothing matched.","source_count":3}'),
+    ]);
+    const nonOk = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-nonok-${seq}` });
+    expect(nonOk.failure).toMatchObject({ status: 502, service: "gemini" });
+    expect(nonOk.source_count).toBeUndefined();
+
+    // Non-ok status without MCP actions keeps status and omits source_count
+    createRoutingFetch([
+      finalRaw('{"status":"target_not_found","transcript":"missing","display_summary":"Not found","display_subtitle":"","answer":"Nothing matched.","source_count":3}'),
+    ]);
+    const nonOkBare = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-nonok-bare-${seq}` });
+    expect(nonOkBare.status).toBe("target_not_found");
+    expect(nonOkBare.source_count).toBeUndefined();
+
+    // Stopped turn after successful read
+    const stopController = new AbortController();
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call(find, { topic: "stop" })),
+      () => {
+        stopController.abort();
+        return finalRaw('{"status":"ok","transcript":"stop","display_summary":"Done","display_subtitle":"","answer":"Should stop.","source_count":3}');
+      },
+    ]);
+    const stopped = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-stop-${seq}`, stopSignal: stopController.signal });
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.source_count).toBeUndefined();
+
+    // Follow-up turn without a fresh read (even with prior context)
+    createRoutingFetch([
+      finalRaw('{"status":"ok","transcript":"tell me more","display_summary":"More","display_subtitle":"","answer":"More details.","source_count":4}'),
+    ]);
+    const followUp = await runCaptureAgent(env, userId, {
+      ...input,
+      clientCaptureId: `src-followup-${seq}`,
+      context: [
+        { role: "user", parts: [{ text: "Earlier question" }] },
+        { role: "model", parts: [{ text: JSON.stringify({ answer: "Earlier web answer", actions: [], integrations: [{ provider: "Lookup catalog", tool: "find_bulletin", result: "read" }] }) }] },
+      ],
+    });
+    expect(followUp.source_count).toBeUndefined();
+  });
+
+  it("clamps source_count at boundaries and above 50", async () => {
+    const { find } = await lookupTools();
+
+    for (const [rawValue, expected] of [
+      ["1", 1],
+      ["50", 50],
+      ["51", 50],
+      ["999", 50],
+      [String(Number.MAX_SAFE_INTEGER), 50],
+    ] as const) {
+      createRoutingFetch([
+        reply(load(find)),
+        reply(call(find, { topic: `clamp-${rawValue}` })),
+        finalRaw(`{"status":"ok","transcript":"q","display_summary":"Ok","display_subtitle":"","answer":"Answer.","source_count":${rawValue}}`),
+      ]);
+      const res = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-clamp-${rawValue}-${seq}` });
+      expect(res.source_count, rawValue).toBe(expected);
+    }
+  });
+
+  it("ignores invalid optional source_count values without 502", async () => {
+    const { find } = await lookupTools();
+
+    for (const [label, suffix] of [
+      ["missing", ""],
+      ["null", ',"source_count":null'],
+      ["true", ',"source_count":true'],
+      ["false", ',"source_count":false'],
+      ["string", ',"source_count":"3"'],
+      ["object", ',"source_count":{}'],
+      ["array", ',"source_count":[3]'],
+      ["float", ',"source_count":2.5'],
+      ["zero", ',"source_count":0'],
+      ["neg-zero", ',"source_count":-0'],
+      ["negative", ',"source_count":-4'],
+      ["unsafe", `,"source_count":${Number.MAX_SAFE_INTEGER + 1}`],
+      ["overflow-pos", ',"source_count":1e999'],
+      ["overflow-neg", ',"source_count":-1e999'],
+    ] as const) {
+      createRoutingFetch([
+        reply(load(find)),
+        reply(call(find, { topic: label })),
+        finalRaw(`{"status":"ok","transcript":"q","display_summary":"Ok","display_subtitle":"","answer":"Answer."${suffix}}`),
+      ]);
+      const res = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-inv-${label}-${seq}` });
+      expect(res.status, label).toBe("ok");
+      expect(res.answer, label).toBe("Answer.");
+      expect(res.source_count, label).toBeUndefined();
+      expect("source_count" in res, label).toBe(false);
+    }
+  });
+
+  it("preserves invalid JSON and required-field errors when source_count is present", async () => {
+    const { find } = await lookupTools();
+
+    // Literal NaN / Infinity still produce invalid_model_json (502) and omit source_count
+    for (const literal of ["NaN", "Infinity", "-Infinity"]) {
+      createRoutingFetch([
+        reply(load(find)),
+        reply(call(find, { topic: literal })),
+        finalRaw(`{"status":"ok","transcript":"q","display_summary":"Ok","display_subtitle":"","answer":"Answer.","source_count":${literal}}`),
+      ]);
+      const failedAfterRead = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-badjson-read-${literal}-${seq}` });
+      expect(failedAfterRead.failure, literal).toMatchObject({ status: 502, service: "gemini", reason: "invalid_model_json" });
+      expect(failedAfterRead.source_count, literal).toBeUndefined();
+
+      createRoutingFetch([
+        finalRaw(`{"status":"ok","transcript":"q","display_summary":"Ok","display_subtitle":"","answer":"Answer.","source_count":${literal}}`),
+      ]);
+      await expect(
+        runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-badjson-${literal}-${seq}` }),
+      ).rejects.toMatchObject({ status: 502, service: "gemini", reason: "invalid_model_json" });
+    }
+
+    // Invalid required field with valid source_count still produces invalid_response_shape (502)
+    createRoutingFetch([
+      reply(load(find)),
+      reply(call(find, { topic: "bad-shape" })),
+      finalRaw('{"status":"ok","transcript":123,"display_summary":"Ok","display_subtitle":"","answer":"Answer.","source_count":3}'),
+    ]);
+    const badShapeAfterRead = await runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-badshape-read-${seq}` });
+    expect(badShapeAfterRead.failure).toMatchObject({ status: 502, service: "gemini", reason: "invalid_response_shape" });
+    expect(badShapeAfterRead.source_count).toBeUndefined();
+
+    createRoutingFetch([
+      finalRaw('{"status":"ok","transcript":123,"display_summary":"Ok","display_subtitle":"","answer":"Answer.","source_count":3}'),
+    ]);
+    await expect(
+      runCaptureAgent(env, userId, { ...input, clientCaptureId: `src-badshape-${seq}` }),
+    ).rejects.toMatchObject({ status: 502, service: "gemini", reason: "invalid_response_shape" });
+  });
+});

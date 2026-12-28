@@ -333,6 +333,87 @@ describe("live SSE streaming", () => {
     expect(runCaptureAgent).toHaveBeenCalledTimes(1);
   });
 
+  it("forwards source_count in live SSE result and replays only the terminal event from conversation_turns and capture_state", async () => {
+    const { ctx, flush } = createMockExecutionCtx();
+    const turnsId = "660e8400-e29b-41d4-a716-446655440070";
+    vi.mocked(runCaptureAgent).mockImplementationOnce(async (_env, _userId, input) => {
+      input.onStreamEvent?.({ type: "stage", data: { stage: "analyzing", label: "Thinking..." } });
+      input.onStreamEvent?.({ type: "transcript", data: { text: "Latest headlines?" } });
+      input.onStreamEvent?.({ type: "answer_delta", data: { text: "Here are the headlines." } });
+      return {
+        status: "ok",
+        transcript: "Latest headlines?",
+        actions: [],
+        answer: "Here are the headlines.",
+        memory_recall_count: 1,
+        source_count: 4,
+        display_summary: "Headlines",
+        display_subtitle: "",
+      };
+    });
+
+    const liveRes = await postCapture(
+      { ...baseBody, client_capture_id: turnsId, transcript: "Latest headlines?" },
+      { Accept: "text/event-stream" },
+      ctx,
+    );
+    assertSseHeaders(liveRes);
+    const liveFrames = parseSseFrames(await liveRes.text());
+    await flush();
+    expect(liveFrames.map((f) => f.event)).toEqual(["stage", "transcript", "answer_delta", "result"]);
+    expect(liveFrames[3]?.data).toMatchObject({
+      conversation_id: turnsId,
+      answer: "Here are the headlines.",
+      memory_recall_count: 1,
+      source_count: 4,
+    });
+
+    // Replay from conversation_turns.response_json emits only the terminal result event.
+    const turnsReplay = await postCapture(
+      { ...baseBody, client_capture_id: turnsId, transcript: "Latest headlines?" },
+      { Accept: "text/event-stream" },
+      ctx,
+    );
+    assertSseHeaders(turnsReplay);
+    expect(parseSseFrames(await turnsReplay.text())).toEqual([liveFrames[3]]);
+    expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+
+    // Replay from capture_state.response_json (no history turn row) emits only the terminal result event with source_count.
+    const stateId = "660e8400-e29b-41d4-a716-446655440071";
+    const stateFp = await sha256Hex(
+      JSON.stringify([baseBody.recorded_at, baseBody.timezone, "text", "Cached state?", ""]),
+    );
+    const statePayload = {
+      capture_id: "cap_src_state",
+      client_capture_id: stateId,
+      transcript: "Cached state?",
+      actions: [],
+      undo_available: "unavailable",
+      confirmed_action_count: 0,
+      outcome: "answer",
+      answer: "Cached answer.",
+      source_count: 6,
+      display_summary: "Cached",
+      display_subtitle: "",
+    };
+    const nowIso = new Date().toISOString();
+    await db
+      .prepare(
+        `INSERT INTO capture_state(user_id,client_capture_id,capture_id,fingerprint,response_json,response_status,created_at,expires_at)
+         VALUES('alice',?,'cap_src_state',?,?,200,?,?)`,
+      )
+      .bind(stateId, stateFp, JSON.stringify(statePayload), nowIso, new Date(Date.now() + 60_000).toISOString())
+      .run();
+    const stateReplay = await postCapture(
+      { ...baseBody, client_capture_id: stateId, transcript: "Cached state?" },
+      { Accept: "text/event-stream" },
+      ctx,
+    );
+    assertSseHeaders(stateReplay);
+    expect(parseSseFrames(await stateReplay.text())).toEqual([{ event: "result", data: statePayload }]);
+    expect(runCaptureAgent).toHaveBeenCalledTimes(1);
+  });
+
   it("supports final-only fallback when no early transcript is emitted and suppresses late events", async () => {
     let savedEmit: ((e: CaptureStreamEvent) => void) | undefined;
     const { ctx, flush } = createMockExecutionCtx();

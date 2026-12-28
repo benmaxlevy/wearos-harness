@@ -1,6 +1,7 @@
 package com.wearosharness.ui
 
 import com.wearosharness.network.ConversationDetail
+import com.wearosharness.network.WorkerApiClient
 
 /** Maps the newest stored turn to the answer shown when opening a conversation. */
 internal fun historyAnswer(detail: ConversationDetail): CaptureState.Answer? {
@@ -13,6 +14,8 @@ internal fun historyAnswer(detail: ConversationDetail): CaptureState.Answer? {
         else -> null
     }
     val isStopped = latest.outcome == "stopped"
+    val sourceCount = if (isStopped || latest.answer.isNullOrBlank()) null
+        else latest.sourceCount?.takeIf { it in 1..WorkerApiClient.MAX_SOURCE_COUNT }
     return CaptureState.Answer(
         clientCaptureId = latest.clientCaptureId,
         captureId = latest.captureId.orEmpty(),
@@ -28,5 +31,6 @@ internal fun historyAnswer(detail: ConversationDetail): CaptureState.Answer? {
         actions = latest.actions,
         transcript = latest.question.takeIf { it.isNotBlank() },
         errorCode = latest.errorCode,
+        sourceCount = sourceCount,
     )
 }

@@ -2140,3 +2140,56 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 - Full offline Vitest suite: 53/54 test files (497/499 tests) passed before the final `schema.ts` fix, and the only failing file (`test/mcpCatalogDispatcher.test.ts`) passed 19/19 after fixing the `$ref` height cache check, `$dynamicRef` fixture, and standalone combinator `nullable: true` normalization (total 499/499 passing).
 - Independent `pro` and `Gemini Helium (High)` review findings were resolved: `schemaAllowsNull` diamond `$ref` memoization, root `type: "object"`/`nullable` invariants, `anyOf` + `oneOf` + `$ref` sibling conflict checks, compound `nullable: true` wrapping, expanded `$ref` chain height enforcement, `additionalItems` sanitization, `$dynamicRef` rejection, early raw/primitive byte caps, diagnostic token truncation, exact `BigInt` `multipleOf`, `canonicalizeWithBudget` step/byte/prototype/`NaN` hardening, fatal error propagation inside `not`/`if`/`oneOf`, schema-valued `additionalProperties` precision, RFC 6901 URI decoding, Unicode code-point string lengths, `augmentDeclarationForTranscript` root constraint guards, and eliminating duplicate SSR sanitization in `renderToolPermissionsHtml`.
 - Live `gemini-3.5-flash-lite` `v1beta` smoke checks returned HTTP 200 on `:generateContent`, `:streamGenerateContent?alt=sse`, and a live `tavily_search` function call mixing `parametersJsonSchema` (property `anyOf` + `null`, `$defs`, `prefixItems` + `items: false`, map `additionalProperties`, non-string enums, injected `transcript`) with built-in `parameters`. Note: Gemini accepted `$ref` + sibling `minimum: 1` without a 400 while emitting `extra_count: 0`, confirming local `validateMcpArguments` enforcement remains essential.
+
+---
+
+## Wave 28 — Model-reported `source_count` badge (provider-neutral, no migration)
+
+Show a globe and source count on answers that use external web results. Gemini reports an optional `source_count` in the existing final JSON. Store it in `response_json` alongside `memory_recall_count` with **no D1 migration**, extra tool calls, URL parsing, or provider-specific rules.
+
+The count is an estimate bounded to `1..50`. The Worker requires a successful read-only MCP call in the same capture. This blocks badges on ordinary Q&A and write-only turns, but a Calendar or Tasks read also qualifies, even alongside a failed web lookup. A model mistake can therefore produce a badge with no web sources. A lookup without an explicit `readOnlyHint` cannot qualify on its own.
+
+### `WKR-094` — Emit, gate and persist optional `source_count` in Worker
+
+- **Status:** `DONE`
+- **Depends on:** None
+- **Files:** `worker/src/{tools,agent,capture-routes,history}.ts`, `worker/src/utils/streamingJson.ts`, `worker/src/types/{gemini,capture,history}.ts`.
+- **Tests:** `worker/test/{agent,agent-streaming,streaming-json,capture-streaming,history,history-capture,mcpCatalogDispatcher,tools}.test.ts`.
+- Add `source_count?: number` alongside `memory_recall_count` on `AgentFinalSummary` (inherited by `AgentResult`), `CaptureResponse`, and `HistoryTurn`.
+- Keep the existing final JSON instruction in `buildSystemPrompt`. Append a provider-neutral instruction to put the integer `source_count` after `answer` only when the answer uses external web results. Omit it for general knowledge, Notes, Memory, Calendar, Tasks, or an unknown count. Keep provider names and hosts out of the new instruction.
+- Teach the incremental JSON extractor to accept the optional trailing number across chunk boundaries without emitting a count event or clearing buffered transcript and answer deltas. Preserve existing fallback for unrelated extra keys. The full final JSON remains authoritative.
+- In `final()`, include the count alongside `answer` only for `status === "ok"`, a nonblank answer, and `mcpActions.some((a) => a.isReadOnly && !a.isError)`. Use the current capture's summaries, including journal replays. Leave shared `result()`, approval prompts, synthesized summaries, failures, and stopped results count-free.
+- Accept only positive safe integers and clamp to `MAX_SOURCE_COUNT = 50`. Ignore invalid optional values in otherwise valid JSON without a 502. Preserve existing errors for invalid JSON (including literal `NaN` or `Infinity`) and invalid required fields.
+- Forward the count once in the normal `CaptureResponse` builder. JSON, terminal SSE `result`, and D1 replay use the whole response. In `history.ts`, project only safe integers in `1..50` for non-stopped turns with a nonblank answer. Keep counts per turn and out of follow-up model context.
+- **Acceptance:** `cd worker && npm run typecheck && npm test` passes. Keep provider-neutral prompt assertions and memory counts intact. Cover the following cases.
+  - Successful read plus answer, mixed read/write, no read, only writes or errored reads, blank answer, stopped turn, and a follow-up without a fresh read.
+  - Missing, null, boolean, string, fractional, nonpositive, unsafe, and overflowing numeric values (e.g. `1e999`), plus clamping above 50 and omission of out-of-range stored counts.
+  - Chunked numeric field with preserved transcript and answer deltas, live JSON and SSE, history detail, and idempotent replay from both `conversation_turns.response_json` and `capture_state.response_json`. Replay emits only the terminal SSE event.
+  - Successful read followed by a write awaiting approval. Resume from the journal, verify the read runs once, and show the count only on the final answer.
+
+### `WKR-095` — Show web icon and source count in dashboard history
+
+- **Status:** `DONE`
+- **Depends on:** `WKR-094`
+- **Files:** `worker/src/ui/historyView.ts`, `worker/test/setup.test.ts`, `worker/test/capture-stop-history.test.ts`.
+- Reuse the existing `.outcome-pill` styling in `worker/src/ui/styles.ts` (no new stylesheet rules required unless spacing needs tuning).
+- In `renderHistoryDetailHtml`, place `<p class="outcome-pill">🌐 ${count} ${count === 1 ? "source" : "sources"}</p>` immediately after the answer and before action summaries. Render it only for non-stopped turns with a nonblank answer and a safe integer `source_count` in `1..50`.
+- Keep existing actions, MCP summaries, token charts, and HTML escaping unchanged.
+- **Acceptance:** Setup tests verify singular and plural labels, placement, and omission for missing or blank answers and absent, zero, negative, fractional, non-finite, unsafe, or above-50 counts. Add direct renderer tests in `capture-stop-history.test.ts` proving stopped turns omit the badge even with a valid count and answer. Run `cd worker && npm run typecheck && npx vitest run test/setup.test.ts test/capture-stop-history.test.ts`.
+
+### `WEAR-031` — Restore globe icon and source count on the watch
+
+- **Status:** `DONE (unit tests + debug build + 4/4 new Wave 28 emulator tests verified; physical watch / 384×384 visual check pending)`
+- **Depends on:** `WKR-094`
+- **Files:** `wear-app/src/main/java/com/wearosharness/network/WorkerApiClient.kt`, `wear-app/src/main/java/com/wearosharness/ui/{CaptureState,CaptureController,HistoryAnswerMapper,CaptureActivity,WearIcons}.kt`, matching unit and instrumentation tests (`WorkerApiClientContractTest.kt`, `WorkerApiClientStreamingTest.kt`, `HistoryAnswerMapperTest.kt`, `AnswerFlowTest.kt`, `StreamingCaptureFlowTest.kt`, `ConversationHistoryTest.kt`, `AnswerReadingScreenTest.kt`).
+- Append `val sourceCount: Int? = null` to `CaptureResponseDto`, `ConversationTurn`, and answer UI state (`CaptureState.kt`) to preserve existing callers. Parse with `positiveCount(json, "source_count")` and additionally require `1..50` in both capture and history parsing. The shared capture parser covers JSON and terminal SSE results. Forward the value through both the constructed `ConversationTurn` and answer state in `CaptureController.kt`, and through `HistoryAnswerMapper.kt`.
+- Restore the `Language` globe vector in `WearIcons.kt` from `git show 001439f^:wear-app/src/main/java/com/wearosharness/ui/WearIcons.kt` (lines 189–252).
+- Reuse `ProvenanceBadge` in `CaptureActivity.kt`. Show the latest answer's source count in the right header slot when finished, preserving the streaming dot while unfinished. Show older history turns' badges in their existing provenance row (`index > 0`), including source-only turns. Keep memory and source badges together when both exist, and omit source badges for stopped turns, blank answers, or missing/invalid counts. Fit round screens and large fonts.
+- **Acceptance:** Run Wear unit tests, the debug build, and `AnswerReadingScreenTest` with counts of 1, 5, and null. Cover JSON, terminal SSE and history parsing (including missing after a positive count, invalid values and bounds), controller and mapper forwarding, latest and older source-only turns, stopped turns, combined memory and source badges, and long answers on 480×480 round screens with large fonts. Older Workers without `source_count` render without a badge.
+
+#### Wave 28 Verification Notes
+- Worker (`worker/`): `npm run typecheck` passed (0 errors); `npm test` passed **54/54 test files (515/515 tests, 0 failures)**. Targeted `test/setup.test.ts` + `test/capture-stop-history.test.ts` + `test/agent.test.ts` passed **66/66** after review fixes.
+- Wear OS (`wear-app/`): `./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin` passed (`BUILD SUCCESSFUL`; **152/152 unit tests, 0 failures, 0 errors, 0 skipped**).
+- Wear OS emulator (`Wear_OS_Large_Round`, API 37.2, `-PincludeX86_64=true`, headless SwiftShader): `am instrument` ran `AnswerReadingScreenTest` (**10/15 passed**, including all 4 new Wave 28 tests covering `1`/`5`/`null`, streaming dot preservation, stopped/blank omission, source-only and combined badges, `480×480` large-font layout, and `sourceCount = 50` radial bezel fit). Note: 5 pre-existing tests failed on headless API 37.2 SwiftShader (`longUrlsWrap...`, `reproControlsAutoRestore...`, `reopenedHistoryThread...`, `streamingLiveDotCentered...` at `148.75` vs `156.0` dp, and `coffeeAnswerTextOnly...` `luma=0`). Gradle's `connectedDebugAndroidTest` rejected API 37.2 as incompatible, so `adb install` + `am instrument` was used directly.
+- Independent Pro and Helium reviews found no Critical/High blockers; resolved findings: imported `MAX_SOURCE_COUNT` in `historyView.ts`, added `tokensTabHtml` omission and `true`/`false`/`-0` cases in `setup.test.ts`, split the 27-iteration `agent.test.ts` test into 3 focused tests to avoid 5s timeouts, tightened header badge icon size (`16 * scale`) and capped header badge font scaling at `1.15f` in `CaptureActivity.kt`, and added `maxTwoDigitSourceBadgeFits480x480RoundCircleWithLargeFont` radial check in `AnswerReadingScreenTest.kt`.
+- Known design tradeoff / pending checks: per ticket spec, a successful read-only Calendar/Tasks call alongside a failed web lookup can still qualify for `source_count` in history even if `outcome === "failed"` (live watch enters `CaptureState.Error`). Physical-watch verification, `384×384` large-font visual inspection, and live Gemini `source_count` emission smoke check were not run.

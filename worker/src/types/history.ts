@@ -57,6 +57,7 @@ export type HistoryTurn = {
   actions: CaptureAction[];
   mcp_actions?: DynamicMcpExecutionSummary[];
   memory_recall_count?: number;
+  source_count?: number;
   capture_id?: string;
   error?: string;
   message?: string;
