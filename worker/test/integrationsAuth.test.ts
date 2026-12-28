@@ -614,7 +614,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Notes MCP",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -684,7 +684,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       });
       expect(replay).toMatchObject({ status: "error", code: "invalid_or_expired_state" });
 
-      const tools = await listConnectionTools(db, userA, conn.id);
+      const tools = await listConnectionTools(db, cryptoEnv, userA, conn.id);
       expect(tools.map((t) => t.toolName)).toEqual(["search_notes"]);
     });
 
@@ -734,7 +734,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "DCR MCP",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -822,7 +822,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       expect(isGoogleOAuthEndpoint("https://accounts.google.com.", null)).toBe(true);
       expect(isGoogleOAuthEndpoint(null, "https://gmailmcp.googleapis.com./mcp/v1")).toBe(true);
 
-      const conn1 = await createConnection(db, userA, {
+      const conn1 = await createConnection(db, cryptoEnv, userA, {
         name: "Gmail MCP",
         endpointUrl: GOOGLE_MCP_URL,
         authMode: "oauth",
@@ -887,7 +887,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       expect(revokedUrls).toEqual(["https://oauth2.googleapis.com/revoke"]);
 
       // Reuse the same profile on a second same-issuer connection with independent scopes
-      const conn2 = await createConnection(db, userA, {
+      const conn2 = await createConnection(db, cryptoEnv, userA, {
         name: "Tasks MCP",
         endpointUrl: "https://tasksmcp.googleapis.com/mcp/v1",
         authMode: "oauth",
@@ -939,7 +939,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Protected",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -1045,7 +1045,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       }
 
       // Original grant remains completely intact
-      const after = await getConnection(db, userA, conn.id);
+      const after = await getConnection(db, cryptoEnv, userA, conn.id);
       expect(after?.status).toBe("connected");
       expect(after?.activeGrantId).toBe(originalGrantId);
     });
@@ -1096,7 +1096,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Auto -> OAuth",
         endpointUrl: MCP_URL,
         authMode: "auto",
@@ -1155,12 +1155,12 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         nowIso: NOW_ISO,
       });
       expect(ok.status).toBe("connected");
-      const promoted = await getConnection(db, userA, conn.id);
+      const promoted = await getConnection(db, cryptoEnv, userA, conn.id);
       expect(promoted?.authMode).toBe("oauth");
       expect(promoted?.scopes).toEqual(["tools:read", "tools:write"]);
 
-      await revokeConnectionGrant(db, userA, conn.id);
-      expect((await getConnection(db, userA, conn.id))?.status).toBe("authorization_required");
+      await revokeConnectionGrant(db, cryptoEnv, userA, conn.id);
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.status).toBe("authorization_required");
     });
   });
 
@@ -1183,7 +1183,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "API MCP",
         endpointUrl: MCP_URL,
         authMode: "token",
@@ -1207,7 +1207,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       });
       expect(badToken.status).toBe("authorization_required");
       expect(JSON.stringify(badToken)).not.toContain("bad-secret-9999");
-      expect((await getConnection(db, userA, conn.id))?.activeGrantId).toBeNull();
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.activeGrantId).toBeNull();
 
       // Valid custom header saves encrypted secret and populates catalog
       const saved = await configureStaticTokenConnection(db, cryptoEnv, userA, {
@@ -1238,27 +1238,27 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Public MCP",
         endpointUrl: MCP_URL,
         authMode: "auto",
       });
 
-      const denied = await configureNoneConnection(db, userA, {
+      const denied = await configureNoneConnection(db, cryptoEnv, userA, {
         connectionId: conn.id,
         outbound: { baseFetch: mockFetch },
       });
       expect(denied.status).toBe("authorization_required");
-      expect((await getConnection(db, userA, conn.id))?.authMode).toBe("auto");
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.authMode).toBe("auto");
 
       requireAuth = false;
-      const connected = await configureNoneConnection(db, userA, {
+      const connected = await configureNoneConnection(db, cryptoEnv, userA, {
         connectionId: conn.id,
         outbound: { baseFetch: mockFetch },
       });
       expect(connected.status).toBe("connected");
-      expect((await getConnection(db, userA, conn.id))?.authMode).toBe("none");
-      expect((await getConnection(db, userA, conn.id))?.status).toBe("connected");
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.authMode).toBe("none");
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.status).toBe("connected");
     });
   });
 
@@ -1281,7 +1281,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 404 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Rotate MCP",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -1346,7 +1346,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
     });
 
     it("persists rotated refresh_token even when another isolate marks authorization_required on the old grant first", async () => {
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Race With Status Update",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -1408,7 +1408,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
 
       await loserMarked;
       // Confirm Isolate B actually downgraded status and bumped updated_at on grt0
-      const mid = await getConnection(db, userA, conn.id);
+      const mid = await getConnection(db, cryptoEnv, userA, conn.id);
       expect(mid?.status).toBe("authorization_required");
       expect(mid?.activeGrantId).toBe(grt0);
 
@@ -1420,7 +1420,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         headers: { Authorization: "Bearer at-1-winner" },
       });
 
-      const finalConn = await getConnection(db, userA, conn.id);
+      const finalConn = await getConnection(db, cryptoEnv, userA, conn.id);
       expect(finalConn?.status).toBe("connected");
       expect(finalConn?.lastError).toBeNull();
       const finalSecret = await getConnectionSecrets(db, cryptoEnv, userA, conn.id);
@@ -1431,7 +1431,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
       });
 
       // Also verify markConnectionStatus does not abort completeConnectionOAuthCallback after state consumption
-      const callbackConn = await createConnection(db, userA, {
+      const callbackConn = await createConnection(db, cryptoEnv, userA, {
         name: "Callback Status Race",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -1462,7 +1462,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
           return Response.json({ client_id: "cb-cid", redirect_uris: [REDIRECT_URI] }, { status: 201 });
         }
         if (url.href === `${AS_ISSUER}/token`) {
-          await markConnectionStatus(db, userA, callbackConn.id, {
+          await markConnectionStatus(db, cryptoEnv, userA, callbackConn.id, {
             status: "authorization_required",
             lastError: "concurrent stale failure",
             expectedGrantId: seededCb!.activeGrantId,
@@ -1500,7 +1500,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         nowIso: NOW_ISO,
       });
       expect(cbDone.status).toBe("connected");
-      expect((await getConnection(db, userA, callbackConn.id))?.status).toBe("connected");
+      expect((await getConnection(db, cryptoEnv, userA, callbackConn.id))?.status).toBe("connected");
     });
 
     it("preserves prior refresh_token when omitted on refresh and marks authorization_required on failure", async () => {
@@ -1516,7 +1516,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Google Style",
         endpointUrl: MCP_URL,
         authMode: "oauth",
@@ -1548,7 +1548,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         nowMs: NOW_MS + 1000,
       });
       expect(failed).toMatchObject({ kind: "authorization_required", reason: "refresh_failed" });
-      expect((await getConnection(db, userA, conn.id))?.status).toBe("authorization_required");
+      expect((await getConnection(db, cryptoEnv, userA, conn.id))?.status).toBe("authorization_required");
     });
 
     it("sends safe RFC 7009 revocation and blocks private revocation endpoints", async () => {
@@ -1560,7 +1560,7 @@ describe("WKR-023 probe, OAuth lifecycle, static auth, refresh, and SSRF protect
         return new Response(null, { status: 200 });
       }) as unknown as typeof fetch;
 
-      const conn = await createConnection(db, userA, {
+      const conn = await createConnection(db, cryptoEnv, userA, {
         name: "Revokable MCP",
         endpointUrl: MCP_URL,
         authMode: "oauth",

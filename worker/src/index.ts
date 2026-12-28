@@ -55,6 +55,7 @@ import {
 } from "./integrations/routes";
 import { McpExecutionError } from "./integrations/dispatcher";
 import { UpstreamError } from "./utils/http";
+import { redactUrlsInMessage } from "./utils/outbound";
 import { errorResponse, failureStatus } from "./capture-errors";
 import { captureRoutes } from "./capture-routes";
 import { scheduled, queue } from "./lifecycle";
@@ -73,9 +74,8 @@ app.onError((error, c) => {
     upstreamStatus: error instanceof UpstreamError ? error.status : undefined,
     upstreamService: error instanceof UpstreamError ? error.service : undefined,
     upstreamReason: error instanceof UpstreamError ? error.reason : undefined,
-    message: error instanceof Error ? error.message : String(error),
+    message: redactUrlsInMessage(error instanceof Error ? error.message : String(error)),
     connectionId: error instanceof McpExecutionError ? error.connectionId : undefined,
-    toolName: error instanceof McpExecutionError ? error.toolName : undefined,
   });
   return c.json(response, status);
 });

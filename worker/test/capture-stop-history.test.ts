@@ -10,6 +10,7 @@ import {
 import { deleteConversation, getConversation, saveHistoryTurn } from "../src/history";
 import { renderHistoryDetailHtml, renderHistoryListHtml } from "../src/ui/historyView";
 import { McpExecutionError } from "../src/integrations/dispatcher";
+import { encryptIntegrationRowJson } from "../src/integrations/crypto";
 import { STOPPED_DISPLAY_SUMMARY, type CaptureResponse } from "../src/types/capture";
 import type { DynamicMcpDispatchResult, DynamicMcpExecutionSummary } from "../src/types/integrations";
 import type { Env } from "../src/types/env";
@@ -159,6 +160,7 @@ beforeEach(async () => {
     GEMINI_API_KEY: "key",
     GOOGLE_CLIENT_ID: "cid",
     GOOGLE_CLIENT_SECRET: "csecret",
+    INTEGRATION_ENCRYPTION_KEY: btoa(String.fromCharCode(...new Uint8Array(32).fill(11))),
   };
   vi.mocked(runCaptureAgent).mockReset();
   restoreTimingSafeEqual = installTimingSafeEqualShim();
@@ -734,26 +736,55 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
       summary: mcpSummary({ invocationId: "inv_read", toolName: "list_events", isReadOnly: true, summary: "Read 2 events" }),
       response: { items: [] },
     };
+    const encInv = async (
+      invocationId: string,
+      connectionName: string,
+      toolName: string,
+      resultJson: string | null = null,
+      errorCode: string | null = null,
+      errorMessage: string | null = null,
+    ) =>
+      encryptIntegrationRowJson(
+        env,
+        {
+          v: 1,
+          connectionName,
+          toolName,
+          argumentsJson: "{}",
+          elicitationJson: null,
+          resultJson,
+          errorCode,
+          errorMessage,
+        },
+        { table: "mcp_execution_invocations_v2", userId: "alice", invocationId },
+      );
+    const [eDone, eRead, eFail, eClaimed, ePending] = await Promise.all([
+      encInv("inv_done", "Todoist", "create_task", JSON.stringify(completedWrite)),
+      encInv("inv_read", "Todoist", "list_events", JSON.stringify(completedRead)),
+      encInv("inv_fail", "Slack", "post_msg", null, "request_rejected", "Bad channel"),
+      encInv("inv_claimed", "Notion", "append_page"),
+      encInv("inv_pending", "Gmail", "send_email"),
+    ]);
     await db
       .prepare(
-        `INSERT INTO mcp_execution_invocations(
-           invocation_id,user_id,client_capture_id,step_key,connection_id,connection_name,
-           grant_id,catalog_revision,tool_name,material_hash,arguments_json,is_read_only,
-           local_approved,approval_id,elicitation_json,status,result_json,error_code,error_message,
+        `INSERT INTO mcp_execution_invocations_v2(
+           invocation_id,user_id,client_capture_id,step_key,connection_id,
+           grant_id,catalog_revision,tool_id,material_hash,is_read_only,
+           local_approved,approval_id,status,key_version,payload_ciphertext,
            created_at,updated_at
          ) VALUES
-           ('inv_done','alice',?,'mcp1','conn_1','Todoist',NULL,1,'create_task','h1','{}',0,0,NULL,NULL,'completed',?,NULL,NULL,?,?),
-           ('inv_read','alice',?,'mcp2','conn_1','Todoist',NULL,1,'list_events','h2','{}',1,0,NULL,NULL,'completed',?,NULL,NULL,?,?),
-           ('inv_fail','alice',?,'mcp3','conn_2','Slack',NULL,1,'post_msg','h3','{}',0,0,NULL,NULL,'failed',NULL,'request_rejected','Bad channel',?,?),
-           ('inv_claimed','alice',?,'mcp4','conn_3','Notion',NULL,1,'append_page','h4','{}',0,0,NULL,NULL,'claimed',NULL,NULL,NULL,?,?),
-           ('inv_pending','alice',?,'mcp5','conn_4','Gmail',NULL,1,'send_email','h5','{}',0,0,'appr_1',NULL,'pending_approval',NULL,NULL,NULL,?,?)`,
+           ('inv_done','alice',?,'mcp1','conn_1',NULL,1,'tol_1','h1',0,0,NULL,'completed',?,?,?,?),
+           ('inv_read','alice',?,'mcp2','conn_1',NULL,1,'tol_2','h2',1,0,NULL,'completed',?,?,?,?),
+           ('inv_fail','alice',?,'mcp3','conn_2',NULL,1,'tol_3','h3',0,0,NULL,'failed',?,?,?,?),
+           ('inv_claimed','alice',?,'mcp4','conn_3',NULL,1,'tol_4','h4',0,0,NULL,'claimed',?,?,?,?),
+           ('inv_pending','alice',?,'mcp5','conn_4',NULL,1,'tol_5','h5',0,0,'appr_1','pending_approval',?,?,?,?)`,
       )
       .bind(
-        id1, JSON.stringify(completedWrite), nowIso, nowIso,
-        id1, JSON.stringify(completedRead), nowIso, nowIso,
-        id1, nowIso, nowIso,
-        id1, nowIso, nowIso,
-        id1, nowIso, nowIso,
+        id1, eDone.keyVersion, eDone.ciphertext, nowIso, nowIso,
+        id1, eRead.keyVersion, eRead.ciphertext, nowIso, nowIso,
+        id1, eFail.keyVersion, eFail.ciphertext, nowIso, nowIso,
+        id1, eClaimed.keyVersion, eClaimed.ciphertext, nowIso, nowIso,
+        id1, ePending.keyVersion, ePending.ciphertext, nowIso, nowIso,
       )
       .run();
 
@@ -795,7 +826,7 @@ describe("WKR-072 stopped turn persistence, recovery, context exclusion, and web
 
     // Pending approval was cancelled; claimed row was NOT silently re-run
     const pendingRow = await db
-      .prepare("SELECT status FROM mcp_execution_invocations WHERE invocation_id = 'inv_pending'")
+      .prepare("SELECT status FROM mcp_execution_invocations_v2 WHERE invocation_id = 'inv_pending'")
       .first<{ status: string }>();
     expect(pendingRow?.status).toBe("cancelled");
 

@@ -277,7 +277,7 @@ export async function runCaptureAgent(
       throw new CaptureStoppedError();
     }
   };
-  const enabledTools = await listEnabledCatalogToolsForUser(env.DB, userId);
+  const enabledTools = await listEnabledCatalogToolsForUser(env.DB, env, userId);
   const dynamicCatalog = await buildDynamicToolCatalog(
     enabledTools,
     input.mcpDispatchOptions?.maxCatalogTools,
@@ -875,6 +875,7 @@ export async function runCaptureAgent(
         if (!dynamicBinding) {
           const replayed = await replayExistingMcpInvocation(
             env.DB,
+            env,
             userId,
             fallbackCaptureId,
             stepKey,
@@ -956,7 +957,21 @@ export async function runCaptureAgent(
     if (stoppedNow) {
       if (error instanceof McpApprovalRequired) {
         if (input.clientCaptureId) {
-          await invalidatePendingApprovalsForCapture(env.DB, userId, input.clientCaptureId).catch(() => {});
+          await invalidatePendingApprovalsForCapture(env.DB, env, userId, input.clientCaptureId).catch(
+            (invalidationError) => {
+              const errorCode =
+                invalidationError &&
+                typeof invalidationError === "object" &&
+                "code" in invalidationError &&
+                typeof (invalidationError as { code?: unknown }).code === "string"
+                  ? (invalidationError as { code: string }).code
+                  : undefined;
+              console.warn("[agent] Failed to invalidate pending approvals", {
+                errorName: invalidationError instanceof Error ? invalidationError.name : typeof invalidationError,
+                ...(errorCode ? { errorCode } : {}),
+              });
+            },
+          );
         }
         return stoppedResult();
       }

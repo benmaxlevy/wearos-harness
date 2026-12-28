@@ -32,8 +32,8 @@ export async function handleOAuthProfilesList(c: Context<App>): Promise<Response
   if (auth.response) return auth.response;
 
   const [profiles, connections] = await Promise.all([
-    listOAuthProfiles(auth.db, auth.session.user_id),
-    listConnections(auth.db, auth.session.user_id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
+    listConnections(auth.db, c.env, auth.session.user_id),
   ]);
   const usageCounts: Record<string, number> = {};
   for (const conn of connections) {
@@ -130,8 +130,8 @@ export async function handleOAuthProfileEditForm(c: Context<App>): Promise<Respo
 
   const profileId = c.req.param("profileId")?.trim() ?? "";
   const [profile, connections] = await Promise.all([
-    getOAuthProfile(auth.db, auth.session.user_id, profileId),
-    listConnections(auth.db, auth.session.user_id),
+    getOAuthProfile(auth.db, c.env, auth.session.user_id, profileId),
+    listConnections(auth.db, c.env, auth.session.user_id),
   ]);
   if (!profile) return renderErrorHtml(c, 404, "OAuth profile not found.", auth.nav);
 
@@ -162,8 +162,8 @@ export async function handleOAuthProfileEditSubmit(c: Context<App>): Promise<Res
 
   const profileId = c.req.param("profileId")?.trim() ?? "";
   const [profile, connections] = await Promise.all([
-    getOAuthProfile(auth.db, auth.session.user_id, profileId),
-    listConnections(auth.db, auth.session.user_id),
+    getOAuthProfile(auth.db, c.env, auth.session.user_id, profileId),
+    listConnections(auth.db, c.env, auth.session.user_id),
   ]);
   if (!profile) return renderErrorHtml(c, 404, "OAuth profile not found.", auth.nav);
 
@@ -213,7 +213,7 @@ export async function handleOAuthProfileDelete(c: Context<App>): Promise<Respons
   if (parsed.response) return parsed.response;
 
   const profileId = c.req.param("profileId")?.trim() ?? "";
-  const deleted = await deleteOAuthProfile(auth.db, auth.session.user_id, profileId);
+  const deleted = await deleteOAuthProfile(auth.db, c.env, auth.session.user_id, profileId);
   if (!deleted) return renderErrorHtml(c, 404, "OAuth profile not found.", auth.nav);
 
   return c.redirect("/setup/integrations/profiles?status=deleted", 303);

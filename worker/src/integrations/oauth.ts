@@ -48,6 +48,7 @@ import { randomToken } from "../utils/base64";
 import {
   OutboundPolicyError,
   createSafeOutboundFetch,
+  redactUrlsInMessage,
   validateOutboundHeaders,
   validateOutboundUrl,
   validateOutboundUrlSync,
@@ -183,16 +184,313 @@ export function createInstrumentedSafeFetch(
   };
 }
 
+const AUTH_HEADER_NAME_PATTERN = /authorization|key|token|secret|cookie/i;
+const AUTH_SCHEME_PREFIX_PATTERN = /^(?:Bearer|Basic|DPoP|Token)\s+(.+)$/i;
+
+export function extractAuthHeaderSecrets(headers?: Record<string, string>): string[] {
+  if (!headers) return [];
+  const secrets: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (!value) continue;
+    if (!AUTH_HEADER_NAME_PATTERN.test(name)) continue;
+    secrets.push(value);
+    const match = AUTH_SCHEME_PREFIX_PATTERN.exec(value.trim());
+    if (match?.[1]) {
+      const credential = match[1].trim();
+      if (credential) secrets.push(credential);
+    }
+  }
+  return secrets;
+}
+
+const GENERIC_URL_TOKENS = new Set([
+  "mcp",
+  "api",
+  "oauth",
+  "server",
+  "status",
+  "error",
+  "token",
+  "tools",
+  "tasks",
+  "health",
+  "public",
+  "stream",
+  "connect",
+  "endpoint",
+  "remote",
+  "service",
+  "gateway",
+  "proxy",
+  "client",
+  "default",
+  "index",
+  "query",
+  "search",
+  "fetch",
+  "list",
+  "call",
+  "auth",
+  "login",
+  "callback",
+  "setup",
+  "admin",
+  "prod",
+  "production",
+  "stage",
+  "staging",
+  "beta",
+  "alpha",
+  "data",
+  "json",
+  "text",
+  "html",
+  "yaml",
+  "http",
+  "https",
+  "true",
+  "false",
+  "null",
+  "none",
+  "test",
+  "user",
+  "users",
+  "time",
+  "info",
+  "warn",
+  "fail",
+  "failed",
+  "note",
+  "pass",
+  "mode",
+  "type",
+  "host",
+  "port",
+  "format",
+  "debug",
+  "auto",
+  "read",
+  "write",
+  "open",
+  "full",
+  "live",
+  "main",
+  "root",
+  "home",
+  "ping",
+  "sync",
+  "init",
+  "next",
+  "prev",
+  "page",
+  "size",
+  "sort",
+  "lang",
+  "name",
+  "code",
+  "role",
+  "view",
+  "edit",
+  "save",
+  "send",
+  "load",
+  "help",
+  "docs",
+  "spec",
+  "rest",
+  "grpc",
+  "jsonrpc",
+  "ok",
+]);
+
+function isGenericOrTrivialToken(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  if (lower.length < 4) return true;
+  if (GENERIC_URL_TOKENS.has(lower)) return true;
+  if (/^\d{1,4}$/.test(lower)) return true;
+  return false;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildSecretPattern(secret: string): RegExp {
+  const isShortAlnum = secret.length < 8 && /^[a-z0-9]+$/i.test(secret);
+  const caseInsensitive =
+    /%[0-9a-f]{2}/i.test(secret) ||
+    (secret.length >= 8 && /^[0-9a-f]+$/i.test(secret));
+  const escaped = escapeRegExp(secret).replace(/\//g, "(?:\\\\\\/|\\/)");
+  const pattern = isShortAlnum ? `\\b${escaped}\\b` : escaped;
+  return new RegExp(pattern, caseInsensitive ? "gi" : "g");
+}
+
+function safeDecodeUriComponent(value: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(value);
+    return decoded !== value ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripUrlQueryAndHash(rawUrl: string | URL): URL {
+  const copy = rawUrl instanceof URL ? new URL(rawUrl.href) : new URL(rawUrl);
+  copy.search = "";
+  copy.hash = "";
+  return copy;
+}
+
+/**
+ * Expands an endpoint URL into sensitive substrings (full URL, encoded forms,
+ * trailing-slash variant, userinfo, pathname, non-generic path segments, and
+ * query parameter strings/values) so error messages never leak endpoint secrets.
+ */
+export function collectUrlSecrets(rawUrl: string | undefined): string[] {
+  if (!rawUrl) return [];
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return [];
+  const secrets = new Set<string>();
+
+  // Compute encoded variants from the decoded value to avoid double-encoding (%252f).
+  const addUrlOrSlice = (raw: string | undefined) => {
+    if (!raw || raw.length < 4) return;
+    secrets.add(raw);
+    const decoded = safeDecodeUriComponent(raw);
+    if (decoded && decoded.length >= 4) secrets.add(decoded);
+    const base = decoded ?? raw;
+    try {
+      const encoded = encodeURIComponent(base);
+      if (encoded.length >= 4) {
+        secrets.add(encoded);
+        if (encoded.includes("%20")) {
+          secrets.add(encoded.replace(/%20/g, "+"));
+        }
+      }
+    } catch {
+      // Ignore encode errors on malformed surrogates.
+    }
+    if (raw.includes("%20")) {
+      secrets.add(raw.replace(/%20/g, "+"));
+    }
+  };
+
+  const addComponent = (raw: string | undefined, isFormValue = false) => {
+    if (!raw || raw.length < 4) return;
+    const candidate = isFormValue ? raw.replace(/\+/g, " ") : raw;
+    const decoded = safeDecodeUriComponent(candidate) ?? candidate;
+    secrets.add(raw);
+    if (decoded.length >= 4) secrets.add(decoded);
+    try {
+      const encoded = encodeURIComponent(decoded);
+      if (encoded.length >= 4) {
+        secrets.add(encoded);
+        if (encoded.includes("%20")) {
+          secrets.add(encoded.replace(/%20/g, "+"));
+        }
+      }
+    } catch {
+      // Ignore encode errors on malformed surrogates.
+    }
+    if (raw.includes("%20")) {
+      secrets.add(raw.replace(/%20/g, "+"));
+    }
+    if (isFormValue && raw.includes("+")) {
+      secrets.add(raw.replace(/\+/g, "%20"));
+    }
+  };
+
+  addUrlOrSlice(trimmed);
+  const noSlash = trimmed.replace(/\/+$/, "");
+  if (noSlash !== trimmed) addUrlOrSlice(noSlash);
+
+  try {
+    const parsed = new URL(trimmed);
+    addUrlOrSlice(parsed.href);
+    const parsedNoSlash = parsed.href.replace(/\/+$/, "");
+    if (parsedNoSlash !== parsed.href) addUrlOrSlice(parsedNoSlash);
+
+    if (parsed.username) {
+      addComponent(parsed.username);
+      addComponent(`${parsed.username}@`);
+    }
+    if (parsed.password) {
+      addComponent(parsed.password);
+    }
+    if (parsed.username || parsed.password) {
+      addComponent(`${parsed.username}:${parsed.password}@`);
+    }
+
+    if (parsed.pathname && parsed.pathname.length > 1) {
+      addUrlOrSlice(parsed.pathname);
+      const pathNoSlash = parsed.pathname.replace(/\/+$/, "");
+      if (pathNoSlash.length > 1) addUrlOrSlice(pathNoSlash);
+      for (const rawSeg of parsed.pathname.split("/")) {
+        const seg = rawSeg.trim();
+        if (!seg) continue;
+        const decodedSeg = safeDecodeUriComponent(seg) ?? seg;
+        if (decodedSeg.length >= 4 && !isGenericOrTrivialToken(decodedSeg)) {
+          addComponent(seg);
+          addComponent(`/${seg}`);
+        }
+      }
+    }
+
+    if (parsed.search && parsed.search.length > 1) {
+      addUrlOrSlice(parsed.search);
+      addUrlOrSlice(parsed.search.slice(1));
+      for (const pair of parsed.search.slice(1).split("&")) {
+        const eqIdx = pair.indexOf("=");
+        if (eqIdx >= 0) {
+          const rawVal = pair.slice(eqIdx + 1);
+          addUrlOrSlice(pair);
+          const candidateVal = rawVal.replace(/\+/g, " ");
+          const decodedVal = safeDecodeUriComponent(candidateVal) ?? candidateVal;
+          if (decodedVal.length >= 4 && !isGenericOrTrivialToken(decodedVal)) {
+            addComponent(rawVal, true);
+          }
+        }
+      }
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (k && v.length >= 4) {
+          addUrlOrSlice(`${k}=${v}`);
+        }
+        if (v.length >= 4 && !isGenericOrTrivialToken(v)) {
+          addComponent(v, true);
+        }
+      }
+    }
+
+    if (parsed.hash && parsed.hash.length > 1) {
+      addUrlOrSlice(parsed.hash);
+      addUrlOrSlice(parsed.hash.slice(1));
+    }
+  } catch {
+    const userinfoMatch = /\/\/([^/\s?#]+)@/.exec(trimmed);
+    if (userinfoMatch?.[1]) {
+      addComponent(userinfoMatch[1]);
+      addComponent(`${userinfoMatch[1]}@`);
+    }
+  }
+
+  return Array.from(secrets);
+}
+
 export function sanitizeSecretMessage(
   raw: string,
   secrets: Array<string | undefined>,
   fallback = "Authentication request failed",
 ): string {
   let msg = raw.replace(/[\r\n\0]+/g, " ").trim();
-  for (const secret of secrets) {
-    if (secret && secret.length >= 4 && msg.includes(secret)) {
-      msg = msg.split(secret).join("[redacted]");
-    }
+  msg = redactUrlsInMessage(msg);
+
+  const uniqueSecrets = Array.from(
+    new Set(
+      secrets.filter((secret): secret is string => typeof secret === "string" && secret.length >= 4),
+    ),
+  ).sort((a, b) => b.length - a.length);
+  for (const secret of uniqueSecrets) {
+    msg = msg.replace(buildSecretPattern(secret), "[redacted]");
   }
   return (msg || fallback).slice(0, 300);
 }
@@ -503,8 +801,9 @@ export async function discoverOAuthInfoSafe(input: {
   let discoveredFromServer = false;
 
   try {
+    // Strip query/hash so SDK well-known discovery never forwards endpoint query secrets.
     resourceMetadata = await discoverOAuthProtectedResourceMetadata(
-      serverUrl,
+      stripUrlQueryAndHash(serverUrl),
       resourceMetadataUrl ? { resourceMetadataUrl } : undefined,
       safe.fetch,
     );
@@ -614,6 +913,7 @@ export async function discoverOAuthInfoSafe(input: {
 
 export async function discoverAndSaveCatalog(input: {
   db: D1Database;
+  env: IntegrationCryptoEnv;
   userId: string;
   connectionId: string;
   endpointUrl: string;
@@ -655,7 +955,7 @@ export async function discoverAndSaveCatalog(input: {
       safeFetch: safe.fetch,
     });
     const tools = await session.listTools(input.maxToolPages ?? DEFAULT_MAX_TOOL_PAGES);
-    const catalog = await saveConnectionCatalog(input.db, input.userId, input.connectionId, {
+    const catalog = await saveConnectionCatalog(input.db, input.env, input.userId, input.connectionId, {
       tools,
       protocolVersion: session.protocolVersion ?? null,
       fetchedAt: input.nowIso,
@@ -672,11 +972,15 @@ export async function discoverAndSaveCatalog(input: {
   } catch (error) {
     const challenge = safe.getLastAuthChallenge();
     const policyError = safe.getLastPolicyError();
+    const secretsToScrub = [
+      ...collectUrlSecrets(input.endpointUrl),
+      ...extractAuthHeaderSecrets(input.headers),
+    ];
     if (policyError) {
       return {
         ok: false,
         code: policyError.code,
-        message: policyError.message,
+        message: sanitizeSecretMessage(policyError.message, secretsToScrub, "Outbound request blocked"),
         requiredScopes: [],
       };
     }
@@ -693,7 +997,7 @@ export async function discoverAndSaveCatalog(input: {
       return {
         ok: false,
         code: error.code,
-        message: error.message,
+        message: sanitizeSecretMessage(error.message, secretsToScrub, "Failed to discover tools"),
         status: error.status ?? challenge?.status,
         requiredScopes: splitScopes(challenge?.scope),
       };
@@ -701,7 +1005,11 @@ export async function discoverAndSaveCatalog(input: {
     return {
       ok: false,
       code: "upstream_error",
-      message: error instanceof Error ? error.message : "Failed to discover tools",
+      message: sanitizeSecretMessage(
+        error instanceof Error ? error.message : "Failed to discover tools",
+        secretsToScrub,
+        "Failed to discover tools",
+      ),
       status: challenge?.status,
       requiredScopes: splitScopes(challenge?.scope),
     };
@@ -717,7 +1025,7 @@ export async function startConnectionOAuth(
   sessionId: string,
   input: McpOAuthStartInput,
 ): Promise<McpOAuthStartResult> {
-  const connection = await getConnection(db, userId, input.connectionId);
+  const connection = await getConnection(db, env, userId, input.connectionId);
   if (!connection) {
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }
@@ -768,7 +1076,7 @@ export async function startConnectionOAuth(
         : "discovery_failed",
       message: sanitizeSecretMessage(
         error instanceof Error ? error.message : "OAuth discovery failed",
-        [input.manualCredentials?.clientSecret],
+        [input.manualCredentials?.clientSecret, ...collectUrlSecrets(connection.endpointUrl)],
       ),
       connectionId: connection.id,
     };
@@ -826,7 +1134,7 @@ export async function startConnectionOAuth(
           code: error instanceof IntegrationRegistryError ? error.code : "profile_error",
           message: sanitizeSecretMessage(
             error instanceof Error ? error.message : "Failed to save OAuth profile",
-            [clientSecret],
+            [clientSecret, ...collectUrlSecrets(connection.endpointUrl)],
           ),
           connectionId: connection.id,
         };
@@ -920,8 +1228,9 @@ export async function startConnectionOAuth(
   });
 
   try {
+    // Strip query/hash so SDK auth/discovery never leaks endpoint query secrets.
     const result = await auth(provider, {
-      serverUrl: connection.endpointUrl,
+      serverUrl: stripUrlQueryAndHash(connection.endpointUrl).href,
       scope: scopeString || undefined,
       forceReauthorization: input.forceReauthorization ?? true,
       fetchFn: safe.fetch,
@@ -947,7 +1256,7 @@ export async function startConnectionOAuth(
           : "oauth_start_failed",
       message: sanitizeSecretMessage(
         activeError instanceof Error ? activeError.message : "Failed to start OAuth flow",
-        [staticClientInformation?.client_secret],
+        [staticClientInformation?.client_secret, ...collectUrlSecrets(connection.endpointUrl)],
       ),
       connectionId: connection.id,
     };
@@ -1041,15 +1350,21 @@ export async function completeConnectionOAuthCallback(
           nowIso,
         }).catch(() => null)
       : null;
+    const connectionId = consumed?.connectionId ?? input.connectionId;
+    const endpointSecrets = connectionId
+      ? await getConnection(db, env, userId, connectionId)
+          .then((conn) => collectUrlSecrets(conn?.endpointUrl))
+          .catch(() => [])
+      : [];
     return {
       status: "error",
       code: "oauth_denied",
       message: sanitizeSecretMessage(
         input.errorDescription || `Authorization denied (${input.error})`,
-        [],
+        endpointSecrets,
         "Authorization was cancelled or denied",
       ),
-      connectionId: consumed?.connectionId ?? input.connectionId,
+      connectionId,
     };
   }
 
@@ -1077,7 +1392,7 @@ export async function completeConnectionOAuthCallback(
     };
   }
 
-  const connection = await getConnection(db, userId, tx.connectionId);
+  const connection = await getConnection(db, env, userId, tx.connectionId);
   if (!connection) {
     return {
       status: "error",
@@ -1146,7 +1461,10 @@ export async function completeConnectionOAuthCallback(
       code: error instanceof OutboundPolicyError || error instanceof IntegrationRegistryError
         ? error.code
         : "invalid_endpoint",
-      message: error instanceof Error ? error.message : "OAuth metadata endpoint blocked by policy",
+      message: sanitizeSecretMessage(
+        error instanceof Error ? error.message : "OAuth metadata endpoint blocked by policy",
+        collectUrlSecrets(connection.endpointUrl),
+      ),
       connectionId: connection.id,
     };
   }
@@ -1227,7 +1545,11 @@ export async function completeConnectionOAuthCallback(
             : "token_exchange_failed",
       message: sanitizeSecretMessage(
         activeError instanceof Error ? activeError.message : "OAuth token exchange failed",
-        [clientInformation.client_secret],
+        [
+          clientInformation.client_secret,
+          ...collectUrlSecrets(connection.endpointUrl),
+          ...collectUrlSecrets(txMeta.tokenEndpoint),
+        ],
       ),
       connectionId: connection.id,
     };
@@ -1291,7 +1613,12 @@ export async function completeConnectionOAuthCallback(
       code: error instanceof IntegrationRegistryError ? error.code : "secret_save_failed",
       message: sanitizeSecretMessage(
         error instanceof Error ? error.message : "Failed to persist OAuth credentials",
-        [clientInformation.client_secret, exchanged.access_token, exchanged.refresh_token],
+        [
+          clientInformation.client_secret,
+          exchanged.access_token,
+          exchanged.refresh_token,
+          ...collectUrlSecrets(connection.endpointUrl),
+        ],
       ),
       connectionId: connection.id,
     };
@@ -1310,6 +1637,7 @@ export async function completeConnectionOAuthCallback(
   const tokenType = exchanged.token_type || "Bearer";
   const discovery = await discoverAndSaveCatalog({
     db,
+    env,
     userId,
     connectionId: connection.id,
     endpointUrl: savedConnection.endpointUrl,
@@ -1322,7 +1650,7 @@ export async function completeConnectionOAuthCallback(
   });
 
   if (discovery.ok) {
-    const refreshedConn = (await getConnection(db, userId, connection.id)) ?? savedConnection;
+    const refreshedConn = (await getConnection(db, env, userId, connection.id)) ?? savedConnection;
     return {
       status: "connected",
       connection: refreshedConn,
@@ -1337,11 +1665,16 @@ export async function completeConnectionOAuthCallback(
   if (discovery.code === "authorization_required" || discovery.status === 401 || discovery.status === 403) {
     const msg = sanitizeSecretMessage(
       discovery.message,
-      [exchanged.access_token, exchanged.refresh_token, clientInformation.client_secret],
+      [
+        exchanged.access_token,
+        exchanged.refresh_token,
+        clientInformation.client_secret,
+        ...collectUrlSecrets(savedConnection.endpointUrl),
+      ],
       "Additional authorization or scopes are required to access tools",
     );
     const updated =
-      (await markConnectionStatus(db, userId, connection.id, {
+      (await markConnectionStatus(db, env, userId, connection.id, {
         status: "authorization_required",
         lastError: msg,
         expectedGrantId: grantId,
@@ -1360,11 +1693,16 @@ export async function completeConnectionOAuthCallback(
 
   const msg = sanitizeSecretMessage(
     discovery.message,
-    [exchanged.access_token, exchanged.refresh_token, clientInformation.client_secret],
+    [
+      exchanged.access_token,
+      exchanged.refresh_token,
+      clientInformation.client_secret,
+      ...collectUrlSecrets(savedConnection.endpointUrl),
+    ],
     "Authorized, but tool catalog discovery failed",
   );
   const updated =
-    (await markConnectionStatus(db, userId, connection.id, {
+    (await markConnectionStatus(db, env, userId, connection.id, {
       status: "unavailable",
       lastError: msg,
       expectedGrantId: grantId,
@@ -1441,7 +1779,7 @@ async function executeRefreshToken(
   const nowIso = options?.nowIso ? new Date(options.nowIso).toISOString() : new Date(nowMs).toISOString();
   const leewayMs = options?.leewayMs ?? DEFAULT_REFRESH_LEEWAY_MS;
 
-  const connection = await getConnection(db, userId, connectionId);
+  const connection = await getConnection(db, env, userId, connectionId);
   if (!connection) {
     return { kind: "error", code: "connection_not_found", message: "Connection not found" };
   }
@@ -1482,7 +1820,7 @@ async function executeRefreshToken(
 
   if (!payload.issuer || !payload.refreshToken) {
     const msg = "Connection requires re-authorization (missing refresh token)";
-    await markConnectionStatus(db, userId, connectionId, {
+    await markConnectionStatus(db, env, userId, connectionId, {
       status: "authorization_required",
       lastError: msg,
       expectedGrantId: initialGrantId,
@@ -1501,7 +1839,7 @@ async function executeRefreshToken(
     const profile = await getOAuthProfileCredentials(db, env, userId, connection.oauthProfileId);
     if (!profile) {
       const msg = "OAuth profile is missing; reconnect required";
-      await markConnectionStatus(db, userId, connectionId, {
+      await markConnectionStatus(db, env, userId, connectionId, {
         status: "authorization_required",
         lastError: msg,
         expectedGrantId: initialGrantId,
@@ -1516,7 +1854,7 @@ async function executeRefreshToken(
     }
     if (profile.issuer !== payload.issuer) {
       const msg = "OAuth profile issuer does not match the active grant";
-      await markConnectionStatus(db, userId, connectionId, {
+      await markConnectionStatus(db, env, userId, connectionId, {
         status: "authorization_required",
         lastError: msg,
         expectedGrantId: initialGrantId,
@@ -1549,7 +1887,7 @@ async function executeRefreshToken(
 
   if (!clientInformation) {
     const msg = "Missing OAuth client credentials for token refresh";
-    await markConnectionStatus(db, userId, connectionId, {
+    await markConnectionStatus(db, env, userId, connectionId, {
       status: "authorization_required",
       lastError: msg,
       expectedGrantId: initialGrantId,
@@ -1601,17 +1939,25 @@ async function executeRefreshToken(
     } catch (error) {
       const policyError = safe.getLastPolicyError();
       if (policyError) {
-        return { kind: "error", code: policyError.code, message: policyError.message };
+        return {
+          kind: "error",
+          code: policyError.code,
+          message: sanitizeSecretMessage(policyError.message, collectUrlSecrets(connection.endpointUrl)),
+        };
       }
       if (error instanceof OutboundPolicyError) {
-        return { kind: "error", code: error.code, message: error.message };
+        return {
+          kind: "error",
+          code: error.code,
+          message: sanitizeSecretMessage(error.message, collectUrlSecrets(connection.endpointUrl)),
+        };
       }
     }
   }
 
   if (!tokenEndpoint) {
     const msg = "Token endpoint unavailable; reconnect required";
-    await markConnectionStatus(db, userId, connectionId, {
+    await markConnectionStatus(db, env, userId, connectionId, {
       status: "authorization_required",
       lastError: msg,
       expectedGrantId: initialGrantId,
@@ -1633,7 +1979,10 @@ async function executeRefreshToken(
     return {
       kind: "error",
       code: error instanceof OutboundPolicyError ? error.code : "invalid_endpoint",
-      message: error instanceof Error ? error.message : "Token endpoint blocked by outbound policy",
+      message: sanitizeSecretMessage(
+        error instanceof Error ? error.message : "Token endpoint blocked by outbound policy",
+        collectUrlSecrets(connection.endpointUrl),
+      ),
     };
   }
 
@@ -1657,12 +2006,21 @@ async function executeRefreshToken(
       fetchFn: safe.fetch,
     });
   } catch (error) {
+    const endpointSecrets = collectUrlSecrets(connection.endpointUrl);
     const policyError = safe.getLastPolicyError();
     if (policyError) {
-      return { kind: "error", code: policyError.code, message: policyError.message };
+      return {
+        kind: "error",
+        code: policyError.code,
+        message: sanitizeSecretMessage(policyError.message, endpointSecrets),
+      };
     }
     if (error instanceof OutboundPolicyError) {
-      return { kind: "error", code: error.code, message: error.message };
+      return {
+        kind: "error",
+        code: error.code,
+        message: sanitizeSecretMessage(error.message, endpointSecrets),
+      };
     }
     const newer = await resolveLatestActiveOAuthHeaders(
       db,
@@ -1677,10 +2035,10 @@ async function executeRefreshToken(
 
     const msg = sanitizeSecretMessage(
       error instanceof Error ? error.message : "Token refresh failed",
-      [payload.accessToken, payload.refreshToken, clientInformation.client_secret],
+      [payload.accessToken, payload.refreshToken, clientInformation.client_secret, ...endpointSecrets],
       "Token refresh failed; reconnect required",
     );
-    await markConnectionStatus(db, userId, connectionId, {
+    await markConnectionStatus(db, env, userId, connectionId, {
       status: "authorization_required",
       lastError: msg,
       expectedGrantId: initialGrantId,
@@ -1768,7 +2126,12 @@ async function executeRefreshToken(
       code: error instanceof IntegrationRegistryError ? error.code : "secret_save_failed",
       message: sanitizeSecretMessage(
         error instanceof Error ? error.message : "Failed to persist refreshed token",
-        [refreshedTokens.access_token, nextRefreshToken, clientInformation.client_secret],
+        [
+          refreshedTokens.access_token,
+          nextRefreshToken,
+          clientInformation.client_secret,
+          ...collectUrlSecrets(connection.endpointUrl),
+        ],
       ),
     };
   }
@@ -1803,7 +2166,7 @@ export async function getValidConnectionAuthHeaders(
   connectionId: string,
   options?: McpRefreshTokenOptions,
 ): Promise<McpConnectionAuthHeadersResult> {
-  const connection = await getConnection(db, userId, connectionId);
+  const connection = await getConnection(db, env, userId, connectionId);
   if (!connection) {
     return { kind: "error", code: "connection_not_found", message: "Connection not found" };
   }
@@ -1864,7 +2227,7 @@ export async function revokeConnectionOAuthToken(
   connectionId: string,
   options?: { outbound?: OutboundPolicyOptions; timeoutMs?: number; maxMetadataBytes?: number },
 ): Promise<McpRevokeTokenResult> {
-  const connection = await getConnection(db, userId, connectionId);
+  const connection = await getConnection(db, env, userId, connectionId);
   const secret = await getConnectionSecrets(db, env, userId, connectionId);
   if (!connection || !secret || secret.payload.kind !== "oauth") {
     return { attempted: false, revoked: false };
@@ -1883,7 +2246,10 @@ export async function revokeConnectionOAuthToken(
     return {
       attempted: false,
       revoked: false,
-      error: error instanceof Error ? error.message : "Revocation endpoint blocked by policy",
+      error: sanitizeSecretMessage(
+        error instanceof Error ? error.message : "Revocation endpoint blocked by policy",
+        [...collectUrlSecrets(connection.endpointUrl), ...collectUrlSecrets(revocationUrl)],
+      ),
     };
   }
 
@@ -1949,7 +2315,12 @@ export async function revokeConnectionOAuthToken(
       revoked: false,
       error: sanitizeSecretMessage(
         error instanceof Error ? error.message : "Revocation request failed",
-        [tokenToRevoke, clientInformation?.client_secret],
+        [
+          tokenToRevoke,
+          clientInformation?.client_secret,
+          ...collectUrlSecrets(connection.endpointUrl),
+          ...collectUrlSecrets(revocationUrl),
+        ],
       ),
     };
   }

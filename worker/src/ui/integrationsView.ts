@@ -349,16 +349,24 @@ export function renderAddServerHtml(input: {
   nav: PageNavContext;
   csrfToken: string;
   draft?: IntegrationFormDraft;
+  savedEndpointHost?: string;
   notice?: IntegrationNotice;
 }): string {
   const draft = input.draft ?? {};
   const selectedAuth: McpAuthMode = draft.authMode ?? "auto";
   const isRetry = Boolean(draft.connectionId);
+  const hasSavedEndpoint = isRetry && Boolean(input.savedEndpointHost);
   const openAdvanced = Boolean(draft.issuer || draft.authorizationUrl || draft.tokenUrl || draft.scopes);
 
   const connectionIdField = draft.connectionId
     ? `<input type="hidden" name="connection_id" value="${escapeHtml(draft.connectionId)}" />`
     : "";
+  const endpointPlaceholder = hasSavedEndpoint
+    ? `Leave blank to keep saved endpoint (${input.savedEndpointHost})`
+    : "https://mcp.example.com/mcp";
+  const endpointHintHtml = hasSavedEndpoint
+    ? `<span class="field-hint">Saved endpoint (<span class="mono">${escapeHtml(input.savedEndpointHost!)}</span>). Enter a new full URL only to replace it.</span>`
+    : `<span class="field-hint">Remote HTTPS Streamable HTTP only. Stdio and legacy HTTP+SSE endpoints are rejected.</span>`;
 
   return renderPageShell({
     title: `${isRetry ? "Retry server setup" : "Add server"} · Integrations · Wear OS Capture`,
@@ -385,9 +393,9 @@ export function renderAddServerHtml(input: {
             <span class="field-hint">Shown on the watch and in approval prompts.</span>
           </label>
           <label class="field">
-            <span>HTTPS MCP endpoint URL</span>
-            <input type="url" name="endpoint_url" value="${escapeHtml(draft.endpointUrl ?? "")}" placeholder="https://mcp.example.com/mcp" required />
-            <span class="field-hint">Remote HTTPS Streamable HTTP only. Stdio and legacy HTTP+SSE endpoints are rejected.</span>
+            <span>${hasSavedEndpoint ? "HTTPS MCP endpoint URL (leave blank to keep saved)" : "HTTPS MCP endpoint URL"}</span>
+            <input type="url" name="endpoint_url" value="" placeholder="${escapeHtml(endpointPlaceholder)}" autocomplete="off"${hasSavedEndpoint ? "" : " required"} />
+            ${endpointHintHtml}
           </label>
           <fieldset class="field">
             <legend>Authentication mode</legend>
@@ -1049,8 +1057,8 @@ export function renderConnectionDetailHtml(input: {
         <h2>Connection details</h2>
         <dl class="kv-list">
           <div class="kv-row">
-            <dt>Endpoint URL</dt>
-            <dd class="mono">${escapeHtml(connection.endpointUrl)}</dd>
+            <dt>Endpoint</dt>
+            <dd><span class="mono">Saved endpoint (${escapeHtml(connection.endpointHost)})</span></dd>
           </div>
           <div class="kv-row">
             <dt>Authentication mode</dt>
@@ -1154,8 +1162,9 @@ export function renderEditConnectionHtml(input: {
               <input type="text" name="name" value="${escapeHtml(draft.name ?? connection.name)}" maxlength="120" required />
             </label>
             <label class="field">
-              <span>HTTPS MCP endpoint URL</span>
-              <input type="url" name="endpoint_url" value="${escapeHtml(draft.endpointUrl ?? connection.endpointUrl)}" required />
+              <span>HTTPS MCP endpoint URL (leave blank to keep saved)</span>
+              <input type="url" name="endpoint_url" value="" placeholder="Leave blank to keep saved endpoint (${escapeHtml(connection.endpointHost)})" autocomplete="off" />
+              <span class="field-hint">Saved endpoint (<span class="mono">${escapeHtml(connection.endpointHost)}</span>). Enter a new full URL only to replace it.</span>
             </label>
           </div>
           <div class="form-section">
@@ -1220,7 +1229,7 @@ export function renderEditConnectionHtml(input: {
 function renderPolicyButton(input: {
   action: string;
   csrfToken: string;
-  toolName: string;
+  toolId: string;
   value: McpToolPermission;
   label: string;
   current: McpToolPermission;
@@ -1229,7 +1238,7 @@ function renderPolicyButton(input: {
   return `
     <form method="post" action="${escapeHtml(input.action)}" class="policy-form">
       <input type="hidden" name="csrf_token" value="${escapeHtml(input.csrfToken)}" />
-      <input type="hidden" name="tool_name" value="${escapeHtml(input.toolName)}" />
+      <input type="hidden" name="tool_id" value="${escapeHtml(input.toolId)}" />
       <input type="hidden" name="permission" value="${input.value}" />
       <button type="submit" class="policy-btn is-${input.value}${isActive ? " is-active" : ""}" aria-pressed="${isActive ? "true" : "false"}">${input.label}</button>
     </form>`;
@@ -1300,9 +1309,9 @@ export function renderToolPermissionsHtml(input: {
                     ${!diagnostic.supported && diagnostic.reason ? `<p class="field-hint">${escapeHtml(diagnostic.reason)}</p>` : ""}
                   </div>
                   <div class="policy-group" role="group" aria-label="Permission for ${escapeHtml(tool.toolName)}">
-                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolName: tool.toolName, value: "deny", label: "Deny", current: tool.permission })}
-                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolName: tool.toolName, value: "ask", label: "Ask", current: tool.permission })}
-                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolName: tool.toolName, value: "allow", label: "Allow", current: tool.permission })}
+                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolId: tool.toolId, value: "deny", label: "Deny", current: tool.permission })}
+                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolId: tool.toolId, value: "ask", label: "Ask", current: tool.permission })}
+                    ${renderPolicyButton({ action: actionUrl, csrfToken: input.csrfToken, toolId: tool.toolId, value: "allow", label: "Allow", current: tool.permission })}
                   </div>
                 </div>
               </article>`;

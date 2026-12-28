@@ -356,7 +356,7 @@ describe("WKR-015 watch pairing and device management", () => {
       service: "tasks",
       accessToken: `tasks-tok-${expectedUserId}`,
     });
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, expectedUserId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, expectedUserId));
     const createFn = [...catalog.byFunctionName.values()].find((b) => b.toolName === "create_task")!.functionName;
     let geminiCalls = 0;
     return mockFetch([

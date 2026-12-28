@@ -34,7 +34,7 @@ Voice-to-AI capture assistant for Wear OS powered by user-managed remote HTTPS *
 
 In **Integrations**, add a trusted HTTPS MCP server that offers web search. Choose the authentication method documented by its operator, discover the catalog and enable only the read tools you need. Keep writes set to **Ask** while testing. Try a current factual question and check the source links, then try a lookup followed by an approved action. The assistant can answer general questions without a search connection. For time-sensitive facts it should explain when verification is unavailable.
 
-**Upgrading an existing deployment?** Follow the [coordinated rollout](docs/design-doc.md#wave-26-rollout) before applying migration 0021.
+**Upgrading an existing deployment?** Follow the [Wave 26 coordinated rollout](docs/design-doc.md#wave-26-rollout) before applying migration 0021. (Wave 29 `0022` cutover is already complete — see [Wave 29 — Encrypted MCP Integrations](#wave-29--encrypted-mcp-integrations).)
 
 ### 2. Apply D1 Migrations & Start the Local Worker
 
@@ -45,7 +45,7 @@ npx wrangler d1 migrations apply wearos-harness --local
 npm run dev -- --port 8787
 ```
 
-This applies migrations `0001_setup_auth.sql` through `0021_remove_gemini_grounding.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`).
+This applies migrations `0001_setup_auth.sql` through `0022_mcp_encrypted_schema.sql` in order. Verify readiness with `GET http://localhost:8787/health` (returns `{ "status": "ok" }`). For a fresh local database, see the note under [Wave 29 fresh DB initialization](#fresh-database-initialization).
 
 > Full D1 schema, key rotation, per-user Google MCP OAuth profile registration, and the optional fresh-start reset procedure are documented in [`docs/design-doc.md`](docs/design-doc.md#7-rollout-and-migration).
 
@@ -173,7 +173,7 @@ The CD workflow publishes the tested debug APK to its run's **Artifacts** sectio
 
 ### Notes and Memory search deployment
 
-Apply D1 migrations `0001`–`0021` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
+Apply D1 migrations `0001`–`0022` and follow the [Queue cutover procedure](docs/notes-migration.md#queue-cutover-and-recovery). Provision the Vectorize index `wearos-harness-memories` with **768 dimensions** and **cosine** distance and bind it as `MEMORY_VECTORS`. Notes and Assistant Memory share it with separate hashed namespaces and vector IDs. D1 retains durable index and capture extraction jobs in `outbox`. The Worker publishes committed job references to `MEMORY_INDEX_QUEUE` and `MEMORY_EXTRACT_QUEUE`. Queue consumers run provider operations and the five-minute scheduled recovery publisher reconciles abandoned deliveries. Keyword (FTS) search remains available during indexing outages.
 
 From `worker/`, provision the required Cloudflare resources for a new environment:
 
@@ -192,3 +192,13 @@ Firebase Messaging is optional. For a configured build, add `FIREBASE_APPLICATIO
 Physical watch verification is separate from unit tests: install a build configured for a test Firebase project, link the watch, enable memory notifications, and grant notification permission. Verify registration and token rotation using a test backend without recording tokens or credentials. Deny and restore permission in system settings, disable notifications, relink, and switch endpoints while offline; confirm the old registration is eventually revoked and that the current account alone receives test messages. No live Firebase traffic is required by the automated test suite.
 
 Memory notification UI verification on a physical watch is separate from automated tests. With a configured test project and linked watch, deliver a generic test notification, confirm duplicate deliveries produce one alert, and tap it both from a cold start and while the app is running. Verify the review screen shows only authenticated current memories, requires confirmation to forget, and handles an offline retry. Check disabled permission, relinking, and account changes reject old notifications. These checks require test infrastructure; automated builds do not contact Firebase.
+
+---
+
+## Wave 29 — Encrypted MCP Integrations
+
+- **Encrypted `*_v2` schema (`worker/migrations/0022_mcp_encrypted_schema.sql`):** All 6 MCP integration tables use encrypted `*_v2` tables (`oauth_profiles_v2`, `mcp_connections_v2`, `mcp_connection_secrets_v2`, `mcp_oauth_transactions_v2`, `mcp_connection_tools_v2`, `mcp_execution_invocations_v2`), paired with `mcp_invocation_approvals_v2` and `mcp_grant_rotations_v2`.
+- **Authenticated row encryption (`worker/src/integrations/crypto.ts`):** Encrypted payloads use versioned AES-256-GCM JSON envelopes (`{ v: 2, iv, ct }`) with `wearos-mcp-v2` AAD bound to `(keyVersion, table, userId, recordId)` (exact per-table tuples are documented in [`docs/design-doc.md`](docs/design-doc.md#wave-29--encrypted-mcp-integrations-0022)). Reuses `INTEGRATION_ENCRYPTION_KEY` / `INTEGRATION_ENCRYPTION_KEYS`.
+- **Full MCP endpoint URL treated as a secret:** The full URL is encrypted at rest and never rendered in HTML inputs, hidden fields, logs, or API error bodies. `endpointHost` (via `url.host`) remains visible in the dashboard UI and model tool summaries. On edit, leaving the URL blank retains the saved URL and active grant; entering a replacement URL validates it, invalidates the saved grant, and clears the tool catalog. Discovery strips query/hash secrets, and redirects/errors scrub endpoint URLs.
+  > **OAuth path caveat:** For OAuth-enabled MCP servers using RFC 9728 path-based discovery or RFC 8707 `resource` identifiers, avoid putting secrets in the URL path segment because the path may be sent on same-origin `.well-known` discovery requests or as the `resource` parameter to the authorization server.
+- **Cutover complete:** Production data was migrated and cut over on `2026-12-28`, and all one-time migration scripts/helpers were removed.

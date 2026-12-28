@@ -41,7 +41,7 @@ async function testSetup() {
     service: "tasks",
     accessToken: "per-user",
   });
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
   const findBinding = (toolName: string) => {
     const binding = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
     if (!binding) throw new Error(`Missing binding for ${toolName}`);

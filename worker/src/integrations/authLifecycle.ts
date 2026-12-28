@@ -17,6 +17,7 @@ import type {
 import type { McpDiscoveredTool, OutboundPolicyOptions } from "../types/mcpClient";
 import {
   OutboundPolicyError,
+  redactUrlForMessage,
   validateOutboundHeaders,
   validateOutboundUrl,
 } from "../utils/outbound";
@@ -27,6 +28,7 @@ import {
   DEFAULT_MAX_METADATA_BYTES,
   DEFAULT_MAX_TOOL_PAGES,
   buildStaticTokenHeaders,
+  collectUrlSecrets,
   createInstrumentedSafeFetch,
   discoverOAuthInfoSafe,
   sanitizeSecretMessage,
@@ -44,36 +46,43 @@ import {
 type ProbeErrorResult = Extract<McpProbeResult, { kind: "unsupported_transport" | "error" }>;
 
 function mapProbeError(endpointUrl: string, error: unknown): ProbeErrorResult {
+  const safeEndpointUrl = redactUrlForMessage(endpointUrl);
+  const urlSecrets = collectUrlSecrets(endpointUrl);
   if (error instanceof McpClientError) {
+    const safeMessage = sanitizeSecretMessage(error.message, urlSecrets, "Failed to probe MCP endpoint");
     if (error.code === "unsupported_transport" || error.code === "legacy_sse_rejected") {
       return {
         kind: "unsupported_transport",
-        endpointUrl,
+        endpointUrl: safeEndpointUrl,
         code: error.code,
-        message: error.message,
+        message: safeMessage,
       };
     }
     return {
       kind: "error",
-      endpointUrl,
+      endpointUrl: safeEndpointUrl,
       code: error.code,
-      message: error.message,
+      message: safeMessage,
       ...(error.status !== undefined ? { status: error.status } : {}),
     };
   }
   if (error instanceof OutboundPolicyError || error instanceof IntegrationRegistryError) {
     return {
       kind: "error",
-      endpointUrl,
+      endpointUrl: safeEndpointUrl,
       code: error.code,
-      message: error.message,
+      message: sanitizeSecretMessage(error.message, urlSecrets, "Failed to probe MCP endpoint"),
     };
   }
   return {
     kind: "error",
-    endpointUrl,
+    endpointUrl: safeEndpointUrl,
     code: "upstream_error",
-    message: error instanceof Error ? error.message : "Failed to probe MCP endpoint",
+    message: sanitizeSecretMessage(
+      error instanceof Error ? error.message : "Failed to probe MCP endpoint",
+      urlSecrets,
+      "Failed to probe MCP endpoint",
+    ),
   };
 }
 
@@ -111,7 +120,7 @@ async function validateProbeTransport(
   if (isLegacySse) {
     return {
       kind: "unsupported_transport",
-      endpointUrl: validatedUrl.href,
+      endpointUrl: redactUrlForMessage(validatedUrl.href),
       code: "legacy_sse_rejected",
       message:
         "Legacy HTTP+SSE endpoints are not supported. Use a Streamable HTTP MCP endpoint URL.",
@@ -335,7 +344,7 @@ export async function probeMcpConnection(input: McpProbeInput): Promise<McpProbe
     }
     return {
       kind: "error",
-      endpointUrl: url,
+      endpointUrl: redactUrlForMessage(url),
       code: "incomplete_oauth_metadata",
       message:
         "Could not discover OAuth metadata. Provide validated issuer, authorization URL, and token URL overrides.",
@@ -380,7 +389,7 @@ export async function configureStaticTokenConnection(
   userId: string,
   input: McpStaticTokenSetupInput,
 ): Promise<McpStaticTokenSetupResult> {
-  const connection = await getConnection(db, userId, input.connectionId);
+  const connection = await getConnection(db, env, userId, input.connectionId);
   if (!connection) {
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }
@@ -401,6 +410,9 @@ export async function configureStaticTokenConnection(
     };
   }
 
+  const endpointSecrets = collectUrlSecrets(connection.endpointUrl);
+  const secretsToScrub = [token, ...endpointSecrets];
+  const tokenSecrets = secretsToScrub;
   let customHeaderName: string | null = null;
   let headerName = "Authorization";
   let headers: Record<string, string>;
@@ -417,7 +429,7 @@ export async function configureStaticTokenConnection(
         : "invalid_header",
       message: sanitizeSecretMessage(
         error instanceof Error ? error.message : "Invalid authentication header",
-        [token],
+        tokenSecrets,
       ),
     };
   }
@@ -437,13 +449,13 @@ export async function configureStaticTokenConnection(
       return {
         status: "unsupported_transport",
         code: transportCheck.code,
-        message: transportCheck.message,
+        message: sanitizeSecretMessage(transportCheck.message, tokenSecrets),
       };
     }
     return {
       status: "error",
       code: transportCheck.code,
-      message: sanitizeSecretMessage(transportCheck.message, [token]),
+      message: sanitizeSecretMessage(transportCheck.message, tokenSecrets),
       statusCode: transportCheck.status,
     };
   }
@@ -480,7 +492,7 @@ export async function configureStaticTokenConnection(
       return {
         status: "unsupported_transport",
         code: activeError.code,
-        message: sanitizeSecretMessage(activeError.message, [token]),
+        message: sanitizeSecretMessage(activeError.message, tokenSecrets),
       };
     }
     if (
@@ -493,7 +505,7 @@ export async function configureStaticTokenConnection(
         code: "authorization_required",
         message: sanitizeSecretMessage(
           activeError instanceof Error ? activeError.message : "Authentication failed",
-          [token],
+          tokenSecrets,
           "Server rejected the provided token or API key",
         ),
         statusCode,
@@ -506,7 +518,7 @@ export async function configureStaticTokenConnection(
         : "upstream_error",
       message: sanitizeSecretMessage(
         activeError instanceof Error ? activeError.message : "Failed to verify token",
-        [token],
+        tokenSecrets,
       ),
       statusCode,
     };
@@ -528,7 +540,7 @@ export async function configureStaticTokenConnection(
       code: error instanceof IntegrationRegistryError ? error.code : "secret_save_failed",
       message: sanitizeSecretMessage(
         error instanceof Error ? error.message : "Failed to save credentials",
-        [token],
+        tokenSecrets,
       ),
     };
   }
@@ -536,7 +548,7 @@ export async function configureStaticTokenConnection(
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }
 
-  const catalog = await saveConnectionCatalog(db, userId, connection.id, {
+  const catalog = await saveConnectionCatalog(db, env, userId, connection.id, {
     tools,
     protocolVersion,
     fetchedAt: input.nowIso,
@@ -547,7 +559,7 @@ export async function configureStaticTokenConnection(
 
   return {
     status: "connected",
-    connection: (await getConnection(db, userId, connection.id)) ?? savedConnection,
+    connection: (await getConnection(db, env, userId, connection.id)) ?? savedConnection,
     catalog,
     tools,
     headerMasked: headerName,
@@ -557,10 +569,11 @@ export async function configureStaticTokenConnection(
 /** Verifies an unauthenticated Streamable HTTP connection and populates its tool catalog. */
 export async function configureNoneConnection(
   db: D1Database,
+  env: IntegrationCryptoEnv,
   userId: string,
   input: McpNoneSetupInput,
 ): Promise<McpNoneSetupResult> {
-  const connection = await getConnection(db, userId, input.connectionId);
+  const connection = await getConnection(db, env, userId, input.connectionId);
   if (!connection) {
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }
@@ -607,11 +620,16 @@ export async function configureNoneConnection(
   });
 
   if (!listResult.ok) {
+    const endpointSecrets = collectUrlSecrets(connection.endpointUrl);
     if (listResult.policyError) {
       return {
         status: "error",
         code: listResult.policyError.code,
-        message: listResult.policyError.message,
+        message: sanitizeSecretMessage(
+          listResult.policyError.message,
+          endpointSecrets,
+          "Failed to verify connection",
+        ),
       };
     }
     if (listResult.authRequired) {
@@ -630,7 +648,11 @@ export async function configureNoneConnection(
       return {
         status: "unsupported_transport",
         code: listResult.error.code,
-        message: listResult.error.message,
+        message: sanitizeSecretMessage(
+          listResult.error.message,
+          endpointSecrets,
+          "Unsupported MCP transport",
+        ),
       };
     }
     return {
@@ -638,19 +660,23 @@ export async function configureNoneConnection(
       code: listResult.error instanceof OutboundPolicyError || listResult.error instanceof McpClientError
         ? listResult.error.code
         : "upstream_error",
-      message: listResult.error instanceof Error ? listResult.error.message : "Failed to verify connection",
+      message: sanitizeSecretMessage(
+        listResult.error instanceof Error ? listResult.error.message : "Failed to verify connection",
+        endpointSecrets,
+        "Failed to verify connection",
+      ),
       statusCode: listResult.status,
     };
   }
 
   if (connection.authMode === "auto") {
-    await updateConnection(db, userId, connection.id, {
+    await updateConnection(db, env, userId, connection.id, {
       authMode: "none",
       nowIso: input.nowIso,
     });
   }
 
-  const catalog = await saveConnectionCatalog(db, userId, connection.id, {
+  const catalog = await saveConnectionCatalog(db, env, userId, connection.id, {
     tools: listResult.tools,
     protocolVersion: listResult.protocolVersion,
     fetchedAt: input.nowIso,
@@ -659,7 +685,7 @@ export async function configureNoneConnection(
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }
 
-  const enabled = await setConnectionEnabled(db, userId, connection.id, true, input.nowIso);
+  const enabled = await setConnectionEnabled(db, env, userId, connection.id, true, input.nowIso);
   if (!enabled) {
     return { status: "error", code: "connection_not_found", message: "Connection not found" };
   }

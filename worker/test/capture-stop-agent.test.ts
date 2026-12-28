@@ -23,6 +23,7 @@ import {
   getInvocationByStep,
   invalidatePendingApprovalsForCapture,
 } from "../src/integrations/journal";
+import { encryptIntegrationRowJson } from "../src/integrations/crypto";
 import { listEnabledCatalogToolsForUser, setToolPermission } from "../src/integrations/registry";
 import { buildDynamicToolCatalog } from "../src/integrations/schema";
 import { STOPPED_DISPLAY_SUMMARY, type CaptureAgentJournal, type CaptureResponse, type CaptureStreamEvent } from "../src/types/capture";
@@ -166,7 +167,7 @@ async function getCalendarBinding(permission: "allow" | "ask" = "allow") {
     defaultPermission: permission,
     nowIso: NOW,
   });
-  const tools = await listEnabledCatalogToolsForUser(db, userId);
+  const tools = await listEnabledCatalogToolsForUser(db, env, userId);
   const catalog = await buildDynamicToolCatalog(tools);
   const binding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "create_event")!;
   return { conn, binding };
@@ -181,7 +182,7 @@ async function getTasksBinding(permission: "allow" | "ask" = "allow") {
     defaultPermission: permission,
     nowIso: NOW,
   });
-  const tools = await listEnabledCatalogToolsForUser(db, userId);
+  const tools = await listEnabledCatalogToolsForUser(db, env, userId);
   const catalog = await buildDynamicToolCatalog(tools);
   const binding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "create_task")!;
   return { conn, binding };
@@ -536,10 +537,10 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     const captureId = "880e8400-e29b-41d4-a716-446655440008";
     const { leaseToken } = await seedClaimedCapture(captureId);
     const { conn, binding: cal } = await getCalendarBinding("allow");
-    await setToolPermission(db, userId, conn.id, "create_event", "ask");
+    await setToolPermission(db, env, userId, conn.id, cal.toolId, "ask");
 
     // Seed an existing pending approval BEFORE stop
-    const pending = await createPendingApprovalInvocation(db, {
+    const pending = await createPendingApprovalInvocation(db, env, {
       invocationId: "inv-pending-1",
       userId,
       clientCaptureId: captureId,
@@ -548,6 +549,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       connectionName: conn.name,
       grantId: cal.activeGrantId,
       catalogRevision: cal.catalogRevision,
+      toolId: cal.toolId,
       toolName: "create_event",
       materialHash: cal.materialHash,
       argumentsJson: JSON.stringify({ summary: "Before stop", start: "2026-12-26T09:00:00Z" }),
@@ -561,7 +563,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
 
     // createPendingApprovalInvocation blocked atomically in SQL
     await expect(
-      createPendingApprovalInvocation(db, {
+      createPendingApprovalInvocation(db, env, {
         invocationId: "inv-pending-2",
         userId,
         clientCaptureId: captureId,
@@ -570,6 +572,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
         connectionName: conn.name,
         grantId: cal.activeGrantId,
         catalogRevision: cal.catalogRevision,
+        toolId: cal.toolId,
         toolName: "create_event",
         materialHash: cal.materialHash,
         argumentsJson: JSON.stringify({ summary: "After stop", start: "2026-12-26T10:00:00Z" }),
@@ -578,10 +581,10 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
         nowIso: NOW,
       }),
     ).rejects.toBeInstanceOf(CaptureStoppedError);
-    expect(await getInvocationByStep(db, userId, captureId, "tool-0-1")).toBeNull();
+    expect(await getInvocationByStep(db, env, userId, captureId, "tool-0-1")).toBeNull();
 
     // claimApprovedInvocation blocked atomically in SQL
-    const approvedClaim = await claimApprovedInvocation(db, {
+    const approvedClaim = await claimApprovedInvocation(db, env, {
       userId,
       invocationId: pending.invocation_id,
       approvalId: pending.approval_id!,
@@ -591,8 +594,8 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     expect(approvedClaim.claimed).toBe(false);
 
     // claimDirectInvocation blocked atomically in SQL
-    await setToolPermission(db, userId, conn.id, "create_event", "allow");
-    const directClaim = await claimDirectInvocation(db, {
+    await setToolPermission(db, env, userId, conn.id, cal.toolId, "allow");
+    const directClaim = await claimDirectInvocation(db, env, {
       invocationId: "inv-direct-1",
       userId,
       clientCaptureId: captureId,
@@ -601,6 +604,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       connectionName: conn.name,
       grantId: cal.activeGrantId,
       catalogRevision: cal.catalogRevision,
+      toolId: cal.toolId,
       toolName: "create_event",
       materialHash: cal.materialHash,
       argumentsJson: JSON.stringify({ summary: "Direct", start: "2026-12-26T11:00:00Z" }),
@@ -609,7 +613,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       nowIso: NOW,
     });
     expect(directClaim.claimed).toBe(false);
-    expect(await getInvocationByStep(db, userId, captureId, "tool-0-2")).toBeNull();
+    expect(await getInvocationByStep(db, env, userId, captureId, "tool-0-2")).toBeNull();
 
     // dispatcher with stale checkAdmission: () => true still fails cleanly via SQL guard
     let connectCalled = false;
@@ -695,7 +699,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     const { leaseToken } = await seedClaimedCapture(captureId);
     const { conn, binding: cal } = await getCalendarBinding("ask");
 
-    const pending = await createPendingApprovalInvocation(db, {
+    const pending = await createPendingApprovalInvocation(db, env, {
       invocationId: "inv-approval-resubmit",
       userId,
       clientCaptureId: captureId,
@@ -704,6 +708,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       connectionName: conn.name,
       grantId: cal.activeGrantId,
       catalogRevision: cal.catalogRevision,
+      toolId: cal.toolId,
       toolName: "create_event",
       materialHash: cal.materialHash,
       argumentsJson: JSON.stringify({ summary: "Needs approval", start: "2026-12-26T09:00:00Z" }),
@@ -713,42 +718,96 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     });
 
     // Also seed a claimed and completed row to confirm invalidatePendingApprovalsForCapture never touches them
+    const claimedPayload = await encryptIntegrationRowJson(
+      env,
+      {
+        v: 1,
+        connectionName: conn.name,
+        toolName: "create_event",
+        argumentsJson: "{}",
+        elicitationJson: null,
+        resultJson: null,
+        errorCode: null,
+        errorMessage: null,
+      },
+      { table: "mcp_execution_invocations_v2", userId, invocationId: "inv-claimed-keep" },
+    );
     await db
       .prepare(
-        `INSERT INTO mcp_execution_invocations (
+        `INSERT INTO mcp_execution_invocations_v2 (
            invocation_id, user_id, client_capture_id, step_key,
-           connection_id, connection_name, grant_id, catalog_revision,
-           tool_name, material_hash, arguments_json, is_read_only,
-           local_approved, approval_id, elicitation_json,
-           status, result_json, error_code, error_message, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, NULL, NULL, 'claimed', NULL, NULL, NULL, ?, ?)`,
+           connection_id, grant_id, catalog_revision, tool_id,
+           material_hash, is_read_only, local_approved, approval_id,
+           status, key_version, payload_ciphertext, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, 'claimed', ?, ?, ?, ?)`,
       )
-      .bind("inv-claimed-keep", userId, captureId, "tool-0-1", conn.id, conn.name, cal.activeGrantId, cal.catalogRevision, "create_event", cal.materialHash, NOW, NOW)
+      .bind(
+        "inv-claimed-keep",
+        userId,
+        captureId,
+        "tool-0-1",
+        conn.id,
+        cal.activeGrantId,
+        cal.catalogRevision,
+        cal.toolId,
+        cal.materialHash,
+        claimedPayload.keyVersion,
+        claimedPayload.ciphertext,
+        NOW,
+        NOW,
+      )
       .run();
+    const completedPayload = await encryptIntegrationRowJson(
+      env,
+      {
+        v: 1,
+        connectionName: conn.name,
+        toolName: "create_event",
+        argumentsJson: "{}",
+        elicitationJson: null,
+        resultJson: "{}",
+        errorCode: null,
+        errorMessage: null,
+      },
+      { table: "mcp_execution_invocations_v2", userId, invocationId: "inv-completed-keep" },
+    );
     await db
       .prepare(
-        `INSERT INTO mcp_execution_invocations (
+        `INSERT INTO mcp_execution_invocations_v2 (
            invocation_id, user_id, client_capture_id, step_key,
-           connection_id, connection_name, grant_id, catalog_revision,
-           tool_name, material_hash, arguments_json, is_read_only,
-           local_approved, approval_id, elicitation_json,
-           status, result_json, error_code, error_message, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, NULL, NULL, 'completed', '{}', NULL, NULL, ?, ?)`,
+           connection_id, grant_id, catalog_revision, tool_id,
+           material_hash, is_read_only, local_approved, approval_id,
+           status, key_version, payload_ciphertext, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, 'completed', ?, ?, ?, ?)`,
       )
-      .bind("inv-completed-keep", userId, captureId, "tool-0-2", conn.id, conn.name, cal.activeGrantId, cal.catalogRevision, "create_event", cal.materialHash, NOW, NOW)
+      .bind(
+        "inv-completed-keep",
+        userId,
+        captureId,
+        "tool-0-2",
+        conn.id,
+        cal.activeGrantId,
+        cal.catalogRevision,
+        cal.toolId,
+        cal.materialHash,
+        completedPayload.keyVersion,
+        completedPayload.ciphertext,
+        NOW,
+        NOW,
+      )
       .run();
 
     await triggerStopInDb(captureId);
-    const invalidated = await invalidatePendingApprovalsForCapture(db, userId, captureId, NOW);
+    const invalidated = await invalidatePendingApprovalsForCapture(db, env, userId, captureId, NOW);
     expect(invalidated).toBe(1);
 
-    const pendingAfter = await getInvocationByStep(db, userId, captureId, "tool-0-0");
+    const pendingAfter = await getInvocationByStep(db, env, userId, captureId, "tool-0-0");
     expect(pendingAfter?.status).toBe("cancelled");
     expect(pendingAfter?.approval_id).toBeNull();
     expect(pendingAfter?.error_code).toBe("approval_invalidated");
 
-    expect((await getInvocationByStep(db, userId, captureId, "tool-0-1"))?.status).toBe("claimed");
-    expect((await getInvocationByStep(db, userId, captureId, "tool-0-2"))?.status).toBe("completed");
+    expect((await getInvocationByStep(db, env, userId, captureId, "tool-0-1"))?.status).toBe("claimed");
+    expect((await getInvocationByStep(db, env, userId, captureId, "tool-0-2"))?.status).toBe("completed");
 
     // Re-running dispatcher with the old approval_id fails cleanly without calling remote MCP
     let callToolCalled = false;
@@ -833,7 +892,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     expect(toolCalls).toBe(1);
     expect(geminiCalls).toBe(2);
 
-    const row = await getInvocationByStep(db, userId, captureId, "tool-0-0");
+    const row = await getInvocationByStep(db, env, userId, captureId, "tool-0-0");
     expect(row?.status).toBe("unknown_outcome");
   });
 
@@ -867,7 +926,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       }),
     ).rejects.toBeInstanceOf(CaptureStoppedError);
 
-    const row = await getInvocationByStep(db, userId, captureId, "tool-0-0");
+    const row = await getInvocationByStep(db, env, userId, captureId, "tool-0-0");
     expect(row?.status).toBe("cancelled");
     expect(row?.approval_id).toBeNull();
     expect(row?.error_code).toBe("approval_invalidated");
@@ -887,7 +946,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
       leaseToken: lt2,
       checkAdmission: async () => {
         // Trigger Stop once the pending approval row has been written, right before throwing McpApprovalRequired
-        const pendingRow = await getInvocationByStep(db, userId, captureId2, "tool-0-0");
+        const pendingRow = await getInvocationByStep(db, env, userId, captureId2, "tool-0-0");
         if (pendingRow) {
           await triggerStopInDb(captureId2);
           return false;
@@ -909,7 +968,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
     );
     expect(res.status).toBe("stopped");
     expect(res.failure).toBeUndefined();
-    const row2 = await getInvocationByStep(db, userId, captureId2, "tool-0-0");
+    const row2 = await getInvocationByStep(db, env, userId, captureId2, "tool-0-0");
     expect(row2?.status).toBe("cancelled");
   });
 
@@ -956,7 +1015,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
 
     expect(callToolInvoked).toBe(false);
     expect(sessionClosed).toBe(true);
-    const row = await getInvocationByStep(db, userId, captureId, "tool-0-0");
+    const row = await getInvocationByStep(db, env, userId, captureId, "tool-0-0");
     expect(row?.status).toBe("cancelled");
     expect(row?.error_code).toBe("approval_invalidated");
   });
@@ -968,7 +1027,7 @@ describe("WKR-071 stop Gemini and reject undispatched tools", () => {
 
     // Direct replayExistingMcpInvocation check
     await expect(
-      replayExistingMcpInvocation(db, userId, captureId, "tool-0-0", { leaseToken }),
+      replayExistingMcpInvocation(db, env, userId, captureId, "tool-0-0", { leaseToken }),
     ).rejects.toBeInstanceOf(CaptureStoppedError);
 
     // HTTP POST /v1/capture replay after Stop

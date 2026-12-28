@@ -118,7 +118,7 @@ async function connectGoogle(
     expiresAt: options.expiresAt,
     permissions: options.calendarPermissions,
   });
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
   const fn = (toolName: string) => {
     const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
     if (!match) throw new Error(`Missing tool ${toolName}`);
@@ -439,7 +439,10 @@ it("enforces Deny, local Ask, and Google server elicitation independently on dyn
   expect(approvalCalls).toHaveLength(0);
 
   // Even changing Ask -> Allow while pending does NOT auto-execute the pending prompt
-  await setToolPermission(db, userA(), calendar.connection.id, "create_event", "allow");
+  const calTools = (await listEnabledCatalogToolsForUser(db, env, userA())).find(
+    (t) => t.connectionId === calendar.connection.id && t.toolName === "create_event",
+  )!;
+  await setToolPermission(db, env, userA(), calendar.connection.id, calTools.toolId, "allow");
   const stillPending = await capture(key, askCapId);
   expect(stillPending.status).toBe(409);
   expect(approvalCalls).toHaveLength(0);
@@ -480,7 +483,10 @@ it("cancels pending Ask approval when tool permission changes to Deny", async ()
   const pending = await capture(key, capId);
   expect(pending.status).toBe(409);
   const { approval } = (await pending.json()) as { approval: { id: string } };
-  await setToolPermission(db, userA(), calendar.connection.id, "create_event", "deny");
+  const calToolsDeny = (await listEnabledCatalogToolsForUser(db, env, userA())).find(
+    (t) => t.connectionId === calendar.connection.id && t.toolName === "create_event",
+  )!;
+  await setToolPermission(db, env, userA(), calendar.connection.id, calToolsDeny.toolId, "deny");
   const afterDeny = await capture(key, capId, {
     "X-Approval-Id": approval.id,
     "X-Approval-Decision": "allow_once",

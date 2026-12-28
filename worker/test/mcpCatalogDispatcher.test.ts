@@ -2,18 +2,23 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { app } from "../src/index";
 import { runCaptureAgent } from "../src/agent";
 import { sha256Hex } from "../src/auth";
+import { McpClientError } from "../src/mcpClient";
 import { McpApprovalRequired, dispatchDynamicMcpTool } from "../src/integrations/dispatcher";
-import { getInvocationById, getInvocationByStep } from "../src/integrations/journal";
+import { getInvocationById, getInvocationByStep, hasApprovalForCapture } from "../src/integrations/journal";
 import {
   createConnection,
+  createMcpOAuthTransaction,
   createOAuthProfile,
   deleteConnection,
+  isGrantRotation,
+  listConnectionTools,
   listEnabledCatalogToolsForUser,
   revokeConnectionGrant,
   saveConnectionCatalog,
   saveConnectionSecrets,
   setConnectionEnabled,
   setToolPermission,
+  updateConnection,
   updateOAuthProfile,
 } from "../src/integrations/registry";
 import {
@@ -49,6 +54,15 @@ let seq = 0;
 function nextUuid(): string {
   seq++;
   return `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`;
+}
+
+async function findToolId(connectionId: string, toolName: string): Promise<string> {
+  const tools = await listConnectionTools(db, env, userId, connectionId);
+  const found = tools.find((t) => t.toolName === toolName);
+  if (!found) {
+    throw new Error(`Tool "${toolName}" not found on connection ${connectionId}`);
+  }
+  return found.toolId;
 }
 
 function geminiLoad(...names: string[]) {
@@ -173,12 +187,12 @@ afterEach(() => {
 
 describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
   it("produces collision-free <=64-char names even when two connections share display name and tool name", async () => {
-    const connA = await createConnection(db, userId, {
+    const connA = await createConnection(db, env, userId, {
       name: "GitHub",
       endpointUrl: "https://mcp-a.example/mcp",
       authMode: "none",
     });
-    const connB = await createConnection(db, userId, {
+    const connB = await createConnection(db, env, userId, {
       name: "GitHub",
       endpointUrl: "https://mcp-b.example/mcp",
       authMode: "none",
@@ -189,16 +203,16 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
       required: ["query"],
       additionalProperties: false,
     };
-    await saveConnectionCatalog(db, userId, connA.id, {
+    await saveConnectionCatalog(db, env, userId, connA.id, {
       tools: [{ name: "search_issues", description: "Search A", inputSchema: schema }],
     });
-    await saveConnectionCatalog(db, userId, connB.id, {
+    await saveConnectionCatalog(db, env, userId, connB.id, {
       tools: [{ name: "search_issues", description: "Search B", inputSchema: schema }],
     });
-    await setConnectionEnabled(db, userId, connA.id, true);
-    await setConnectionEnabled(db, userId, connB.id, true);
+    await setConnectionEnabled(db, env, userId, connA.id, true);
+    await setConnectionEnabled(db, env, userId, connB.id, true);
 
-    const rows = await listEnabledCatalogToolsForUser(db, userId);
+    const rows = await listEnabledCatalogToolsForUser(db, env, userId);
     const catalog1 = await buildDynamicToolCatalog(rows);
     const catalog2 = await buildDynamicToolCatalog(rows);
 
@@ -223,7 +237,7 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
   });
 
   it("emits parametersJsonSchema for supported JSON Schema constructs and excludes invalid schemas with clear diagnostics", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "DiagServer",
       endpointUrl: "https://diag.example/mcp",
       authMode: "none",
@@ -243,7 +257,7 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
       },
       required: ["count", "tags"],
     };
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "valid_nested",
@@ -334,9 +348,9 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
         },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
+    await setConnectionEnabled(db, env, userId, conn.id, true);
 
-    const rows = await listEnabledCatalogToolsForUser(db, userId);
+    const rows = await listEnabledCatalogToolsForUser(db, env, userId);
     const catalog = await buildDynamicToolCatalog(rows);
     expect(catalog.declarations).toHaveLength(5);
     for (const decl of catalog.declarations) {
@@ -1398,12 +1412,12 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
 
 describe("WKR-025 permission-aware execution, journal, approvals, concurrency & elicitation", () => {
   it("dispatches identical tool names across two same-named servers to the correct endpoint", async () => {
-    const connA = await createConnection(db, userId, {
+    const connA = await createConnection(db, env, userId, {
       name: "GitHub",
       endpointUrl: "https://server-a.example/mcp",
       authMode: "none",
     });
-    const connB = await createConnection(db, userId, {
+    const connB = await createConnection(db, env, userId, {
       name: "GitHub",
       endpointUrl: "https://server-b.example/mcp",
       authMode: "none",
@@ -1415,14 +1429,14 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       additionalProperties: false,
     };
     for (const conn of [connA, connB]) {
-      await saveConnectionCatalog(db, userId, conn.id, {
+      await saveConnectionCatalog(db, env, userId, conn.id, {
         tools: [{ name: "search_issues", inputSchema: schema, annotations: { readOnlyHint: true } }],
       });
-      await setToolPermission(db, userId, conn.id, "search_issues", "allow");
-      await setConnectionEnabled(db, userId, conn.id, true);
+      await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "search_issues"), "allow");
+      await setConnectionEnabled(db, env, userId, conn.id, true);
     }
 
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const fnA = [...catalog.byFunctionName.values()].find((b) => b.connectionId === connA.id)!.functionName;
     const fnB = [...catalog.byFunctionName.values()].find((b) => b.connectionId === connB.id)!.functionName;
     const calledUrls: string[] = [];
@@ -1471,12 +1485,12 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   });
 
   it("enforces Ask per invocation, redacts previews, stores exact args, rejects altered retries, and reuses completed results", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Vault",
       endpointUrl: "https://vault.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "store_secret",
@@ -1488,9 +1502,10 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const fnName = catalog.declarations[0]!.name;
+    const storeSecretToolId = await findToolId(conn.id, "store_secret");
 
     const receivedArgs: unknown[] = [];
     let geminiCalls = 0;
@@ -1532,15 +1547,15 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(firstJson.approval.arguments_preview).not.toContain("sk-real-secret-999");
     expect(receivedArgs).toHaveLength(0);
 
-    // Exact stored args remain unredacted in D1.
-    const storedRow = await getInvocationById(db, userId, firstJson.approval.id);
+    // Exact stored args remain unredacted in decrypted invocation view.
+    const storedRow = await getInvocationById(db, env, userId, firstJson.approval.id);
     expect(JSON.parse(storedRow!.arguments_json)).toEqual({
       label: "prod",
       apiKey: "sk-real-secret-999",
     });
 
     // Changing Ask -> Allow does NOT auto-execute the already-pending invocation.
-    await setToolPermission(db, userId, conn.id, "store_secret", "allow");
+    await setToolPermission(db, env, userId, conn.id, storeSecretToolId, "allow");
     const retryNoDecision = await postCapture("Store secret", cap1);
     expect(retryNoDecision.status).toBe(409);
     expect(((await retryNoDecision.json()) as { approval: DynamicMcpApprovalPrompt }).approval.id).toBe(
@@ -1562,7 +1577,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(receivedArgs).toHaveLength(1);
 
     // Switch back to Ask: a brand-new capture requires a new approval ID.
-    await setToolPermission(db, userId, conn.id, "store_secret", "ask");
+    await setToolPermission(db, env, userId, conn.id, storeSecretToolId, "ask");
     const cap2 = nextUuid();
     const second = await postCapture("Store secret", cap2);
     expect(second.status).toBe(409);
@@ -1578,16 +1593,16 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(denied.status).toBe(403);
     expect(((await denied.json()) as { error: string }).error).toBe("approval_denied");
     expect(receivedArgs).toHaveLength(1);
-    expect((await getInvocationById(db, userId, secondJson.approval.id))?.status).toBe("denied");
+    expect((await getInvocationById(db, env, userId, secondJson.approval.id))?.status).toBe("denied");
   });
 
   it("replays a read-only lookup once across write approval resume and emits source_count only on the final answer", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Research",
       endpointUrl: "https://research.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "search_web",
@@ -1611,11 +1626,11 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
-    await setToolPermission(db, userId, conn.id, "search_web", "allow");
-    await setToolPermission(db, userId, conn.id, "save_report", "ask");
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "search_web"), "allow");
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "save_report"), "ask");
 
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const searchFn = catalog.declarations.find((d) => catalog.byFunctionName.get(d.name)?.toolName === "search_web")!.name;
     const saveFn = catalog.declarations.find((d) => catalog.byFunctionName.get(d.name)?.toolName === "save_report")!.name;
 
@@ -1699,12 +1714,12 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   });
 
   it("enforces Deny even on cached Gemini responses, cancels pending on Deny, and rejects invalid arguments before network", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Tracker",
       endpointUrl: "https://tracker.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "create_ticket",
@@ -1717,9 +1732,10 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const fnName = catalog.declarations[0]!.name;
+    const createTicketToolId = await findToolId(conn.id, "create_ticket");
 
     let remoteCalls = 0;
     vi.stubGlobal(
@@ -1742,8 +1758,8 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const pendingId = ((await pendingRes.json()) as { approval: DynamicMcpApprovalPrompt }).approval.id;
 
     // Changing tool to Deny cancels the pending invocation.
-    await setToolPermission(db, userId, conn.id, "create_ticket", "deny");
-    expect((await getInvocationById(db, userId, pendingId))?.status).toBe("cancelled");
+    await setToolPermission(db, env, userId, conn.id, createTicketToolId, "deny");
+    expect((await getInvocationById(db, env, userId, pendingId))?.status).toBe("cancelled");
 
     // Trying to approve the cancelled pending prompt is rejected.
     const staleApprove = await postCapture("Create ticket", capPending, {
@@ -1795,7 +1811,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(remoteCalls).toBe(0);
 
     // Invalid arguments fail before creating pending approval or calling remote server.
-    await setToolPermission(db, userId, conn.id, "create_ticket", "allow");
+    await setToolPermission(db, env, userId, conn.id, createTicketToolId, "allow");
     const capBad = nextUuid();
     vi.stubGlobal(
       "fetch",
@@ -1813,7 +1829,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(badRes.status).toBe(400);
     expect(((await badRes.json()) as { error: string }).error).toBe("invalid_arguments");
     expect(remoteCalls).toBe(0);
-    expect(await getInvocationByStep(db, userId, capBad, "tool-0-0")).toBeNull();
+    expect(await getInvocationByStep(db, env, userId, capBad, "tool-0-0")).toBeNull();
   });
 
   it("invalidates pending approvals on material catalog change, grant change, and profile change while resetting Allow to Ask and keeping Deny", async () => {
@@ -1823,7 +1839,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       clientId: "cid",
       clientSecret: "csecret",
     });
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Service",
       endpointUrl: "https://service.example/mcp",
       authMode: "oauth",
@@ -1836,18 +1852,18 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       accessToken: "tok-v1",
       expiresAt: "2099-01-01T00:00:00Z",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         { name: "op_ask", inputSchema: { type: "object", properties: { x: { type: "string" } } } },
         { name: "op_allow", inputSchema: { type: "object", properties: { x: { type: "string" } } } },
         { name: "op_deny", inputSchema: { type: "object", properties: { x: { type: "string" } } } },
       ],
     });
-    await setToolPermission(db, userId, conn.id, "op_allow", "allow");
-    await setToolPermission(db, userId, conn.id, "op_deny", "deny");
-    await setConnectionEnabled(db, userId, conn.id, true);
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "op_allow"), "allow");
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "op_deny"), "deny");
+    await setConnectionEnabled(db, env, userId, conn.id, true);
 
-    const catalog1 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog1 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const askBinding = [...catalog1.byFunctionName.values()].find((b) => b.toolName === "op_ask")!;
 
     // 1. Material catalog change cancels pending Ask, resets Allow -> Ask, preserves Deny.
@@ -1862,29 +1878,26 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { x: "1" },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const pendingMaterial = await getInvocationByStep(db, userId, capMaterial, "tool-0-0");
+    const pendingMaterial = await getInvocationByStep(db, env, userId, capMaterial, "tool-0-0");
 
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         { name: "op_ask", inputSchema: { type: "object", properties: { x: { type: "number" } } } },
         { name: "op_allow", inputSchema: { type: "object", properties: { x: { type: "number" } } } },
         { name: "op_deny", inputSchema: { type: "object", properties: { x: { type: "number" } } } },
       ],
     });
-    expect((await getInvocationById(db, userId, pendingMaterial!.invocation_id))?.status).toBe("cancelled");
-    expect((await getInvocationById(db, userId, pendingMaterial!.invocation_id))?.error_code).toBe(
+    expect((await getInvocationById(db, env, userId, pendingMaterial!.invocation_id))?.status).toBe("cancelled");
+    expect((await getInvocationById(db, env, userId, pendingMaterial!.invocation_id))?.error_code).toBe(
       "approval_invalidated",
     );
-    const updatedTools = await db
-      .prepare("SELECT tool_name, permission FROM mcp_connection_tools WHERE user_id = ? AND connection_id = ?")
-      .bind(userId, conn.id)
-      .all<{ tool_name: string; permission: string }>();
-    const perms = new Map(updatedTools.results.map((r) => [r.tool_name, r.permission]));
+    const updatedTools = await listConnectionTools(db, env, userId, conn.id);
+    const perms = new Map(updatedTools.map((r) => [r.toolName, r.permission]));
     expect(perms.get("op_allow")).toBe("ask");
     expect(perms.get("op_deny")).toBe("deny");
 
     // 2. Grant rotation / reconnect cancels pending invocation so it cannot run under new credentials.
-    const catalog2 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog2 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const askBinding2 = [...catalog2.byFunctionName.values()].find((b) => b.toolName === "op_ask")!;
     const capGrant = nextUuid();
     await expect(
@@ -1897,10 +1910,10 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { x: 2 },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const pendingGrant = await getInvocationByStep(db, userId, capGrant, "tool-0-0");
-    await revokeConnectionGrant(db, userId, conn.id);
-    expect((await getInvocationById(db, userId, pendingGrant!.invocation_id))?.status).toBe("cancelled");
-    expect((await getInvocationById(db, userId, pendingGrant!.invocation_id))?.error_code).toBe(
+    const pendingGrant = await getInvocationByStep(db, env, userId, capGrant, "tool-0-0");
+    await revokeConnectionGrant(db, env, userId, conn.id);
+    expect((await getInvocationById(db, env, userId, pendingGrant!.invocation_id))?.status).toBe("cancelled");
+    expect((await getInvocationById(db, env, userId, pendingGrant!.invocation_id))?.error_code).toBe(
       "authorization_changed",
     );
 
@@ -1911,7 +1924,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       accessToken: "tok-v2",
       expiresAt: "2099-01-01T00:00:00Z",
     });
-    const catalog3 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog3 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const askBinding3 = [...catalog3.byFunctionName.values()].find((b) => b.toolName === "op_ask")!;
     const capProfile = nextUuid();
     await expect(
@@ -1924,9 +1937,9 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { x: 3 },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const pendingProfile = await getInvocationByStep(db, userId, capProfile, "tool-0-0");
+    const pendingProfile = await getInvocationByStep(db, env, userId, capProfile, "tool-0-0");
     await updateOAuthProfile(db, env, userId, profile.id, { clientSecret: "new-secret" });
-    expect((await getInvocationById(db, userId, pendingProfile!.invocation_id))?.status).toBe("cancelled");
+    expect((await getInvocationById(db, env, userId, pendingProfile!.invocation_id))?.status).toBe("cancelled");
 
     // 4. Disabling and deleting a connection cancel pending invocations cleanly.
     const capDisable = nextUuid();
@@ -1936,7 +1949,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       accessToken: "tok-v3",
       expiresAt: "2099-01-01T00:00:00Z",
     });
-    const catalog4 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog4 = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const askBinding4 = [...catalog4.byFunctionName.values()].find((b) => b.toolName === "op_ask")!;
     await expect(
       dispatchDynamicMcpTool({
@@ -1948,11 +1961,11 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { x: 4 },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const pendingDisable = await getInvocationByStep(db, userId, capDisable, "tool-0-0");
-    await setConnectionEnabled(db, userId, conn.id, false);
-    expect((await getInvocationById(db, userId, pendingDisable!.invocation_id))?.status).toBe("cancelled");
+    const pendingDisable = await getInvocationByStep(db, env, userId, capDisable, "tool-0-0");
+    await setConnectionEnabled(db, env, userId, conn.id, false);
+    expect((await getInvocationById(db, env, userId, pendingDisable!.invocation_id))?.status).toBe("cancelled");
 
-    await setConnectionEnabled(db, userId, conn.id, true);
+    await setConnectionEnabled(db, env, userId, conn.id, true);
     const capDelete = nextUuid();
     await expect(
       dispatchDynamicMcpTool({
@@ -1964,24 +1977,24 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { x: 5 },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const pendingDelete = await getInvocationByStep(db, userId, capDelete, "tool-0-0");
-    await deleteConnection(db, userId, conn.id);
-    expect((await getInvocationById(db, userId, pendingDelete!.invocation_id))?.status).toBe("cancelled");
+    const pendingDelete = await getInvocationByStep(db, env, userId, capDelete, "tool-0-0");
+    await deleteConnection(db, env, userId, conn.id);
+    expect((await getInvocationById(db, env, userId, pendingDelete!.invocation_id))?.status).toBe("cancelled");
   });
 
   it("prevents concurrent double-dispatch across isolates and reports write_outcome_unknown on lost responses", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Payments",
       endpointUrl: "https://pay.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         { name: "charge", inputSchema: { type: "object", properties: { amount: { type: "integer" } }, required: ["amount"] } },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const binding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const binding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .byFunctionName.values()
       .next().value!;
 
@@ -2059,8 +2072,8 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(callCount).toBe(1);
 
     // Allow race: two isolates racing the same Allow write also dispatch only once.
-    await setToolPermission(db, userId, conn.id, "charge", "allow");
-    const bindingAllow = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "charge"), "allow");
+    const bindingAllow = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .byFunctionName.values()
       .next().value!;
     const capAllowRace = nextUuid();
@@ -2144,24 +2157,24 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       }),
     ).rejects.toMatchObject({ code: "write_outcome_unknown" });
     expect(lostCalls).toBe(1);
-    expect((await getInvocationByStep(db, userId, capLost, "tool-0-0"))?.status).toBe("unknown_outcome");
+    expect((await getInvocationByStep(db, env, userId, capLost, "tool-0-0"))?.status).toBe("unknown_outcome");
   });
 
   it("handles server-side form elicitation independently of local Ask/Allow and rejects unsupported elicitation", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Workspace",
       endpointUrl: "https://workspace.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         { name: "delete_doc", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
         { name: "wizard", inputSchema: { type: "object", properties: {} } },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
+    await setConnectionEnabled(db, env, userId, conn.id, true);
 
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const deleteFn = [...catalog.byFunctionName.values()].find((b) => b.toolName === "delete_doc")!.functionName;
     const wizardFn = [...catalog.byFunctionName.values()].find((b) => b.toolName === "wizard")!.functionName;
 
@@ -2279,7 +2292,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     });
 
     // Unsupported non-approval elicitation fails clearly rather than inventing input.
-    await setToolPermission(db, userId, conn.id, "wizard", "allow");
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "wizard"), "allow");
     const capWizard = nextUuid();
     geminiCount = 5;
     const wizardRes = await postCapture("Run wizard", capWizard);
@@ -2287,7 +2300,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(((await wizardRes.json()) as { error: string }).error).toBe("approval_unavailable");
 
     // Local Allow + server-side form elicitation still prompts independently and resumes cleanly.
-    await setToolPermission(db, userId, conn.id, "delete_doc", "allow");
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "delete_doc"), "allow");
     remoteCallArgs = [];
     geminiCount = 0;
     const capAllowElicit = nextUuid();
@@ -2304,12 +2317,12 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   }, 15_000);
 
   it("preserves partial actions when a later tool fails and isolates unhealthy servers from general answers and healthy servers", async () => {
-    const healthyConn = await createConnection(db, userId, {
+    const healthyConn = await createConnection(db, env, userId, {
       name: "Healthy",
       endpointUrl: "https://healthy.example/mcp",
       authMode: "none",
     });
-    const brokenConn = await createConnection(db, userId, {
+    const brokenConn = await createConnection(db, env, userId, {
       name: "Broken",
       endpointUrl: "https://broken.example/mcp",
       authMode: "token",
@@ -2319,18 +2332,18 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       token: "expired-token",
     });
     const emptySchema = { type: "object", properties: {} };
-    await saveConnectionCatalog(db, userId, healthyConn.id, {
+    await saveConnectionCatalog(db, env, userId, healthyConn.id, {
       tools: [{ name: "ping", inputSchema: emptySchema }],
     });
-    await saveConnectionCatalog(db, userId, brokenConn.id, {
+    await saveConnectionCatalog(db, env, userId, brokenConn.id, {
       tools: [{ name: "sync", inputSchema: emptySchema }],
     });
-    await setToolPermission(db, userId, healthyConn.id, "ping", "allow");
-    await setToolPermission(db, userId, brokenConn.id, "sync", "allow");
-    await setConnectionEnabled(db, userId, healthyConn.id, true);
-    await setConnectionEnabled(db, userId, brokenConn.id, true);
+    await setToolPermission(db, env, userId, healthyConn.id, await findToolId(healthyConn.id, "ping"), "allow");
+    await setToolPermission(db, env, userId, brokenConn.id, await findToolId(brokenConn.id, "sync"), "allow");
+    await setConnectionEnabled(db, env, userId, healthyConn.id, true);
+    await setConnectionEnabled(db, env, userId, brokenConn.id, true);
 
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const healthyFn = [...catalog.byFunctionName.values()].find((b) => b.connectionId === healthyConn.id)!.functionName;
     const brokenFn = [...catalog.byFunctionName.values()].find((b) => b.connectionId === brokenConn.id)!.functionName;
 
@@ -2406,7 +2419,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     // 3. Replaying after step 1 completed and step 1 was subsequently set to Deny still reuses step 1's result.
     scenario = "partial_deny";
     geminiCalls = 0;
-    await setToolPermission(db, userId, brokenConn.id, "sync", "ask");
+    await setToolPermission(db, env, userId, brokenConn.id, await findToolId(brokenConn.id, "sync"), "ask");
     await saveConnectionSecrets(db, env, userId, brokenConn.id, {
       kind: "token",
       token: "valid-token",
@@ -2418,7 +2431,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(step1Calls).toBe(2);
 
     // Now deny Healthy/ping after it already completed!
-    await setToolPermission(db, userId, healthyConn.id, "ping", "deny");
+    await setToolPermission(db, env, userId, healthyConn.id, await findToolId(healthyConn.id, "ping"), "deny");
     const capReplay = await postCapture("Ping then sync", capPartial, {
       "X-Approval-Id": p1Approval.id,
       "X-Approval-Decision": "deny",
@@ -2435,17 +2448,17 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   });
 
   it("cancels legacy session-based elicitation/create instead of inventing input", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Legacy",
       endpointUrl: "https://legacy.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [{ name: "ask_user", inputSchema: { type: "object", properties: {} } }],
     });
-    await setToolPermission(db, userId, conn.id, "ask_user", "allow");
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const binding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "ask_user"), "allow");
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const binding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .byFunctionName.values()
       .next().value!;
 
@@ -2517,16 +2530,16 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     ).rejects.toMatchObject({ code: "approval_unavailable" });
     expect(receivedReplies).toHaveLength(1);
     expect(receivedReplies[0]).toMatchObject({ result: { action: "cancel" } });
-    expect((await getInvocationByStep(db, userId, cap, "tool-0-0"))?.status).toBe("failed");
+    expect((await getInvocationByStep(db, env, userId, cap, "tool-0-0"))?.status).toBe("failed");
   });
 
   it("returns answer_unavailable when read-only dynamic MCP lookup exhausts the 10-turn limit", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Search",
       endpointUrl: "https://search.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "find_docs",
@@ -2535,9 +2548,9 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         },
       ],
     });
-    await setToolPermission(db, userId, conn.id, "find_docs", "allow");
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "find_docs"), "allow");
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .declarations[0]!.name;
 
     let geminiCalls = 0;
@@ -2566,7 +2579,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   });
 
   it("updates grant_id across OAuth token refresh before server elicitation and eagerly cancels pending on credential replacement", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "GDocs",
       endpointUrl: "https://gdocs.example/mcp",
       authMode: "oauth",
@@ -2584,11 +2597,11 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
       clientMode: "manual",
     });
     const initialGrantId = initialConn!.activeGrantId!;
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [{ name: "share_doc", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .declarations[0]!.name;
 
     let tokenRefreshes = 0;
@@ -2655,7 +2668,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(p1Res.status).toBe(409);
     const p1 = ((await p1Res.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
     expect(p1.source).toBe("local_permission");
-    expect((await getInvocationById(db, userId, p1.id))?.grant_id).toBe(initialGrantId);
+    expect((await getInvocationById(db, env, userId, p1.id))?.grant_id).toBe(initialGrantId);
 
     // Approve local Ask -> token refreshes (grt_1 -> grt_2) -> server returns input_required -> grant_id updated to grt_2!
     const p2Res = await postCapture("Share doc 42", cap, {
@@ -2666,7 +2679,7 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     const p2 = ((await p2Res.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
     expect(p2.source).toBe("server_elicitation");
     expect(tokenRefreshes).toBe(1);
-    const refreshedGrantId = (await getInvocationById(db, userId, p1.id))?.grant_id;
+    const refreshedGrantId = (await getInvocationById(db, env, userId, p1.id))?.grant_id;
     expect(refreshedGrantId).toBeTruthy();
     expect(refreshedGrantId).not.toBe(initialGrantId);
 
@@ -2679,17 +2692,17 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
     expect(toolsCalls).toBe(2);
 
     // Eager cancellation when replacing static token credentials (non-refresh).
-    const tokConn = await createConnection(db, userId, {
+    const tokConn = await createConnection(db, env, userId, {
       name: "TokSrv",
       endpointUrl: "https://toksrv.example/mcp",
       authMode: "token",
     });
     await saveConnectionSecrets(db, env, userId, tokConn.id, { kind: "token", token: "v1" });
-    await saveConnectionCatalog(db, userId, tokConn.id, {
+    await saveConnectionCatalog(db, env, userId, tokConn.id, {
       tools: [{ name: "act", inputSchema: { type: "object", properties: {} } }],
     });
-    await setConnectionEnabled(db, userId, tokConn.id, true);
-    const tokBinding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setConnectionEnabled(db, env, userId, tokConn.id, true);
+    const tokBinding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .byFunctionName;
     const actBinding = [...tokBinding.values()].find((b) => b.connectionId === tokConn.id)!;
     const capTok = nextUuid();
@@ -2703,23 +2716,23 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: {},
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
-    const tokPending = await getInvocationByStep(db, userId, capTok, "tool-0-0");
+    const tokPending = await getInvocationByStep(db, env, userId, capTok, "tool-0-0");
     await saveConnectionSecrets(db, env, userId, tokConn.id, { kind: "token", token: "v2" });
-    expect((await getInvocationById(db, userId, tokPending!.invocation_id))?.status).toBe("cancelled");
+    expect((await getInvocationById(db, env, userId, tokPending!.invocation_id))?.status).toBe("cancelled");
   });
 
   it("preserves mcp_actions on D1 idempotent retry after KV expiry", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Notes",
       endpointUrl: "https://notes.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [{ name: "log_item", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }],
     });
-    await setToolPermission(db, userId, conn.id, "log_item", "allow");
-    await setConnectionEnabled(db, userId, conn.id, true);
-    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId)))
+    await setToolPermission(db, env, userId, conn.id, await findToolId(conn.id, "log_item"), "allow");
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
       .declarations[0]!.name;
 
     let remoteCalls = 0;
@@ -2761,12 +2774,12 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
   });
 
   it("auto-allows read-only tools immediately while requiring Ask approval for write and unknown tools", async () => {
-    const conn = await createConnection(db, userId, {
+    const conn = await createConnection(db, env, userId, {
       name: "Docs",
       endpointUrl: "https://docs.example/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, userId, conn.id, {
+    await saveConnectionCatalog(db, env, userId, conn.id, {
       tools: [
         {
           name: "read_doc",
@@ -2784,9 +2797,9 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         },
       ],
     });
-    await setConnectionEnabled(db, userId, conn.id, true);
+    await setConnectionEnabled(db, env, userId, conn.id, true);
 
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const readBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "read_doc")!;
     const writeBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "write_doc")!;
     const unknownBinding = [...catalog.byFunctionName.values()].find((b) => b.toolName === "mystery_doc")!;
@@ -2841,5 +2854,539 @@ describe("WKR-025 permission-aware execution, journal, approvals, concurrency & 
         args: { id: "d1" },
       }),
     ).rejects.toBeInstanceOf(McpApprovalRequired);
+  });
+
+  it("WKR-097: hides all sensitive plaintext values across all 6 encrypted v2 tables on create and update", async () => {
+    const fixtures = {
+      profileName: "SECRET_PROFILE_DISPLAY_NAME_WKR097",
+      profileNameUpdated: "SECRET_PROFILE_UPDATED_NAME_WKR097",
+      issuer: "https://issuer-secret-wkr097.example.com",
+      clientId: "SECRET_CLIENT_ID_WKR097",
+      clientSecret: "SECRET_CLIENT_SECRET_WKR097",
+      connName: "SECRET_CONNECTION_NAME_WKR097",
+      connNameUpdated: "SECRET_CONNECTION_UPDATED_WKR097",
+      host: "secret-host-wkr097.example.com",
+      pathSecret: "secret-path-segment-wkr097",
+      querySecret: "secret_query_val_wkr097",
+      authUrl: "https://auth-secret-wkr097.example.com/authorize",
+      tokenUrl: "https://token-secret-wkr097.example.com/token",
+      regUrl: "https://reg-secret-wkr097.example.com/register",
+      scope: "secret.scope.wkr097",
+      customHeader: "X-Secret-Header-WKR097",
+      accessToken: "SECRET_ACCESS_TOKEN_WKR097",
+      refreshToken: "SECRET_REFRESH_TOKEN_WKR097",
+      oauthState: "SECRET_OAUTH_STATE_WKR097",
+      pkceVerifier: "SECRET_PKCE_VERIFIER_WKR097",
+      redirectUri: "https://redirect-secret-wkr097.example.com/oauth/cb",
+      toolName: "secret_tool_name_wkr097",
+      toolTitle: "SECRET_TOOL_TITLE_WKR097",
+      toolDescription: "SECRET_TOOL_DESCRIPTION_WKR097",
+      schemaProp: "secret_schema_prop_wkr097",
+      annotationVal: "secret-annotation-marker-wkr097",
+      argVal: "SECRET_ARGUMENT_VALUE_WKR097",
+      elicitationMsg: "SECRET_ELICITATION_MESSAGE_WKR097",
+      elicitationState: "SECRET_ELICITATION_STATE_WKR097",
+      resultText: "SECRET_RESULT_TEXT_WKR097",
+      errorMsg: "SECRET_ERROR_MESSAGE_WKR097",
+    };
+    const endpointUrl = `https://${fixtures.host}/${fixtures.pathSecret}?api_token=${fixtures.querySecret}`;
+    const allNeedles = Object.values(fixtures);
+
+    const assertRowsHideAllPlaintext = async (tables: string[]) => {
+      for (const table of tables) {
+        const { results } = await db
+          .prepare(`SELECT * FROM ${table} WHERE user_id = ?`)
+          .bind(userId)
+          .all<Record<string, unknown>>();
+        expect(results.length, `expected rows in ${table}`).toBeGreaterThan(0);
+        for (const row of results) {
+          for (const [col, value] of Object.entries(row)) {
+            if (value === null || value === undefined) continue;
+            const text = String(value);
+            for (const needle of allNeedles) {
+              expect(text, `plaintext "${needle}" leaked in ${table}.${col}`).not.toContain(needle);
+            }
+          }
+        }
+      }
+    };
+
+    const profile = await createOAuthProfile(db, env, userId, {
+      name: fixtures.profileName,
+      issuer: fixtures.issuer,
+      clientId: fixtures.clientId,
+      clientSecret: fixtures.clientSecret,
+    });
+    const conn = await createConnection(db, env, userId, {
+      name: fixtures.connName,
+      endpointUrl,
+      authMode: "oauth",
+      oauthProfileId: profile.id,
+      authorizationUrl: fixtures.authUrl,
+      tokenUrl: fixtures.tokenUrl,
+      registrationEndpoint: fixtures.regUrl,
+      scopes: [fixtures.scope],
+      customHeaderName: fixtures.customHeader,
+    });
+    await saveConnectionSecrets(db, env, userId, conn.id, {
+      kind: "oauth",
+      issuer: fixtures.issuer,
+      accessToken: fixtures.accessToken,
+      refreshToken: fixtures.refreshToken,
+      expiresAt: "2099-01-01T00:00:00Z",
+      scope: fixtures.scope,
+      clientId: fixtures.clientId,
+      clientSecret: fixtures.clientSecret,
+    });
+    await createMcpOAuthTransaction(db, env, userId, {
+      sessionId: "sess-wkr097",
+      connectionId: conn.id,
+      state: fixtures.oauthState,
+      issuer: fixtures.issuer,
+      redirectUri: fixtures.redirectUri,
+      scopes: fixtures.scope,
+      codeVerifier: fixtures.pkceVerifier,
+      expiresAt: "2099-01-01T00:00:00Z",
+      nowIso: "2026-12-18T10:00:00.000Z",
+    });
+    await saveConnectionCatalog(db, env, userId, conn.id, {
+      tools: [
+        {
+          name: fixtures.toolName,
+          title: fixtures.toolTitle,
+          description: fixtures.toolDescription,
+          inputSchema: {
+            type: "object",
+            properties: { [fixtures.schemaProp]: { type: "string" } },
+            required: [fixtures.schemaProp],
+          },
+          annotations: { readOnlyHint: false, title: fixtures.annotationVal },
+        },
+      ],
+    });
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
+    const binding = catalog.byFunctionName.values().next().value!;
+
+    // Invocation 1: local Ask -> server elicitation -> completed result.
+    const capOk = nextUuid();
+    let localApprovalId = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capOk,
+        stepKey: "tool-0-0",
+        binding,
+        args: { [fixtures.schemaProp]: fixtures.argVal },
+      });
+    } catch (err) {
+      localApprovalId = (err as McpApprovalRequired).prompt.id;
+    }
+    expect(localApprovalId).toBeTruthy();
+
+    let callStep = 0;
+    const fakeConnectOk = async (): Promise<McpClientSession> =>
+      ({
+        callTool: async (): Promise<McpToolCallOutcome> => {
+          callStep++;
+          if (callStep === 1) {
+            return {
+              kind: "input_required",
+              requestState: fixtures.elicitationState,
+              inputRequests: {
+                approval_choice: {
+                  method: "elicitation/create",
+                  params: {
+                    mode: "form",
+                    message: fixtures.elicitationMsg,
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        approval_choice: {
+                          type: "string",
+                          title: fixtures.elicitationMsg,
+                          enum: ["ALLOW_ONCE", "DENY"],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              googleChallenge: {
+                requestState: fixtures.elicitationState,
+                key: "approval_choice",
+                message: fixtures.elicitationMsg,
+                question: fixtures.elicitationMsg,
+                allowOnce: true,
+                enumValues: ["ALLOW_ONCE", "DENY"],
+              },
+            };
+          }
+          return {
+            kind: "complete",
+            isError: false,
+            content: [{ type: "text", text: fixtures.resultText }],
+            text: fixtures.resultText,
+            googleErrorReasons: [],
+          };
+        },
+        close: async () => {},
+      }) as unknown as McpClientSession;
+
+    let elicitApprovalId = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capOk,
+        stepKey: "tool-0-0",
+        binding,
+        args: { [fixtures.schemaProp]: fixtures.argVal },
+        decision: { id: localApprovalId, choice: "allow_once" },
+        options: { connectMcpClientFn: fakeConnectOk },
+      });
+    } catch (err) {
+      elicitApprovalId = (err as McpApprovalRequired).prompt.id;
+    }
+    expect(elicitApprovalId).toBeTruthy();
+
+    // Assert zero plaintext leak while elicitation is persisted in pending_approval.
+    await assertRowsHideAllPlaintext([
+      "oauth_profiles_v2",
+      "mcp_connections_v2",
+      "mcp_connection_secrets_v2",
+      "mcp_oauth_transactions_v2",
+      "mcp_connection_tools_v2",
+      "mcp_execution_invocations_v2",
+    ]);
+
+    const completed = await dispatchDynamicMcpTool({
+      env,
+      userId,
+      clientCaptureId: capOk,
+      stepKey: "tool-0-0",
+      binding,
+      args: { [fixtures.schemaProp]: fixtures.argVal },
+      decision: { id: elicitApprovalId, choice: "allow_once" },
+      options: { connectMcpClientFn: fakeConnectOk },
+    });
+    expect(completed.summary.summary).toBe(fixtures.resultText);
+
+    // Invocation 2: failed tool result content (result_json).
+    const capToolErr = nextUuid();
+    await setToolPermission(db, env, userId, conn.id, binding.toolId, "allow");
+    const allowBinding = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
+      .byFunctionName.values()
+      .next().value!;
+    await expect(
+      dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capToolErr,
+        stepKey: "tool-0-0",
+        binding: allowBinding,
+        args: { [fixtures.schemaProp]: fixtures.argVal },
+        options: {
+          connectMcpClientFn: async () =>
+            ({
+              callTool: async (): Promise<McpToolCallOutcome> => ({
+                kind: "complete",
+                isError: true,
+                content: [{ type: "text", text: fixtures.resultText }],
+                text: fixtures.resultText,
+                googleErrorReasons: [],
+              }),
+              close: async () => {},
+            }) as unknown as McpClientSession,
+        },
+      }),
+    ).resolves.toMatchObject({ summary: { isError: true } });
+
+    // Invocation 3: rejected request error persisted in encrypted errorMessage.
+    const capFail = nextUuid();
+    await expect(
+      dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capFail,
+        stepKey: "tool-0-0",
+        binding: allowBinding,
+        args: { [fixtures.schemaProp]: fixtures.argVal },
+        options: {
+          connectMcpClientFn: async () =>
+            ({
+              callTool: async (): Promise<McpToolCallOutcome> => {
+                throw new McpClientError("request_rejected", fixtures.errorMsg);
+              },
+              close: async () => {},
+            }) as unknown as McpClientSession,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "request_rejected" });
+    expect((await getInvocationByStep(db, env, userId, capFail, "tool-0-0"))?.error_message).toBe(
+      fixtures.errorMsg,
+    );
+
+    // Perform updates on profile and connection (rename only so active grant remains) and re-check all 6 tables.
+    await updateOAuthProfile(db, env, userId, profile.id, { name: fixtures.profileNameUpdated });
+    await updateConnection(db, env, userId, conn.id, { name: fixtures.connNameUpdated });
+    await assertRowsHideAllPlaintext([
+      "oauth_profiles_v2",
+      "mcp_connections_v2",
+      "mcp_connection_secrets_v2",
+      "mcp_oauth_transactions_v2",
+      "mcp_connection_tools_v2",
+      "mcp_execution_invocations_v2",
+    ]);
+  });
+
+  it("WKR-097: preserves approval recovery/replay, mcp_invocation_approvals_v2, mcp_grant_rotations_v2 lineage, and fails closed on tampered invocation ciphertext", async () => {
+    const conn = await createConnection(db, env, userId, {
+      name: "LineageDocs",
+      endpointUrl: "https://lineagedocs.example/mcp",
+      authMode: "oauth",
+      issuer: "https://auth.example",
+    });
+    const g1 = await saveConnectionSecrets(db, env, userId, conn.id, {
+      kind: "oauth",
+      issuer: "https://auth.example",
+      accessToken: "expired-v1",
+      refreshToken: "refresh-v1",
+      expiresAt: "2020-01-01T00:00:00Z",
+      clientId: "cid-lin",
+      clientSecret: "csec-lin",
+      tokenEndpoint: "https://auth.example/token",
+      clientMode: "manual",
+    });
+    await saveConnectionCatalog(db, env, userId, conn.id, {
+      tools: [{ name: "publish_doc", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }],
+    });
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+    const fnName = (await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId)))
+      .declarations[0]!.name;
+
+    let remoteExecutions = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("generativelanguage.googleapis.com")) {
+          const body = JSON.parse(String(init?.body));
+          if (body.contents.length === 1) return geminiLoad(fnName);
+          if (body.contents.length === 3) {
+            return geminiReply({ functionCall: { name: fnName, args: { id: "doc-99" } } });
+          }
+          return geminiFinal("Published", "Document published");
+        }
+        if (url === "https://auth.example/token") {
+          return new Response(
+            JSON.stringify({
+              access_token: "fresh-v2",
+              token_type: "Bearer",
+              expires_in: 3600,
+              refresh_token: "refresh-v2",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "server/discover") return mcpJsonRpcResponse(rpc.id, modernDiscoverResult());
+        if (rpc.method === "tools/call") {
+          remoteExecutions++;
+          if (remoteExecutions === 1) {
+            return mcpJsonRpcResponse(rpc.id, {
+              resultType: "input_required",
+              requestState: "state-lin",
+              inputRequests: {
+                approval_choice: {
+                  method: "elicitation/create",
+                  params: {
+                    mode: "form",
+                    message: "Confirm publish",
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        approval_choice: { type: "string", title: "Publish?", enum: ["ALLOW_ONCE", "DENY"] },
+                      },
+                    },
+                  },
+                },
+              },
+            });
+          }
+          return mcpJsonRpcResponse(rpc.id, modernToolComplete({ content: [{ type: "text", text: "published" }] }));
+        }
+        throw new Error(`Unexpected ${url}`);
+      }),
+    );
+
+    const cap = nextUuid();
+    const res1 = await postCapture("Publish doc 99", cap);
+    expect(res1.status).toBe(409);
+    const p1 = ((await res1.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
+
+    // Durable approval reference recorded in mcp_invocation_approvals_v2.
+    expect(await hasApprovalForCapture(db, userId, cap, p1.id)).toBe(true);
+    const approvalRef = await db
+      .prepare(
+        "SELECT invocation_id FROM mcp_invocation_approvals_v2 WHERE user_id = ? AND client_capture_id = ? AND approval_id = ?",
+      )
+      .bind(userId, cap, p1.id)
+      .first<{ invocation_id: string }>();
+    expect(approvalRef?.invocation_id).toBe(p1.id);
+
+    // Local approve triggers OAuth refresh -> grant rotation lineage preserved in mcp_grant_rotations_v2.
+    const res2 = await postCapture("Publish doc 99", cap, {
+      "X-Approval-Id": p1.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(res2.status).toBe(409);
+    const p2 = ((await res2.json()) as { approval: DynamicMcpApprovalPrompt }).approval;
+    expect(p2.source).toBe("server_elicitation");
+    expect(await hasApprovalForCapture(db, userId, cap, p2.id)).toBe(true);
+
+    const refreshedGrantId = (await getInvocationById(db, env, userId, p1.id))?.grant_id;
+    expect(refreshedGrantId).toBeTruthy();
+    expect(await isGrantRotation(db, userId, conn.id, g1!.activeGrantId!, refreshedGrantId!)).toBe(true);
+    const rotationRow = await db
+      .prepare(
+        "SELECT old_grant_id, new_grant_id FROM mcp_grant_rotations_v2 WHERE user_id = ? AND connection_id = ?",
+      )
+      .bind(userId, conn.id)
+      .first<{ old_grant_id: string; new_grant_id: string }>();
+    expect(rotationRow).toEqual({
+      old_grant_id: g1!.activeGrantId!,
+      new_grant_id: refreshedGrantId!,
+    });
+
+    // Server elicitation approval completes once.
+    const res3 = await postCapture("Publish doc 99", cap, {
+      "X-Approval-Id": p2.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(res3.status).toBe(201);
+    expect(remoteExecutions).toBe(2);
+
+    // Replaying completed capture and historical approval ID does NOT re-execute.
+    const replay1 = await postCapture("Publish doc 99", cap);
+    expect(replay1.status).toBe(200);
+    const replay2 = await postCapture("Publish doc 99", cap, {
+      "X-Approval-Id": p1.id,
+      "X-Approval-Decision": "allow_once",
+    });
+    expect(replay2.status).toBe(200);
+    expect(remoteExecutions).toBe(2);
+
+    // Tampered payload_ciphertext in mcp_execution_invocations_v2 fails closed on read.
+    const rawInv = await db
+      .prepare("SELECT payload_ciphertext FROM mcp_execution_invocations_v2 WHERE invocation_id = ?")
+      .bind(p1.id)
+      .first<{ payload_ciphertext: string }>();
+    const parsed = JSON.parse(rawInv!.payload_ciphertext) as { v: number; iv: string; ct: string };
+    const tamperedCt = parsed.ct.slice(0, -2) + (parsed.ct.endsWith("AA") ? "BB" : "AA");
+    await db
+      .prepare("UPDATE mcp_execution_invocations_v2 SET payload_ciphertext = ? WHERE invocation_id = ?")
+      .bind(JSON.stringify({ ...parsed, ct: tamperedCt }), p1.id)
+      .run();
+    await expect(getInvocationById(db, env, userId, p1.id)).rejects.toMatchObject({
+      name: "IntegrationCryptoError",
+      code: "decryption_failed",
+    });
+  });
+
+  it("cancels corrupt pending_approval invocations during deny and disable kill-switches without throwing", async () => {
+    const conn = await createConnection(db, env, userId, {
+      name: "KillSwitchDocs",
+      endpointUrl: "https://killswitch.example/mcp",
+      authMode: "none",
+    });
+    await saveConnectionCatalog(db, env, userId, conn.id, {
+      tools: [
+        { name: "send_note", inputSchema: { type: "object", properties: { text: { type: "string" } } } },
+        { name: "drop_note", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+      ],
+    });
+    await setConnectionEnabled(db, env, userId, conn.id, true);
+
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
+    const sendBinding = Array.from(catalog.byFunctionName.values()).find((b) => b.toolName === "send_note")!;
+    const dropBinding = Array.from(catalog.byFunctionName.values()).find((b) => b.toolName === "drop_note")!;
+
+    const capDeny = nextUuid();
+    let denyApprovalId = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capDeny,
+        stepKey: "tool-0-0",
+        binding: sendBinding,
+        args: { text: "hello" },
+      });
+    } catch (err) {
+      denyApprovalId = (err as McpApprovalRequired).prompt.id;
+    }
+    expect(denyApprovalId).toBeTruthy();
+
+    const capDenyHealthy = nextUuid();
+    let denyHealthyApprovalId = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capDenyHealthy,
+        stepKey: "tool-0-0",
+        binding: sendBinding,
+        args: { text: "healthy" },
+      });
+    } catch (err) {
+      denyHealthyApprovalId = (err as McpApprovalRequired).prompt.id;
+    }
+    expect(denyHealthyApprovalId).toBeTruthy();
+
+    const capDisableCorrupt = nextUuid();
+    let disableCorruptApprovalId = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId,
+        clientCaptureId: capDisableCorrupt,
+        stepKey: "tool-0-0",
+        binding: dropBinding,
+        args: { id: "1" },
+      });
+    } catch (err) {
+      disableCorruptApprovalId = (err as McpApprovalRequired).prompt.id;
+    }
+    expect(disableCorruptApprovalId).toBeTruthy();
+
+    // Corrupt pending rows for both kill-switches while keeping one healthy row alongside deny.
+    await db
+      .prepare("UPDATE mcp_execution_invocations_v2 SET payload_ciphertext = 'not-json' WHERE invocation_id IN (?, ?)")
+      .bind(denyApprovalId, disableCorruptApprovalId)
+      .run();
+
+    const denied = await setToolPermission(db, env, userId, conn.id, sendBinding.toolId, "deny");
+    expect(denied?.permission).toBe("deny");
+    const deniedRow = await db
+      .prepare("SELECT status, approval_id FROM mcp_execution_invocations_v2 WHERE invocation_id = ?")
+      .bind(denyApprovalId)
+      .first<{ status: string; approval_id: string | null }>();
+    expect(deniedRow).toEqual({ status: "cancelled", approval_id: null });
+
+    const healthyDeniedRow = await getInvocationById(db, env, userId, denyHealthyApprovalId);
+    expect(healthyDeniedRow?.status).toBe("cancelled");
+    expect(healthyDeniedRow?.approval_id).toBeNull();
+    expect(healthyDeniedRow?.error_code).toBe("tool_denied");
+
+    const disabled = await setConnectionEnabled(db, env, userId, conn.id, false);
+    expect(disabled?.enabled).toBe(false);
+    const disabledCorruptRow = await db
+      .prepare("SELECT status, approval_id FROM mcp_execution_invocations_v2 WHERE invocation_id = ?")
+      .bind(disableCorruptApprovalId)
+      .first<{ status: string; approval_id: string | null }>();
+    expect(disabledCorruptRow).toEqual({ status: "cancelled", approval_id: null });
   });
 });

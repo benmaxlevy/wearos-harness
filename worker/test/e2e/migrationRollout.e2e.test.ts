@@ -9,11 +9,14 @@ import {
   getInvocationById,
 } from "../../src/integrations/journal";
 import {
+  createConnection,
   listEnabledCatalogToolsForUser,
   listConnections,
   listConnectionTools,
   listOAuthProfiles,
   revokeConnectionGrant,
+  saveConnectionCatalog,
+  setToolPermission,
 } from "../../src/integrations/registry";
 import { buildDynamicToolCatalog } from "../../src/integrations/schema";
 import type { CaptureResponse } from "../../src/types/capture";
@@ -328,7 +331,7 @@ afterEach(() => {
   expect(geminiQueue).toEqual([]);
 });
 
-it("applies migrations 0001 through 0021 in order with expected tables, indexes, and constraints", async () => {
+it("applies migrations 0001 through 0022 in order with expected tables, indexes, and constraints", async () => {
   const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -354,6 +357,7 @@ it("applies migrations 0001 through 0021 in order with expected tables, indexes,
     "0019_capture_stop.sql",
     "0020_output_tokens.sql",
     "0021_remove_gemini_grounding.sql",
+    "0022_mcp_encrypted_schema.sql",
   ]);
 
   const tableRows = await db
@@ -383,6 +387,15 @@ it("applies migrations 0001 through 0021 in order with expected tables, indexes,
     "capture_journal_steps",
     "outbox",
     "mcp_invocation_approvals",
+    "oauth_profiles_v2",
+    "mcp_connections_v2",
+    "mcp_connection_secrets_v2",
+    "mcp_oauth_transactions_v2",
+    "mcp_connection_tools_v2",
+    "mcp_execution_invocations_v2",
+    "mcp_invocation_approvals_v2",
+    "mcp_grant_rotations_v2",
+    "mcp_encryption_migration_state",
     "memories", "memory_tags", "memory_mutation_replay", "memory_index_work", "memory_index_leases", "memory_fts",
     "assistant_memories", "assistant_memory_fts", "assistant_memory_index_work",
     "assistant_memory_index_leases", "assistant_memory_mutation_replay", "assistant_memory_imports", "assistant_memory_plans", "assistant_memory_target_evidence",
@@ -418,6 +431,13 @@ it("applies migrations 0001 through 0021 in order with expected tables, indexes,
     "idx_capture_state_expires_at",
     "idx_capture_steps_expires_at",
     "idx_mcp_invocation_approvals_capture",
+    "idx_oauth_profiles_v2_user_id",
+    "idx_mcp_connections_v2_user_id",
+    "idx_mcp_connection_tools_v2_conn",
+    "idx_mcp_exec_v2_approval_id",
+    "idx_mcp_exec_v2_user_conn_tool_status",
+    "idx_mcp_exec_v2_user_capture",
+    "idx_mcp_invocation_approvals_v2_capture",
     "idx_assistant_memory_work_due",
     "idx_assistant_memory_replay_memory",
   ]) {
@@ -471,6 +491,29 @@ it("applies migrations 0001 through 0021 in order with expected tables, indexes,
     db
       .prepare(
         "INSERT INTO mcp_grant_rotations (user_id, connection_id, old_grant_id, new_grant_id, created_at) VALUES ('missing-user', 'missing-conn', 'g1', 'g2', '2026-01-01T00:00:00Z')",
+      )
+      .run(),
+  ).rejects.toThrow(/FOREIGN KEY/i);
+
+  // Verify v2 CHECK and FK constraints
+  const v2Conn = await createConnection(db, env, checkUser, {
+    name: "Check Conn V2",
+    endpointUrl: "https://check-v2.example.com/mcp",
+    authMode: "none",
+    nowIso: "2026-01-01T00:00:00Z",
+  });
+  await expect(
+    db
+      .prepare(
+        "INSERT INTO mcp_grant_rotations_v2 (user_id, connection_id, old_grant_id, new_grant_id, created_at) VALUES (?, ?, 'g1', 'g1', '2026-01-01T00:00:00Z')",
+      )
+      .bind(checkUser, v2Conn.id)
+      .run(),
+  ).rejects.toThrow(/CHECK/i);
+  await expect(
+    db
+      .prepare(
+        "INSERT INTO mcp_grant_rotations_v2 (user_id, connection_id, old_grant_id, new_grant_id, created_at) VALUES ('missing-user', 'missing-conn', 'g1', 'g2', '2026-01-01T00:00:00Z')",
       )
       .run(),
   ).rejects.toThrow(/FOREIGN KEY/i);
@@ -616,7 +659,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(lastNotesAuth).toBe(`Bearer ${NOTES_BEARER_TOKEN}`);
 
   // Read-only tools auto-allow; write and unknown tools default to Ask
-  const notesTools = await listConnectionTools(db, linked.user_id, notesConnId);
+  const notesTools = await listConnectionTools(db, env, linked.user_id, notesConnId);
   expect(notesTools.map((t) => [t.toolName, t.permission]).sort()).toEqual([
     ["delete_note_perm", "ask"],
     ["read_note", "allow"],
@@ -639,7 +682,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
     env,
   );
   expect(createProfile.status).toBe(303);
-  const profiles = await listOAuthProfiles(db, linked.user_id);
+  const profiles = await listOAuthProfiles(db, env, linked.user_id);
   expect(profiles).toHaveLength(1);
   const profileId = profiles[0]!.id;
 
@@ -691,16 +734,20 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   await startOAuth();
 
   // 6. Capture generated function aliases before denying delete_note_perm, then edit permissions
-  const conns = await listConnections(db, linked.user_id);
+  const conns = await listConnections(db, env, linked.user_id);
   expect(conns).toHaveLength(2);
-  const setPerm = (connId: string, toolName: string, permission: "deny" | "ask" | "allow") =>
-    app.request(
+  const setPerm = async (connId: string, toolName: string, permission: "deny" | "ask" | "allow") => {
+    const tools = await listConnectionTools(db, env, linked.user_id, connId);
+    const tool = tools.find((entry) => entry.toolName === toolName);
+    if (!tool) throw new Error(`Missing tool ${toolName} on connection ${connId}`);
+    return app.request(
       `${ORIGIN}/setup/integrations/${connId}/tools/permission`,
-      formPost({ csrf_token: csrf, tool_name: toolName, permission }, jar.header()),
+      formPost({ csrf_token: csrf, tool_id: tool.toolId, permission }, jar.header()),
       env,
     );
+  };
   const listDeclaredToolNames = async (captureId: string): Promise<string[]> => {
-    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, linked.user_id));
+    const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, linked.user_id));
     const selectedNames = catalog.declarations.map((declaration) => declaration.name);
     geminiQueue.push([
       toolCall("load_tools", { tool_names: selectedNames }),
@@ -845,7 +892,7 @@ it("completes the fresh deployment flow from sign-in and pairing through auth mo
   expect(taskMutations).toEqual(["task:create"]);
 
   // 11. Reconnect flow: revoked grant surfaces connection_authorization_required, browser reconnect restores access
-  await revokeConnectionGrant(db, linked.user_id, tasksConnId);
+  await revokeConnectionGrant(db, env, linked.user_id, tasksConnId);
   geminiQueue.push([toolCall(createTaskFnName!, { title: "After reconnect" })]);
   const authErrRes = await postCapture("550e8400-e29b-41d4-a716-446655440106", "Add task after reconnect");
   expect(authErrRes.status).toBe(403);
@@ -892,38 +939,39 @@ it("claims direct and approved invocations atomically across concurrent Worker c
     .prepare("INSERT INTO users (user_id, google_sub, created_at, updated_at) VALUES (?, ?, ?, ?)")
     .bind(userId, `sub_${userId}`, nowIso, nowIso)
     .run();
-  await db
-    .prepare(
-      `INSERT INTO mcp_connections (
-         id, user_id, name, endpoint_url, endpoint_host, auth_mode, status, enabled,
-         scopes_json, active_grant_id, catalog_revision, created_at, updated_at
-       ) VALUES (?, ?, 'Race MCP', 'https://race.example.com/mcp', 'race.example.com', 'none', 'connected', 1, '[]', NULL, 1, ?, ?)`,
-    )
-    .bind("conn-race", userId, nowIso, nowIso)
-    .run();
-  await db
-    .prepare(
-      `INSERT INTO mcp_connection_tools (
-         user_id, connection_id, tool_name, input_schema_json, material_hash,
-         catalog_revision, permission, present_in_catalog, updated_at
-       ) VALUES (?, 'conn-race', 'send_ping', '{"type":"object"}', 'hash-v1', 1, 'allow', 1, ?)`,
-    )
-    .bind(userId, nowIso)
-    .run();
+  const raceConn = await createConnection(db, env, userId, {
+    name: "Race MCP",
+    endpointUrl: "https://race.example.com/mcp",
+    authMode: "none",
+    nowIso,
+  });
+  await saveConnectionCatalog(db, env, userId, raceConn.id, {
+    tools: [
+      {
+        name: "send_ping",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: false },
+      },
+    ],
+    fetchedAt: nowIso,
+  });
+  const seededTool = (await listConnectionTools(db, env, userId, raceConn.id))[0]!;
+  const raceTool = (await setToolPermission(db, env, userId, raceConn.id, seededTool.toolId, "allow", nowIso))!;
 
   const directClaims = await Promise.all(
     Array.from({ length: 5 }, (_, idx) =>
-      claimDirectInvocation(db, {
+      claimDirectInvocation(db, env, {
         invocationId: `direct-${idx}`,
         userId,
         clientCaptureId: "cap-direct-race",
         stepKey: "tool-0-0",
-        connectionId: "conn-race",
-        connectionName: "Race MCP",
+        connectionId: raceConn.id,
+        connectionName: raceConn.name,
         grantId: null,
-        catalogRevision: 1,
+        catalogRevision: raceTool.catalogRevision,
+        toolId: raceTool.toolId,
         toolName: "send_ping",
-        materialHash: "hash-v1",
+        materialHash: raceTool.materialHash,
         argumentsJson: "{}",
         isReadOnly: false,
         nowIso,
@@ -933,24 +981,25 @@ it("claims direct and approved invocations atomically across concurrent Worker c
   expect(directClaims.filter((c) => c.claimed)).toHaveLength(1);
   expect(directClaims.filter((c) => !c.claimed && c.reason === "already_exists")).toHaveLength(4);
 
-  const pending = await createPendingApprovalInvocation(db, {
+  const pending = await createPendingApprovalInvocation(db, env, {
     invocationId: "pending-race-1",
     userId,
     clientCaptureId: "cap-approved-race",
     stepKey: "tool-0-0",
-    connectionId: "conn-race",
-    connectionName: "Race MCP",
+    connectionId: raceConn.id,
+    connectionName: raceConn.name,
     grantId: null,
-    catalogRevision: 1,
+    catalogRevision: raceTool.catalogRevision,
+    toolId: raceTool.toolId,
     toolName: "send_ping",
-    materialHash: "hash-v1",
+    materialHash: raceTool.materialHash,
     argumentsJson: "{}",
     isReadOnly: false,
     nowIso,
   });
   const approvedClaims = await Promise.all(
     Array.from({ length: 5 }, () =>
-      claimApprovedInvocation(db, {
+      claimApprovedInvocation(db, env, {
         userId,
         invocationId: pending.invocation_id,
         approvalId: pending.approval_id!,
@@ -961,7 +1010,7 @@ it("claims direct and approved invocations atomically across concurrent Worker c
   expect(approvedClaims.filter((c) => c.claimed)).toHaveLength(1);
   expect(approvedClaims.filter((c) => !c.claimed && c.reason === "conflict")).toHaveLength(4);
 
-  const stored = await getInvocationById(db, userId, pending.invocation_id);
+  const stored = await getInvocationById(db, env, userId, pending.invocation_id);
   expect(stored?.status).toBe("claimed");
   expect(stored?.local_approved).toBe(1);
   expect(stored?.approval_id).toBeNull();

@@ -281,13 +281,13 @@ function toDeviceView(row: DeviceRow): SetupDeviceView {
 }
 
 async function buildSignedInViewModel(
-  _env: Env,
+  env: Env,
   db: D1Database,
   session: SetupSessionWithUser,
   notice?: SetupNotice,
 ): Promise<Extract<SetupPageViewModel, { signedIn: true }>> {
   const [connections, deviceRows] = await Promise.all([
-    listConnections(db, session.user_id),
+    listConnections(db, env, session.user_id),
     listDevicesByUserId(db, session.user_id),
   ]);
   return {

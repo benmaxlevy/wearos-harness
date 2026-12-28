@@ -193,7 +193,7 @@ function getSystemText(body: Record<string, unknown>): string {
 }
 
 async function toolFnName(toolName: string): Promise<string> {
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
   const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
   if (!match) throw new Error(`No dynamic binding for ${toolName}`);
   return match.functionName;
@@ -490,9 +490,9 @@ describe("runCaptureAgent streaming events", () => {
     expect(conn.connection.id).toBeTruthy();
 
     const listFn = await toolFnName("list_tasks");
-    const tasksCatalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+    const tasksCatalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
     const listBinding = tasksCatalog.byFunctionName.get(listFn)!;
-    await setToolPermission(db, userId, listBinding.connectionId, listBinding.toolName, "ask");
+    await setToolPermission(db, env, userId, listBinding.connectionId, listBinding.toolId, "ask");
 
     const { journal, store } = makeMemoryJournal();
     const events: CaptureStreamEvent[] = [];

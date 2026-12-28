@@ -3,6 +3,7 @@ import { app } from "../../src/index";
 import { sha256Hex } from "../../src/auth";
 import { claimCaptureState, getCaptureState, releaseCaptureLease } from "../../src/db";
 import { listEnabledCatalogToolsForUser } from "../../src/integrations/registry";
+import { decryptIntegrationRowJson, validateExecutionInvocationPayload } from "../../src/integrations/crypto";
 import { buildDynamicToolCatalog } from "../../src/integrations/schema";
 import type { CaptureApprovalRequiredPayload, CaptureResponse, CaptureStreamEvent } from "../../src/types/capture";
 import type { Env } from "../../src/types/env";
@@ -298,7 +299,7 @@ async function connectGoogle(
     expiresAt: options.expiresAt,
     permissions: options.calendarPermissions,
   });
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, targetUserId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, targetUserId));
   const fn = (toolName: string) => {
     const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
     if (!match) throw new Error(`Missing tool ${toolName}`);
@@ -623,11 +624,19 @@ it("streams audio capture end-to-end with early transcript before paused tool co
     expect(row.value_json).not.toContain("Provisional lunch question");
   }
   const mcpRows = await db
-    .prepare("SELECT arguments_json FROM mcp_execution_invocations WHERE user_id = ? AND client_capture_id = ?")
+    .prepare(
+      "SELECT invocation_id, key_version, payload_ciphertext FROM mcp_execution_invocations_v2 WHERE user_id = ? AND client_capture_id = ?",
+    )
     .bind(userId, captureId)
-    .all<{ arguments_json: string }>();
+    .all<{ invocation_id: string; key_version: string; payload_ciphertext: string }>();
   expect(mcpRows.results).toHaveLength(1);
-  expect(mcpRows.results[0]?.arguments_json).not.toContain("transcript");
+  const decryptedPayload = await decryptIntegrationRowJson(
+    env,
+    { keyVersion: mcpRows.results[0]!.key_version, ciphertext: mcpRows.results[0]!.payload_ciphertext },
+    { table: "mcp_execution_invocations_v2", userId, invocationId: mcpRows.results[0]!.invocation_id },
+    validateExecutionInvocationPayload,
+  );
+  expect(decryptedPayload.argumentsJson).not.toContain("transcript");
   for (const body of outboundMcpBodies) {
     expect(body).not.toContain("Provisional lunch question");
   }

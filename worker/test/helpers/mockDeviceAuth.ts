@@ -11,7 +11,7 @@ export function mockDeviceAuth() {
           return { bind: () => ({ first: async () => null }) };
         }
         if (/conversations/.test(query)) return { bind: () => ({}) };
-        if (/mcp_connection_tools/.test(query)) {
+        if (/mcp_connection_tools_v2/.test(query)) {
           return { bind: () => ({ all: async () => ({ results: [] }) }) };
         }
         throw new Error("Unexpected device auth query");

@@ -2202,7 +2202,7 @@ Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use on
 
 ### `WKR-096` — Define encrypted row payloads and replacement D1 schema
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** None
 - **Files:** `worker/src/types/integrations.ts`, `worker/src/integrations/crypto.ts`, `worker/migrations/`, crypto and schema tests.
 - Reuse the AES-256-GCM JSON helpers, `INTEGRATION_ENCRYPTION_KEY` and rotation keyring `INTEGRATION_ENCRYPTION_KEYS`. Version each payload and bind it to the user, table, stable record identity and key version through authenticated additional data.
@@ -2212,7 +2212,7 @@ Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use on
 
 ### `WKR-097` — Encrypt integration reads and writes across all six tables
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** WKR-096
 - **Files:** `worker/src/integrations/`, related D1 callers, `worker/src/types/`, registry, auth and dispatcher tests.
 - Centralize encryption and decryption in the storage layer. Validate decrypted payloads and fail closed. Replace plaintext SQL comparisons such as `endpoint_url = ?` with conditional updates using record revisions.
@@ -2232,7 +2232,7 @@ Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use on
 
 ### `WKR-098` — Treat the full MCP endpoint as a secret
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** WKR-097
 - **Files:** Integration routes, dashboard templates, OAuth discovery, outbound transport, diagnostics and `worker/test/integrationsDashboard.test.ts`.
 - Show a saved-endpoint indicator and an empty replacement input. A blank edit retains the saved URL. Require a URL on creation. Validate replacements and preserve credential invalidation when the endpoint changes.
@@ -2241,7 +2241,7 @@ Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use on
 
 ### `WKR-099` — Migrate existing records once during maintenance
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** WKR-096, WKR-097, WKR-098
 - **Files:** `worker/migrations/`, migration command and Worker-side migration logic, `worker/test/e2e/migrationRollout.e2e.test.ts`.
 - Provide one operator command for the coordinated cutover. Pause and drain all affected writers, including background work. Establish a recoverable backup and validate access to all required key versions before copying data.
@@ -2252,9 +2252,19 @@ Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use on
 
 ### `WKR-100` — Verify and document the single-release rollout
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** WKR-096, WKR-097, WKR-098, WKR-099
 - **Files:** `.github/workflows/cd.yml`, `worker/test/`, `README.md`, `docs/design-doc.md`.
 - Coordinate the existing migrations-before-deploy pipeline with WKR-099. Document the exact maintenance, backup, migration, deployment, smoke test and recovery commands. Cover failure on either side of cutover and historical plaintext backup retention.
 - Rehearse fresh installation and upgrade locally with mocked external calls. Seed distinctive values in all six tables and inspect the final D1 schema and raw rows for leaks. Check dashboard output, errors, logs and model requests for endpoint secrets.
 - **Acceptance:** Run `cd worker && npm run typecheck && npm test`. Record results for the migration rehearsal, rollback drill, key rotation, OAuth, token and unauthenticated connections, tool permissions, approvals and replay. Verify normal requests and scheduled jobs perform no legacy migration work.
+
+#### Wave 29 Verification Summary
+
+- `cd worker && npm run typecheck && npm test`: passed (`tsc --noEmit` 0 errors; **57/57** test files, **560/560** tests passed).
+- `npx wrangler d1 migrations apply wearos-harness --local`: all **22/22** migrations (`0001`–`0022`) applied cleanly.
+- **Cutover completed (`2026-12-28`):** Migrated and verified all **252/252** production rows inside Cloudflare (`INTEGRATION_ENCRYPTION_KEY` untouched, `foreignKeyViolations: 0`, all 8 legacy plaintext tables dropped, `mcp_encryption_migration_state = 'completed'`), deployed version `fbd5cf2e-ca9b-456b-b136-f72d58409ed7` (`/health` → `{"status":"ok"}`), and removed all disposable migration code (`migration.ts`, `scripts/migrate-integrations.mjs`, `mcp-encryption-migration.test.ts`, backup dump). Also removed the redundant `· path and query hidden` UI disclosure.
+- User-confirmed choices: disposable local CLI migration over `wrangler d1 execute` (no HTTP endpoint, no session cookie, no `wrangler.migrate.toml`), `.github/workflows/cd.yml` left unchanged with runbook ordering, and `endpointHost` (`url.host`) kept visible in dashboard UI and model tool summaries while encrypted at rest.
+- Review feedback loop (2 sweeps) caught and resolved:
+  - Sweep 1: atomic `cutover` constraint guard placed before any `DROP TABLE` inside `db.batch()`, strict `tol_<uuid>` opaque `tool_id` check replacing substring check, `primaryDb(db)` reads inside `verifyAllTables`, empty `clientId` rejection in `validateOAuthProfilePayload`, and RFC 9728/8707 path caveat documented alongside `stripUrlQueryAndHash()`.
+  - Sweep 2: `saveConnectionCatalog` `metadata_key_version`/`metadata_ciphertext` CAS guard, fail-safe `buildCancelPendingInvocationStatements` fallback sweep on corrupt/missing-key rows, `markConnectionStatus` `active_grant_id` guard + `conflict` throw, v1 `isRecord(parsed)` / 16-byte GCM tag min / `__proto__` safety / tighter validators + explicit `txMetadata` picking, shared `redactUrlsInMessage` (JSON `\/`, non-HTTP schemes, removed `redirect` guard in `mcpClient.ts`), sanitized `app.onError` / `capture-routes.ts` / `dispatcher.ts` / OAuth callback & exchange errors + logged approval-invalidation failures, `collectUrlSecrets` percent-encoding & stopword/word-boundary fixes, shared `extractAuthHeaderSecrets`, retry `auth_mode` ordering, single `D1DatabaseSession` per migration phase, paginated/GC-friendly `verifyAllTables`, `already_completed_reset_forbidden` (409), hardened `migrate-integrations.mjs` validation/stall guards, and split `.sql` vs Time Travel restore wording.

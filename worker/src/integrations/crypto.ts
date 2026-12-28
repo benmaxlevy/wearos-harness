@@ -1,10 +1,19 @@
 import type {
+  EncryptedRowEnvelope,
   EncryptedSecretEnvelope,
   EncryptedSecretRecord,
   IntegrationCryptoEnv,
   IntegrationCryptoErrorCode,
   IntegrationKeyring,
+  IntegrationRowAad,
   IntegrationSecretAad,
+  McpConnectionMetadataPayload,
+  McpConnectionSecretV2Payload,
+  McpConnectionToolEncryptedPayload,
+  McpExecutionInvocationEncryptedPayload,
+  McpOAuthClientMode,
+  McpOAuthTransactionV2Payload,
+  OAuthProfileEncryptedPayload,
 } from "../types/integrations";
 import { base64UrlDecode, base64UrlEncode } from "../utils/base64";
 
@@ -12,8 +21,11 @@ const KEY_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/_-]+=*$/;
 const AES_KEY_BYTES = 32;
 const GCM_IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
 const DEFAULT_KEY_VERSION = "v1";
 const AAD_DOMAIN = "wearos-mcp-v1";
+const AAD_DOMAIN_V2 = "wearos-mcp-v2";
+const OAUTH_CLIENT_MODES = new Set<McpOAuthClientMode>(["cimd", "dcr", "profile", "manual"]);
 
 const rawKeyBytesCache = new WeakMap<CryptoKey, Uint8Array>();
 
@@ -239,13 +251,11 @@ export async function encryptIntegrationSecret(
   };
 }
 
-/** Decrypts versioned AES-256-GCM secret material, failing closed on key mismatch or AAD tampering. */
-export async function decryptIntegrationSecret(
-  env: IntegrationCryptoEnv,
+async function decryptIntegrationSecretWithKeyring(
+  keyring: IntegrationKeyring,
   encrypted: EncryptedSecretRecord,
   aad: IntegrationSecretAad,
 ): Promise<string> {
-  const keyring = await loadIntegrationKeyring(env);
   const key = keyring.keys.get(encrypted.keyVersion);
   if (!key) {
     throw new IntegrationCryptoError(
@@ -265,6 +275,7 @@ export async function decryptIntegrationSecret(
   }
 
   if (
+    !isRecord(parsed) ||
     parsed.v !== 1 ||
     typeof parsed.iv !== "string" ||
     typeof parsed.ct !== "string" ||
@@ -291,7 +302,7 @@ export async function decryptIntegrationSecret(
     );
   }
 
-  if (iv.byteLength !== GCM_IV_BYTES || ciphertext.byteLength === 0) {
+  if (iv.byteLength !== GCM_IV_BYTES || ciphertext.byteLength < GCM_TAG_BYTES) {
     throw new IntegrationCryptoError(
       "decryption_failed",
       "Encrypted integration credential payload has invalid dimensions",
@@ -314,6 +325,16 @@ export async function decryptIntegrationSecret(
   }
 }
 
+/** Decrypts versioned AES-256-GCM secret material, failing closed on key mismatch or AAD tampering. */
+export async function decryptIntegrationSecret(
+  env: IntegrationCryptoEnv,
+  encrypted: EncryptedSecretRecord,
+  aad: IntegrationSecretAad,
+): Promise<string> {
+  const keyring = await loadIntegrationKeyring(env);
+  return decryptIntegrationSecretWithKeyring(keyring, encrypted, aad);
+}
+
 /** Encrypts a JSON-serializable secret payload with AES-256-GCM and AAD binding. */
 export async function encryptIntegrationJson<T>(
   env: IntegrationCryptoEnv,
@@ -323,13 +344,13 @@ export async function encryptIntegrationJson<T>(
   return encryptIntegrationSecret(env, JSON.stringify(payload), aad);
 }
 
-/** Decrypts and parses a JSON secret payload with AES-256-GCM and AAD binding. */
-export async function decryptIntegrationJson<T>(
-  env: IntegrationCryptoEnv,
+/** Decrypts and parses a v1 JSON secret payload using a pre-loaded keyring and AAD binding. */
+export async function decryptIntegrationJsonWithKeyring<T>(
+  keyring: IntegrationKeyring,
   encrypted: EncryptedSecretRecord,
   aad: IntegrationSecretAad,
 ): Promise<T> {
-  const raw = await decryptIntegrationSecret(env, encrypted, aad);
+  const raw = await decryptIntegrationSecretWithKeyring(keyring, encrypted, aad);
   try {
     return JSON.parse(raw) as T;
   } catch {
@@ -340,6 +361,16 @@ export async function decryptIntegrationJson<T>(
   }
 }
 
+/** Decrypts and parses a JSON secret payload with AES-256-GCM and AAD binding. */
+export async function decryptIntegrationJson<T>(
+  env: IntegrationCryptoEnv,
+  encrypted: EncryptedSecretRecord,
+  aad: IntegrationSecretAad,
+): Promise<T> {
+  const keyring = await loadIntegrationKeyring(env);
+  return decryptIntegrationJsonWithKeyring<T>(keyring, encrypted, aad);
+}
+
 /** Returns true when a stored secret uses an older encryption key version than the active key. */
 export async function needsIntegrationReencryption(
   env: IntegrationCryptoEnv,
@@ -347,4 +378,388 @@ export async function needsIntegrationReencryption(
 ): Promise<boolean> {
   const keyring = await loadIntegrationKeyring(env);
   return keyVersion !== keyring.activeVersion;
+}
+
+/** Returns the active encryption key version and all loaded keyring versions. */
+export async function getIntegrationKeyVersions(
+  env: IntegrationCryptoEnv,
+): Promise<{ activeVersion: string; versions: string[] }> {
+  const keyring = await loadIntegrationKeyring(env);
+  return {
+    activeVersion: keyring.activeVersion,
+    versions: Array.from(keyring.keys.keys()),
+  };
+}
+
+/** Generates an opaque server-side identifier for a remote MCP tool. */
+export function createOpaqueToolId(): string {
+  return `tol_${crypto.randomUUID()}`;
+}
+
+function buildRowAadBytes(keyVersion: string, aad: IntegrationRowAad): Uint8Array<ArrayBuffer> {
+  let tuple: string[];
+  switch (aad.table) {
+    case "oauth_profiles_v2":
+      tuple = [AAD_DOMAIN_V2, keyVersion, aad.table, aad.userId, aad.profileId];
+      break;
+    case "mcp_connections_v2":
+      tuple = [AAD_DOMAIN_V2, keyVersion, aad.table, aad.userId, aad.connectionId];
+      break;
+    case "mcp_connection_secrets_v2":
+      tuple = [AAD_DOMAIN_V2, keyVersion, aad.table, aad.userId, aad.connectionId, aad.grantId];
+      break;
+    case "mcp_oauth_transactions_v2":
+      tuple = [
+        AAD_DOMAIN_V2,
+        keyVersion,
+        aad.table,
+        aad.userId,
+        aad.connectionId,
+        aad.transactionId,
+      ];
+      break;
+    case "mcp_connection_tools_v2":
+      tuple = [AAD_DOMAIN_V2, keyVersion, aad.table, aad.userId, aad.connectionId, aad.toolId];
+      break;
+    case "mcp_execution_invocations_v2":
+      tuple = [AAD_DOMAIN_V2, keyVersion, aad.table, aad.userId, aad.invocationId];
+      break;
+  }
+  const encoded = new TextEncoder().encode(JSON.stringify(tuple));
+  const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+  copy.set(encoded);
+  return copy;
+}
+
+/** Encrypts a v2 row payload using a pre-loaded keyring, AES-256-GCM, and table/record AAD. */
+export async function encryptIntegrationRowJsonWithKeyring<T>(
+  keyring: IntegrationKeyring,
+  payload: T,
+  aad: IntegrationRowAad,
+): Promise<EncryptedSecretRecord> {
+  const key = keyring.keys.get(keyring.activeVersion);
+  if (!key) {
+    throw new IntegrationCryptoError(
+      "unknown_key_version",
+      "Active integration encryption key could not be loaded",
+    );
+  }
+
+  const iv = new Uint8Array(new ArrayBuffer(GCM_IV_BYTES));
+  crypto.getRandomValues(iv);
+  const additionalData = buildRowAadBytes(keyring.activeVersion, aad);
+  const encodedPlaintext = new TextEncoder().encode(JSON.stringify(payload));
+
+  const ciphertextBuffer = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData },
+    key,
+    encodedPlaintext,
+  );
+
+  const envelope: EncryptedRowEnvelope = {
+    v: 2,
+    iv: base64UrlEncode(iv.buffer),
+    ct: base64UrlEncode(ciphertextBuffer),
+  };
+
+  return {
+    keyVersion: keyring.activeVersion,
+    ciphertext: JSON.stringify(envelope),
+  };
+}
+
+/** Decrypts and validates a v2 row payload using a pre-loaded keyring and table/record AAD. */
+export async function decryptIntegrationRowJsonWithKeyring<T>(
+  keyring: IntegrationKeyring,
+  encrypted: EncryptedSecretRecord,
+  aad: IntegrationRowAad,
+  validator: (value: unknown) => T,
+): Promise<T> {
+  const key = keyring.keys.get(encrypted.keyVersion);
+  if (!key) {
+    throw new IntegrationCryptoError(
+      "unknown_key_version",
+      `Integration encryption key version "${encrypted.keyVersion}" is unavailable`,
+    );
+  }
+
+  let parsed: Partial<EncryptedRowEnvelope>;
+  try {
+    parsed = JSON.parse(encrypted.ciphertext) as Partial<EncryptedRowEnvelope>;
+  } catch {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Encrypted integration row envelope is malformed",
+    );
+  }
+
+  if (
+    !isRecord(parsed) ||
+    parsed.v !== 2 ||
+    typeof parsed.iv !== "string" ||
+    typeof parsed.ct !== "string" ||
+    !parsed.iv ||
+    !parsed.ct ||
+    !BASE64_PATTERN.test(parsed.iv) ||
+    !BASE64_PATTERN.test(parsed.ct)
+  ) {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Encrypted integration row envelope is invalid",
+    );
+  }
+
+  let iv: Uint8Array<ArrayBuffer>;
+  let ciphertext: Uint8Array<ArrayBuffer>;
+  try {
+    iv = base64UrlDecode(parsed.iv);
+    ciphertext = base64UrlDecode(parsed.ct);
+  } catch {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Encrypted integration row payload could not be decoded",
+    );
+  }
+
+  if (iv.byteLength !== GCM_IV_BYTES || ciphertext.byteLength < GCM_TAG_BYTES) {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Encrypted integration row payload has invalid dimensions",
+    );
+  }
+
+  const additionalData = buildRowAadBytes(encrypted.keyVersion, aad);
+  let raw: string;
+  try {
+    const plaintextBuffer = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData },
+      key,
+      ciphertext,
+    );
+    raw = new TextDecoder().decode(plaintextBuffer);
+  } catch {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Failed to decrypt integration row payload",
+    );
+  }
+
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    throw new IntegrationCryptoError(
+      "decryption_failed",
+      "Decrypted integration row payload is malformed",
+    );
+  }
+
+  return validator(decoded);
+}
+
+/** Encrypts a v2 row payload with AES-256-GCM and table/record AAD binding. */
+export async function encryptIntegrationRowJson<T>(
+  env: IntegrationCryptoEnv,
+  payload: T,
+  aad: IntegrationRowAad,
+): Promise<EncryptedSecretRecord> {
+  const keyring = await loadIntegrationKeyring(env);
+  return encryptIntegrationRowJsonWithKeyring(keyring, payload, aad);
+}
+
+/** Decrypts and validates a v2 row payload with AES-256-GCM and table/record AAD binding. */
+export async function decryptIntegrationRowJson<T>(
+  env: IntegrationCryptoEnv,
+  encrypted: EncryptedSecretRecord,
+  aad: IntegrationRowAad,
+  validator: (value: unknown) => T,
+): Promise<T> {
+  const keyring = await loadIntegrationKeyring(env);
+  return decryptIntegrationRowJsonWithKeyring(keyring, encrypted, aad, validator);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function failPayloadValidation(context: string): never {
+  throw new IntegrationCryptoError(
+    "decryption_failed",
+    `Decrypted ${context} payload failed validation`,
+  );
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isOptionalClientMode(value: unknown): value is McpOAuthClientMode | undefined {
+  return (
+    value === undefined ||
+    (typeof value === "string" && OAUTH_CLIENT_MODES.has(value as McpOAuthClientMode))
+  );
+}
+
+/** Validates a decrypted `oauth_profiles_v2` payload. */
+export function validateOAuthProfilePayload(value: unknown): OAuthProfileEncryptedPayload {
+  if (
+    !isRecord(value) ||
+    value.v !== 1 ||
+    typeof value.name !== "string" ||
+    value.name.length === 0 ||
+    typeof value.issuer !== "string" ||
+    value.issuer.length === 0 ||
+    typeof value.clientIdMasked !== "string" ||
+    typeof value.hasClientSecret !== "boolean" ||
+    typeof value.clientId !== "string" ||
+    value.clientId.length === 0 ||
+    !isOptionalString(value.clientSecret) ||
+    value.hasClientSecret !== Boolean(value.clientSecret)
+  ) {
+    failPayloadValidation("oauth_profiles_v2");
+  }
+  return value as OAuthProfileEncryptedPayload;
+}
+
+/** Validates a decrypted `mcp_connections_v2` metadata payload. */
+export function validateConnectionMetadataPayload(value: unknown): McpConnectionMetadataPayload {
+  if (
+    !isRecord(value) ||
+    value.v !== 1 ||
+    typeof value.name !== "string" ||
+    typeof value.endpointUrl !== "string" ||
+    typeof value.endpointHost !== "string" ||
+    !isNullableString(value.issuer) ||
+    !isNullableString(value.authorizationUrl) ||
+    !isNullableString(value.tokenUrl) ||
+    !isNullableString(value.registrationEndpoint) ||
+    !isStringArray(value.scopes) ||
+    !isNullableString(value.customHeaderName) ||
+    !isNullableString(value.protocolVersion) ||
+    !isNullableString(value.lastError)
+  ) {
+    failPayloadValidation("mcp_connections_v2");
+  }
+  return value as McpConnectionMetadataPayload;
+}
+
+/** Validates a decrypted `mcp_connection_secrets_v2` payload. */
+export function validateConnectionSecretV2Payload(value: unknown): McpConnectionSecretV2Payload {
+  if (!isRecord(value) || value.v !== 1) {
+    failPayloadValidation("mcp_connection_secrets_v2");
+  }
+  if (value.kind === "token") {
+    if (
+      typeof value.token !== "string" ||
+      value.token.length === 0 ||
+      !isOptionalString(value.customHeaderName)
+    ) {
+      failPayloadValidation("mcp_connection_secrets_v2");
+    }
+    return value as McpConnectionSecretV2Payload;
+  }
+  if (value.kind === "oauth") {
+    if (
+      typeof value.issuer !== "string" ||
+      value.issuer.length === 0 ||
+      typeof value.accessToken !== "string" ||
+      value.accessToken.length === 0 ||
+      !isOptionalString(value.refreshToken) ||
+      !isOptionalString(value.tokenType) ||
+      !isOptionalString(value.expiresAt) ||
+      !isOptionalString(value.scope) ||
+      !isOptionalString(value.clientId) ||
+      !isOptionalString(value.clientSecret) ||
+      !isOptionalClientMode(value.clientMode) ||
+      !isOptionalString(value.tokenEndpoint) ||
+      !isOptionalString(value.revocationEndpoint) ||
+      (value.tokenEndpointAuthMethodsSupported !== undefined &&
+        !isStringArray(value.tokenEndpointAuthMethodsSupported)) ||
+      !isOptionalString(value.resource)
+    ) {
+      failPayloadValidation("mcp_connection_secrets_v2");
+    }
+    return value as McpConnectionSecretV2Payload;
+  }
+  failPayloadValidation("mcp_connection_secrets_v2");
+}
+
+/** Validates a decrypted `mcp_oauth_transactions_v2` payload. */
+export function validateOAuthTransactionV2Payload(value: unknown): McpOAuthTransactionV2Payload {
+  if (
+    !isRecord(value) ||
+    value.v !== 1 ||
+    typeof value.codeVerifier !== "string" ||
+    value.codeVerifier.length === 0 ||
+    typeof value.issuer !== "string" ||
+    value.issuer.length === 0 ||
+    typeof value.redirectUri !== "string" ||
+    value.redirectUri.length === 0 ||
+    typeof value.scopes !== "string" ||
+    !isOptionalString(value.clientId) ||
+    !isOptionalString(value.clientSecret) ||
+    !isOptionalClientMode(value.clientMode) ||
+    !isOptionalString(value.oauthProfileId) ||
+    !isOptionalString(value.authorizationEndpoint) ||
+    !isOptionalString(value.tokenEndpoint) ||
+    !isOptionalString(value.revocationEndpoint) ||
+    !isOptionalString(value.registrationEndpoint) ||
+    (value.tokenEndpointAuthMethodsSupported !== undefined &&
+      !isStringArray(value.tokenEndpointAuthMethodsSupported)) ||
+    !isOptionalString(value.resource) ||
+    !isOptionalString(value.resourceMetadataUrl) ||
+    !isOptionalString(value.authorizationServerUrl) ||
+    (value.issParameterSupported !== undefined &&
+      typeof value.issParameterSupported !== "boolean") ||
+    !isOptionalString(value.clientMetadataUrl) ||
+    (value.discoveryState !== undefined && !isRecord(value.discoveryState))
+  ) {
+    failPayloadValidation("mcp_oauth_transactions_v2");
+  }
+  return value as McpOAuthTransactionV2Payload;
+}
+
+/** Validates a decrypted `mcp_connection_tools_v2` payload. */
+export function validateConnectionToolPayload(value: unknown): McpConnectionToolEncryptedPayload {
+  if (
+    !isRecord(value) ||
+    value.v !== 1 ||
+    typeof value.toolName !== "string" ||
+    value.toolName.length === 0 ||
+    !isNullableString(value.title) ||
+    !isNullableString(value.description) ||
+    !isRecord(value.inputSchema) ||
+    !(value.annotations === null || isRecord(value.annotations))
+  ) {
+    failPayloadValidation("mcp_connection_tools_v2");
+  }
+  return value as McpConnectionToolEncryptedPayload;
+}
+
+/** Validates a decrypted `mcp_execution_invocations_v2` payload. */
+export function validateExecutionInvocationPayload(
+  value: unknown,
+): McpExecutionInvocationEncryptedPayload {
+  if (
+    !isRecord(value) ||
+    value.v !== 1 ||
+    typeof value.connectionName !== "string" ||
+    typeof value.toolName !== "string" ||
+    typeof value.argumentsJson !== "string" ||
+    !isNullableString(value.elicitationJson) ||
+    !isNullableString(value.resultJson) ||
+    !isNullableString(value.errorCode) ||
+    !isNullableString(value.errorMessage)
+  ) {
+    failPayloadValidation("mcp_execution_invocations_v2");
+  }
+  return value as McpExecutionInvocationEncryptedPayload;
 }

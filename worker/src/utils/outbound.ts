@@ -250,12 +250,37 @@ export function validateOutboundHeaders(headers: HeadersInit | undefined): void 
   });
 }
 
+const URL_IN_MESSAGE_PATTERN =
+  /(?:https?|wss?|sse|stdio|command|exec):(?:\/\/|\\\/\\\/)[^\s"'<>()[\]{}]+/gi;
+const INLINE_USERINFO_PATTERN = /(?:\/\/|\\\/\\\/)([^/\s\\@?#]+:[^/\s\\@?#]+)@/g;
+
+export function redactUrlForMessage(raw: string | URL): string {
+  try {
+    const parsed = raw instanceof URL ? raw : new URL(raw);
+    if (!parsed.host) return "[invalid-url]";
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "[invalid-url]";
+  }
+}
+
+export function redactUrlsInMessage(message: string): string {
+  let msg = message.replace(URL_IN_MESSAGE_PATTERN, (match) => {
+    const trimmed = match.replace(/[.,;:!?]+$/, "");
+    const suffix = match.slice(trimmed.length);
+    const normalized = trimmed.replace(/\\\//g, "/");
+    return `${redactUrlForMessage(normalized)}${suffix}`;
+  });
+  msg = msg.replace(INLINE_USERINFO_PATTERN, "//[redacted]@");
+  return msg;
+}
+
 export function validateOutboundUrlSync(rawUrl: string | URL): URL {
   let url: URL;
   try {
     url = rawUrl instanceof URL ? new URL(rawUrl.href) : new URL(rawUrl);
   } catch {
-    throw new OutboundPolicyError("invalid_url", `Invalid outbound URL: ${String(rawUrl)}`);
+    throw new OutboundPolicyError("invalid_url", `Invalid outbound URL: ${redactUrlForMessage(rawUrl)}`);
   }
 
   if (url.protocol !== "https:") {
@@ -491,7 +516,10 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
       try {
         targetUrl = new URL(location, currentUrl);
       } catch {
-        throw new OutboundPolicyError("redirect_invalid_target", `Invalid redirect Location "${location}"`);
+        throw new OutboundPolicyError(
+          "redirect_invalid_target",
+          `Invalid redirect Location "${redactUrlForMessage(location)}"`,
+        );
       }
 
       await validateOutboundUrl(targetUrl, options);
@@ -499,13 +527,13 @@ export function createSafeOutboundFetch(options?: OutboundPolicyOptions): typeof
       if (targetUrl.origin !== currentUrl.origin) {
         throw new OutboundPolicyError(
           "redirect_cross_origin",
-          `Cross-origin redirect to "${targetUrl.origin}" is blocked`,
+          `Cross-origin redirect to "${redactUrlForMessage(targetUrl)}" is blocked`,
         );
       }
       if (redirectMode === "reject") {
         throw new OutboundPolicyError(
           "redirect_not_allowed",
-          `Redirect HTTP ${response.status} to "${targetUrl.href}" is blocked by outbound policy`,
+          `Redirect HTTP ${response.status} to "${redactUrlForMessage(targetUrl)}" is blocked by outbound policy`,
         );
       }
       if (baseMethod !== "GET" && baseMethod !== "HEAD" && response.status !== 307 && response.status !== 308) {

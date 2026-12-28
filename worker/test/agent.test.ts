@@ -90,7 +90,7 @@ function createRoutingFetch(
 }
 
 async function toolFnName(toolName: string): Promise<string> {
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, userId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, userId));
   const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
   if (!match) throw new Error(`No dynamic binding for ${toolName}`);
   return match.functionName;
@@ -416,8 +416,8 @@ describe("capture agent (pure dynamic MCP)", () => {
     ]);
     expect((await runCaptureAgent(env, userId, req, journal)).failure).toMatchObject({ status: 429 });
     expect(first.mcpCalls).toHaveLength(1);
-    const tool = (await listEnabledCatalogToolsForUser(db, userId)).find(t => t.toolName === "create_task")!;
-    await setToolPermission(db, userId, tool.connectionId, tool.toolName, "deny");
+    const tool = (await listEnabledCatalogToolsForUser(db, env, userId)).find(t => t.toolName === "create_task")!;
+    await setToolPermission(db, env, userId, tool.connectionId, tool.toolId, "deny");
     const second = createRoutingFetch([
       reply({ text: JSON.stringify({ status: "ok", transcript: "one", display_summary: "Done", display_subtitle: "" }) }),
     ]);

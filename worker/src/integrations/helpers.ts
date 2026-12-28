@@ -4,16 +4,19 @@ import type {
   CatalogToolInput,
   IntegrationRegistryErrorCode,
   McpAuthMode,
-  McpConnectionRow,
+  McpConnectionMetadataPayload,
   McpConnectionStatus,
-  McpConnectionToolRow,
+  McpConnectionToolEncryptedPayload,
+  McpConnectionToolV2Row,
+  McpConnectionV2Row,
+  McpConnectionV2WithCountsRow,
   McpConnectionView,
-  McpConnectionWithCountsRow,
-  McpEnabledCatalogToolRow,
+  McpEnabledCatalogToolV2Row,
   McpEnabledCatalogToolView,
   McpToolPermission,
   McpToolView,
-  OAuthProfileRow,
+  OAuthProfileEncryptedPayload,
+  OAuthProfileV2Row,
   OAuthProfileView,
 } from "../types/integrations";
 import {
@@ -239,7 +242,7 @@ export function grantlessEnabledStatus(authMode: McpAuthMode): McpConnectionStat
 }
 
 export function assertProfileCompatible(
-  profile: OAuthProfileRow,
+  profile: { issuer: string },
   authMode: McpAuthMode,
   issuer: string | null,
 ): string {
@@ -258,6 +261,19 @@ export function assertProfileCompatible(
   return profile.issuer;
 }
 
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    return;
+  }
+  target[key] = value;
+}
+
 export function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalizeValue);
   if (value !== null && typeof value === "object") {
@@ -265,7 +281,7 @@ export function canonicalizeValue(value: unknown): unknown {
     const sorted: Record<string, unknown> = {};
     for (const key of Object.keys(record).sort()) {
       const entry = record[key];
-      if (entry !== undefined) sorted[key] = canonicalizeValue(entry);
+      if (entry !== undefined) setOwnDataProperty(sorted, key, canonicalizeValue(entry));
     }
     return sorted;
   }
@@ -280,7 +296,7 @@ function extractBehaviorAnnotations(
   for (const key of Object.keys(annotations).sort()) {
     if (key === "title") continue;
     const value = annotations[key];
-    if (value !== undefined) behavioral[key] = canonicalizeValue(value);
+    if (value !== undefined) setOwnDataProperty(behavioral, key, canonicalizeValue(value));
   }
   return behavioral;
 }
@@ -329,17 +345,6 @@ export function validateCatalogTools(tools: CatalogToolInput[]): Set<string> {
   return seenNames;
 }
 
-function parseScopesJson(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 export function parseJsonObject(raw: string): Record<string, unknown> {
   const parsed = JSON.parse(raw) as unknown;
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -347,57 +352,71 @@ export function parseJsonObject(raw: string): Record<string, unknown> {
     : {};
 }
 
-export function toOAuthProfileView(row: OAuthProfileRow): OAuthProfileView {
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function toOAuthProfileView(
+  row: OAuthProfileV2Row,
+  payload: OAuthProfileEncryptedPayload,
+): OAuthProfileView {
   return {
     id: row.id,
-    name: row.name,
-    issuer: row.issuer,
-    clientIdMasked: row.client_id_masked,
-    hasClientSecret: row.has_client_secret === 1,
+    name: payload.name,
+    issuer: payload.issuer,
+    clientIdMasked: payload.clientIdMasked,
+    hasClientSecret: payload.hasClientSecret,
     keyVersion: row.credentials_key_version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function toMcpConnectionView(row: McpConnectionWithCountsRow): McpConnectionView {
+export function toMcpConnectionView(
+  row: McpConnectionV2WithCountsRow,
+  metadata: McpConnectionMetadataPayload,
+): McpConnectionView {
   const enabled = row.enabled === 1;
   return {
     id: row.id,
-    name: row.name,
-    endpointUrl: row.endpoint_url,
-    endpointHost: row.endpoint_host,
+    name: metadata.name,
+    endpointUrl: metadata.endpointUrl,
+    endpointHost: metadata.endpointHost,
     authMode: row.auth_mode,
     status: row.status,
     enabled,
     oauthProfileId: row.oauth_profile_id,
-    issuer: row.issuer,
-    authorizationUrl: row.authorization_url,
-    tokenUrl: row.token_url,
-    registrationEndpoint: row.registration_endpoint,
-    scopes: parseScopesJson(row.scopes_json),
-    customHeaderName: row.custom_header_name,
-    protocolVersion: row.protocol_version,
+    issuer: metadata.issuer,
+    authorizationUrl: metadata.authorizationUrl,
+    tokenUrl: metadata.tokenUrl,
+    registrationEndpoint: metadata.registrationEndpoint,
+    scopes: metadata.scopes,
+    customHeaderName: metadata.customHeaderName,
+    protocolVersion: metadata.protocolVersion,
     activeGrantId: row.active_grant_id,
     hasActiveGrant: row.active_grant_id !== null,
     catalogRevision: row.catalog_revision,
     catalogFetchedAt: row.catalog_fetched_at,
     toolCount: Number(row.tool_count ?? 0),
     enabledToolCount: enabled ? Number(row.enabled_tool_count ?? 0) : 0,
-    lastError: row.last_error,
+    lastError: metadata.lastError,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function toMcpToolView(row: McpConnectionToolRow): McpToolView {
+export function toMcpToolView(
+  row: McpConnectionToolV2Row,
+  payload: McpConnectionToolEncryptedPayload,
+): McpToolView {
   return {
+    toolId: row.tool_id,
     connectionId: row.connection_id,
-    toolName: row.tool_name,
-    title: row.title,
-    description: row.description,
-    inputSchema: parseJsonObject(row.input_schema_json),
-    annotations: row.annotations_json ? parseJsonObject(row.annotations_json) : null,
+    toolName: payload.toolName,
+    title: payload.title,
+    description: payload.description,
+    inputSchema: payload.inputSchema,
+    annotations: payload.annotations,
     materialHash: row.material_hash,
     catalogRevision: row.catalog_revision,
     permission: row.permission,
@@ -405,39 +424,39 @@ export function toMcpToolView(row: McpConnectionToolRow): McpToolView {
   };
 }
 
-export function toEnabledCatalogToolView(row: McpEnabledCatalogToolRow): McpEnabledCatalogToolView {
+export function toEnabledCatalogToolView(
+  row: McpEnabledCatalogToolV2Row,
+  payload: McpConnectionToolEncryptedPayload,
+  connectionMetadata: McpConnectionMetadataPayload,
+): McpEnabledCatalogToolView {
   return {
-    ...toMcpToolView(row),
-    connectionName: row.connection_name,
-    endpointHost: row.endpoint_host,
+    ...toMcpToolView(row, payload),
+    connectionName: connectionMetadata.name,
+    endpointHost: connectionMetadata.endpointHost,
     activeGrantId: row.active_grant_id,
     connectionStatus: row.connection_status,
     authMode: row.auth_mode,
   };
 }
 
-/** Shared SQL guard matching grant- and config-relevant columns so status-only updates do not abort rotations. */
+/** Shared SQL guard matching grant- and ciphertext-bound metadata without exposing plaintext in SQL. */
 export const CONNECTION_SECRET_CAS_WHERE = `user_id = ?
   AND id = ?
   AND active_grant_id IS ?
   AND auth_mode = ?
-  AND endpoint_url = ?
   AND oauth_profile_id IS ?
-  AND issuer IS ?
-  AND scopes_json = ?
-  AND custom_header_name IS ?`;
+  AND metadata_key_version = ?
+  AND metadata_ciphertext = ?`;
 
-export function connectionSecretCasBindings(userId: string, row: McpConnectionRow): unknown[] {
+export function connectionSecretCasBindings(userId: string, row: McpConnectionV2Row): unknown[] {
   return [
     userId,
     row.id,
     row.active_grant_id,
     row.auth_mode,
-    row.endpoint_url,
     row.oauth_profile_id,
-    row.issuer,
-    row.scopes_json,
-    row.custom_header_name,
+    row.metadata_key_version,
+    row.metadata_ciphertext,
   ];
 }
 
@@ -445,7 +464,7 @@ export function connectionSecretCasBindings(userId: string, row: McpConnectionRo
 export const CONNECTION_CAS_WHERE = `${CONNECTION_SECRET_CAS_WHERE}
   AND updated_at = ?`;
 
-export function connectionCasBindings(userId: string, row: McpConnectionRow): unknown[] {
+export function connectionCasBindings(userId: string, row: McpConnectionV2Row): unknown[] {
   return [...connectionSecretCasBindings(userId, row), row.updated_at];
 }
 
@@ -462,14 +481,14 @@ export function buildConnectionRevocationStatements(
   return [
     db
       .prepare(
-        `UPDATE mcp_oauth_transactions
+        `UPDATE mcp_oauth_transactions_v2
          SET consumed_at = ?
          WHERE user_id = ? AND connection_id = ? AND consumed_at IS NULL${extra}`,
       )
       .bind(now, userId, connectionId, ...guardBindings),
     db
       .prepare(
-        `UPDATE mcp_connection_secrets
+        `UPDATE mcp_connection_secrets_v2
          SET revoked_at = ?, updated_at = ?
          WHERE user_id = ? AND connection_id = ? AND revoked_at IS NULL${extra}`,
       )
@@ -481,27 +500,27 @@ export function buildConnectionRevocationStatements(
 export function buildProfileRevocationStatements(
   db: D1Database,
   userId: string,
-  profile: OAuthProfileRow,
+  profile: OAuthProfileV2Row,
   now: string,
   detachProfile: boolean,
 ): D1PreparedStatement[] {
   const profileGuard = `EXISTS (
-    SELECT 1 FROM oauth_profiles
-    WHERE user_id = ? AND id = ? AND updated_at = ? AND issuer = ? AND credentials_ciphertext = ?
+    SELECT 1 FROM oauth_profiles_v2
+    WHERE user_id = ? AND id = ? AND updated_at = ? AND credentials_key_version = ? AND credentials_ciphertext = ?
   )`;
   const guardBindings = [
     userId,
     profile.id,
     profile.updated_at,
-    profile.issuer,
+    profile.credentials_key_version,
     profile.credentials_ciphertext,
   ];
-  const dependentConnSubquery = `SELECT id FROM mcp_connections WHERE user_id = ? AND oauth_profile_id = ?`;
+  const dependentConnSubquery = `SELECT id FROM mcp_connections_v2 WHERE user_id = ? AND oauth_profile_id = ?`;
 
   return [
     db
       .prepare(
-        `UPDATE mcp_oauth_transactions
+        `UPDATE mcp_oauth_transactions_v2
          SET consumed_at = ?
          WHERE user_id = ?
            AND consumed_at IS NULL
@@ -511,7 +530,7 @@ export function buildProfileRevocationStatements(
       .bind(now, userId, userId, profile.id, ...guardBindings),
     db
       .prepare(
-        `UPDATE mcp_connection_secrets
+        `UPDATE mcp_connection_secrets_v2
          SET revoked_at = ?, updated_at = ?
          WHERE user_id = ?
            AND revoked_at IS NULL
@@ -521,7 +540,7 @@ export function buildProfileRevocationStatements(
       .bind(now, now, userId, userId, profile.id, ...guardBindings),
     db
       .prepare(
-        `UPDATE mcp_connections
+        `UPDATE mcp_connections_v2
          SET active_grant_id = NULL,
              oauth_profile_id = CASE WHEN ? = 1 THEN NULL ELSE oauth_profile_id END,
              status = CASE

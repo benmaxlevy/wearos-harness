@@ -1352,6 +1352,7 @@ export async function buildDynamicToolCatalog(
 
     const isReadOnly = isReadOnlyHint(tool.annotations);
     const binding: DynamicMcpToolBinding = {
+      toolId: tool.toolId,
       functionName,
       connectionId: tool.connectionId,
       connectionName: tool.connectionName,

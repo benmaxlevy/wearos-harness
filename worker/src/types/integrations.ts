@@ -263,6 +263,7 @@ export type McpConnectionView = {
 };
 
 export type McpToolView = {
+  toolId: string;
   connectionId: string;
   toolName: string;
   title: string | null;
@@ -880,6 +881,7 @@ export type ToolSchemaDiagnostic = {
 };
 
 export type DynamicMcpToolBinding = {
+  toolId: string;
   functionName: string;
   connectionId: string;
   connectionName: string;
@@ -960,6 +962,7 @@ export type McpExecutionInvocationRow = {
   connection_name: string;
   grant_id: string | null;
   catalog_revision: number;
+  tool_id: string;
   tool_name: string;
   material_hash: string;
   arguments_json: string;
@@ -974,6 +977,8 @@ export type McpExecutionInvocationRow = {
   created_at: string;
   updated_at: string;
 };
+
+export type DecryptedMcpExecutionInvocation = McpExecutionInvocationRow;
 
 export type DynamicMcpApprovalPrompt = {
   id: string;
@@ -999,6 +1004,7 @@ export type StoredElicitationState = {
 };
 
 export type McpToolExecutionState = {
+  toolId: string;
   connectionId: string;
   connectionName: string;
   endpointUrl: string;
@@ -1066,3 +1072,201 @@ export type ClaimInvocationResult =
         | "state_changed"
         | "conflict";
     };
+
+// --- WKR-096: Encrypted-at-rest v2 schema, AAD, and payload types ---
+// Legacy v1 types remain solely for the one-time WKR-099 migration reader.
+
+export type EncryptedRowEnvelope = {
+  v: 2;
+  iv: string;
+  ct: string;
+};
+
+export type IntegrationRowTable =
+  | "oauth_profiles_v2"
+  | "mcp_connections_v2"
+  | "mcp_connection_secrets_v2"
+  | "mcp_oauth_transactions_v2"
+  | "mcp_connection_tools_v2"
+  | "mcp_execution_invocations_v2";
+
+export type IntegrationRowAad =
+  | { table: "oauth_profiles_v2"; userId: string; profileId: string }
+  | { table: "mcp_connections_v2"; userId: string; connectionId: string }
+  | {
+      table: "mcp_connection_secrets_v2";
+      userId: string;
+      connectionId: string;
+      grantId: string;
+    }
+  | {
+      table: "mcp_oauth_transactions_v2";
+      userId: string;
+      connectionId: string;
+      transactionId: string;
+    }
+  | {
+      table: "mcp_connection_tools_v2";
+      userId: string;
+      connectionId: string;
+      toolId: string;
+    }
+  | {
+      table: "mcp_execution_invocations_v2";
+      userId: string;
+      invocationId: string;
+    };
+
+export type OAuthProfileEncryptedPayload = {
+  v: 1;
+  name: string;
+  issuer: string;
+  clientIdMasked: string;
+  hasClientSecret: boolean;
+  clientId: string;
+  clientSecret?: string;
+};
+
+export type McpConnectionMetadataPayload = {
+  v: 1;
+  name: string;
+  endpointUrl: string;
+  endpointHost: string;
+  issuer: string | null;
+  authorizationUrl: string | null;
+  tokenUrl: string | null;
+  registrationEndpoint: string | null;
+  scopes: string[];
+  customHeaderName: string | null;
+  protocolVersion: string | null;
+  lastError: string | null;
+};
+
+export type McpConnectionSecretV2Payload =
+  | (McpTokenSecretPayload & { v: 1 })
+  | (McpOAuthGrantSecretPayload & { v: 1 });
+
+export type McpOAuthTransactionV2Payload = {
+  v: 1;
+  codeVerifier: string;
+  issuer: string;
+  redirectUri: string;
+  scopes: string;
+} & McpOAuthTransactionMetadata;
+
+export type McpConnectionToolEncryptedPayload = {
+  v: 1;
+  toolName: string;
+  title: string | null;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown> | null;
+};
+
+export type McpExecutionInvocationEncryptedPayload = {
+  v: 1;
+  connectionName: string;
+  toolName: string;
+  argumentsJson: string;
+  elicitationJson: string | null;
+  resultJson: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
+export type OAuthProfileV2Row = {
+  id: string;
+  user_id: string;
+  credentials_key_version: string;
+  credentials_ciphertext: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type McpConnectionV2Row = {
+  id: string;
+  user_id: string;
+  auth_mode: McpAuthMode;
+  status: McpConnectionStatus;
+  enabled: number;
+  oauth_profile_id: string | null;
+  active_grant_id: string | null;
+  catalog_revision: number;
+  catalog_fetched_at: string | null;
+  metadata_key_version: string;
+  metadata_ciphertext: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type McpConnectionV2WithCountsRow = McpConnectionV2Row & {
+  tool_count: number;
+  enabled_tool_count: number;
+};
+
+export type McpConnectionSecretV2Row = {
+  grant_id: string;
+  connection_id: string;
+  user_id: string;
+  kind: McpGrantKind;
+  key_version: string;
+  ciphertext: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type McpOAuthTransactionV2Row = {
+  id: string;
+  user_id: string;
+  session_id: string;
+  connection_id: string;
+  state_hash: string;
+  key_version: string;
+  pkce_ciphertext: string;
+  expires_at: string;
+  consumed_at: string | null;
+  created_at: string;
+};
+
+export type McpConnectionToolV2Row = {
+  tool_id: string;
+  user_id: string;
+  connection_id: string;
+  material_hash: string;
+  catalog_revision: number;
+  permission: McpToolPermission;
+  present_in_catalog: number;
+  key_version: string;
+  tool_ciphertext: string;
+  updated_at: string;
+};
+
+export type McpEnabledCatalogToolV2Row = McpConnectionToolV2Row & {
+  metadata_key_version: string;
+  metadata_ciphertext: string;
+  active_grant_id: string | null;
+  connection_status: McpConnectionStatus;
+  auth_mode: McpAuthMode;
+};
+
+export type McpExecutionInvocationV2Row = {
+  invocation_id: string;
+  user_id: string;
+  client_capture_id: string;
+  step_key: string;
+  connection_id: string;
+  grant_id: string | null;
+  catalog_revision: number;
+  tool_id: string;
+  material_hash: string;
+  is_read_only: number;
+  local_approved: number;
+  approval_id: string | null;
+  status: McpExecutionInvocationStatus;
+  key_version: string;
+  payload_ciphertext: string;
+  created_at: string;
+  updated_at: string;
+};

@@ -30,7 +30,9 @@ import {
 } from "./authLifecycle";
 import { normalizeEndpoint } from "./helpers";
 import {
+  collectUrlSecrets,
   discoverAndSaveCatalog,
+  extractAuthHeaderSecrets,
   getValidConnectionAuthHeaders,
   revokeConnectionOAuthToken,
   sanitizeSecretMessage,
@@ -72,6 +74,18 @@ type App = { Bindings: Env; Variables: AppVariables };
 
 const VALID_AUTH_MODES = new Set<McpAuthMode>(["auto", "none", "token", "oauth"]);
 const VALID_PERMISSIONS = new Set<McpToolPermission>(["deny", "ask", "allow"]);
+const PROBE_BAD_REQUEST_CODES = new Set<string>([
+  "invalid_endpoint",
+  "invalid_input",
+  "insecure_scheme",
+  "blocked_hostname",
+  "blocked_ip_literal",
+  "blocked_resolved_ip",
+  "url_credentials_forbidden",
+  "invalid_url",
+  "incomplete_oauth_metadata",
+  "issuer_mismatch",
+]);
 
 const LIST_STATUS_NOTICES: Record<string, IntegrationNotice> = {
   deleted: { kind: "success", message: "Integration deleted." },
@@ -133,7 +147,14 @@ function buildDraftFromFields(fields: Record<string, string>, authMode: McpAuthM
   };
 }
 
-function buildToolsNotice(c: Context<App>): IntegrationNotice | undefined {
+function redactDraftForRender(draft: IntegrationFormDraft): IntegrationFormDraft {
+  return { ...draft, endpointUrl: "" };
+}
+
+function buildToolsNotice(
+  c: Context<App>,
+  tools: Array<{ toolId: string; toolName: string }> = [],
+): IntegrationNotice | undefined {
   const noticeKey = c.req.query("notice");
   if (!noticeKey) return undefined;
   if (noticeKey === "connected") {
@@ -165,7 +186,8 @@ function buildToolsNotice(c: Context<App>): IntegrationNotice | undefined {
     };
   }
   if (noticeKey === "permission_updated") {
-    const tool = c.req.query("tool") ?? "";
+    const toolId = c.req.query("tool_id") ?? "";
+    const tool = tools.find((entry) => entry.toolId === toolId)?.toolName ?? "";
     const perm = c.req.query("perm") ?? "";
     if (tool && VALID_PERMISSIONS.has(perm as McpToolPermission)) {
       const label = perm === "deny" ? "Deny" : perm === "allow" ? "Allow" : "Ask";
@@ -184,9 +206,9 @@ export async function handleIntegrationsList(c: Context<App>): Promise<Response>
   if (auth.response) return auth.response;
 
   const [connections, profiles, enabledTools] = await Promise.all([
-    listConnections(auth.db, auth.session.user_id),
-    listOAuthProfiles(auth.db, auth.session.user_id),
-    listEnabledCatalogToolsForUser(auth.db, auth.session.user_id),
+    listConnections(auth.db, c.env, auth.session.user_id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
+    listEnabledCatalogToolsForUser(auth.db, c.env, auth.session.user_id),
   ]);
   const catalog = await buildDynamicToolCatalog(enabledTools);
   const statusKey = c.req.query("status");
@@ -214,13 +236,14 @@ export async function handleIntegrationNewForm(c: Context<App>): Promise<Respons
 
   const retryId = c.req.query("connection_id")?.trim();
   let draft: IntegrationFormDraft | undefined;
+  let savedEndpointHost: string | undefined;
   if (retryId) {
-    const existing = await getConnection(auth.db, auth.session.user_id, retryId);
+    const existing = await getConnection(auth.db, c.env, auth.session.user_id, retryId);
     if (!existing) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
+    savedEndpointHost = existing.endpointHost;
     draft = {
       connectionId: existing.id,
       name: existing.name,
-      endpointUrl: existing.endpointUrl,
       authMode: existing.authMode,
       issuer: existing.issuer ?? undefined,
       authorizationUrl: existing.authorizationUrl ?? undefined,
@@ -234,6 +257,7 @@ export async function handleIntegrationNewForm(c: Context<App>): Promise<Respons
       nav: auth.nav,
       csrfToken: auth.session.csrf_token,
       draft,
+      savedEndpointHost,
     }),
   );
 }
@@ -247,13 +271,22 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
   if (parsed.response) return parsed.response;
   const { fields } = parsed;
 
+  const connectionIdField = fields["connection_id"]?.trim() || undefined;
+  let existingById: McpConnectionView | null = null;
+  if (connectionIdField) {
+    existingById = await getConnection(auth.db, c.env, auth.session.user_id, connectionIdField);
+    if (!existingById) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
+  }
+  const savedEndpointHost = existingById?.endpointHost;
+
   const authMode = parseOptionalAuthMode(fields["auth_mode"]);
   if (!authMode) {
     return c.html(
       renderAddServerHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
-        draft: buildDraftFromFields(fields, "auto"),
+        draft: redactDraftForRender(buildDraftFromFields(fields, existingById?.authMode ?? "auto")),
+        savedEndpointHost,
         notice: { kind: "error", message: "Unsupported authentication mode." },
       }),
       400,
@@ -261,21 +294,23 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
   }
 
   const draft = buildDraftFromFields(fields, authMode);
+  const safeDraft = redactDraftForRender(draft);
   const name = draft.name ?? "";
-  const endpointUrl = draft.endpointUrl ?? "";
+  const submittedEndpointUrl = draft.endpointUrl ?? "";
 
-  let existingById: McpConnectionView | null = null;
-  if (draft.connectionId) {
-    existingById = await getConnection(auth.db, auth.session.user_id, draft.connectionId);
-    if (!existingById) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
-  }
+  const endpointUrl = submittedEndpointUrl || existingById?.endpointUrl || "";
+  const endpointSecrets = [
+    ...collectUrlSecrets(submittedEndpointUrl),
+    ...collectUrlSecrets(existingById?.endpointUrl),
+  ];
 
   if (!name || name.length > 120) {
     return c.html(
       renderAddServerHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
-        draft,
+        draft: safeDraft,
+        savedEndpointHost,
         notice: { kind: "error", message: "Connection name must be between 1 and 120 characters." },
       }),
       400,
@@ -286,7 +321,8 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
       renderAddServerHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
-        draft,
+        draft: safeDraft,
+        savedEndpointHost,
         notice: { kind: "error", message: "HTTPS MCP endpoint URL is required." },
       }),
       400,
@@ -302,21 +338,27 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
   });
 
   if (probe.kind === "unsupported_transport" || probe.kind === "error") {
+    const safeProbeMessage = sanitizeSecretMessage(
+      probe.message,
+      endpointSecrets,
+      "Failed to probe MCP endpoint",
+    );
     if (existingById) {
-      await markConnectionStatus(auth.db, auth.session.user_id, existingById.id, {
+      await markConnectionStatus(auth.db, c.env, auth.session.user_id, existingById.id, {
         status: "error",
-        lastError: probe.message,
+        lastError: safeProbeMessage,
       }).catch(() => null);
     }
-    const status = probe.kind === "unsupported_transport" || probe.code === "invalid_endpoint" || probe.code === "invalid_input" || probe.code === "insecure_scheme" || probe.code === "blocked_hostname" || probe.code === "blocked_ip_literal" || probe.code === "blocked_resolved_ip" || probe.code === "url_credentials_forbidden" || probe.code === "invalid_url" || probe.code === "incomplete_oauth_metadata" || probe.code === "issuer_mismatch"
+    const status = probe.kind === "unsupported_transport" || PROBE_BAD_REQUEST_CODES.has(probe.code)
       ? 400
       : 502;
     return c.html(
       renderAddServerHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
-        draft,
-        notice: { kind: "error", message: probe.message },
+        draft: safeDraft,
+        savedEndpointHost,
+        notice: { kind: "error", message: safeProbeMessage },
       }),
       status,
     );
@@ -342,7 +384,7 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
   try {
     let target = existingById;
     if (!target) {
-      const existingList = await listConnections(auth.db, auth.session.user_id);
+      const existingList = await listConnections(auth.db, c.env, auth.session.user_id);
       target =
         existingList.find(
           (item) =>
@@ -360,7 +402,7 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
         authMode === "token" ||
         endpointChanged ||
         (target.oauthProfileId !== null && target.issuer !== resolvedIssuer);
-      connection = await updateConnection(auth.db, auth.session.user_id, target.id, {
+      connection = await updateConnection(auth.db, c.env, auth.session.user_id, target.id, {
         name,
         endpointUrl: normalizedEndpointUrl,
         authMode,
@@ -372,7 +414,7 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
         lastError: null,
       });
     } else {
-      connection = await createConnection(auth.db, auth.session.user_id, {
+      connection = await createConnection(auth.db, c.env, auth.session.user_id, {
         name,
         endpointUrl: normalizedEndpointUrl,
         authMode,
@@ -383,12 +425,13 @@ export async function handleIntegrationNewSubmit(c: Context<App>): Promise<Respo
       });
     }
   } catch (error) {
-    const formatted = formatIntegrationError(error);
+    const formatted = formatIntegrationError(error, endpointSecrets);
     return c.html(
       renderAddServerHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
-        draft,
+        draft: safeDraft,
+        savedEndpointHost,
         notice: { kind: "error", message: formatted.message },
       }),
       formatted.status,
@@ -417,7 +460,7 @@ export async function handleIntegrationAuthStep(c: Context<App>): Promise<Respon
   if (auth.response) return auth.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   const probe = await probeMcpConnection({
@@ -447,10 +490,10 @@ export async function handleIntegrationConnectNone(c: Context<App>): Promise<Res
   if (parsed.response) return parsed.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
-  const result = await configureNoneConnection(auth.db, auth.session.user_id, {
+  const result = await configureNoneConnection(auth.db, c.env, auth.session.user_id, {
     connectionId: connection.id,
   });
   if (result.status === "connected") {
@@ -460,7 +503,11 @@ export async function handleIntegrationConnectNone(c: Context<App>): Promise<Res
   return renderErrorHtml(
     c,
     result.status === "authorization_required" || result.status === "unsupported_transport" ? 400 : 502,
-    result.message,
+    sanitizeSecretMessage(
+      result.message,
+      collectUrlSecrets(connection.endpointUrl),
+      "Failed to verify connection",
+    ),
     auth.nav,
   );
 }
@@ -471,11 +518,11 @@ export async function handleIntegrationDetail(c: Context<App>): Promise<Response
   if (auth.response) return auth.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   const profile = connection.oauthProfileId
-    ? await getOAuthProfile(auth.db, auth.session.user_id, connection.oauthProfileId)
+    ? await getOAuthProfile(auth.db, c.env, auth.session.user_id, connection.oauthProfileId)
     : null;
   const statusKey = c.req.query("status");
   const notice = statusKey ? DETAIL_STATUS_NOTICES[statusKey] : undefined;
@@ -498,8 +545,8 @@ export async function handleIntegrationEditForm(c: Context<App>): Promise<Respon
 
   const id = c.req.param("id")?.trim() ?? "";
   const [connection, profiles] = await Promise.all([
-    getConnection(auth.db, auth.session.user_id, id),
-    listOAuthProfiles(auth.db, auth.session.user_id),
+    getConnection(auth.db, c.env, auth.session.user_id, id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
   ]);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
@@ -524,8 +571,8 @@ export async function handleIntegrationEditSubmit(c: Context<App>): Promise<Resp
 
   const id = c.req.param("id")?.trim() ?? "";
   const [connection, profiles] = await Promise.all([
-    getConnection(auth.db, auth.session.user_id, id),
-    listOAuthProfiles(auth.db, auth.session.user_id),
+    getConnection(auth.db, c.env, auth.session.user_id, id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
   ]);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
@@ -537,7 +584,7 @@ export async function handleIntegrationEditSubmit(c: Context<App>): Promise<Resp
         csrfToken: auth.session.csrf_token,
         connection,
         profiles,
-        draft: buildDraftFromFields(fields, connection.authMode),
+        draft: redactDraftForRender(buildDraftFromFields(fields, connection.authMode)),
         notice: { kind: "error", message: "Unsupported authentication mode." },
       }),
       400,
@@ -545,6 +592,12 @@ export async function handleIntegrationEditSubmit(c: Context<App>): Promise<Resp
   }
 
   const draft = buildDraftFromFields(fields, authMode);
+  const safeDraft = redactDraftForRender(draft);
+  const submittedEndpointUrl = draft.endpointUrl?.trim() ?? "";
+  const endpointSecrets = [
+    ...collectUrlSecrets(connection.endpointUrl),
+    ...collectUrlSecrets(submittedEndpointUrl),
+  ];
   const scopes = fields["scopes"] !== undefined ? splitScopes(fields["scopes"]) : undefined;
   const customHeaderRaw = fields["custom_header_name"];
   const oauthProfileId =
@@ -555,9 +608,10 @@ export async function handleIntegrationEditSubmit(c: Context<App>): Promise<Resp
         : undefined;
 
   try {
-    const updated = await updateConnection(auth.db, auth.session.user_id, connection.id, {
+    const updated = await updateConnection(auth.db, c.env, auth.session.user_id, connection.id, {
       name: draft.name,
-      endpointUrl: draft.endpointUrl,
+      // Blank endpoint_url retains the saved endpoint URL and active grant.
+      ...(submittedEndpointUrl ? { endpointUrl: submittedEndpointUrl } : {}),
       authMode,
       oauthProfileId,
       issuer: fields["issuer"] !== undefined ? fields["issuer"].trim() || null : undefined,
@@ -574,14 +628,14 @@ export async function handleIntegrationEditSubmit(c: Context<App>): Promise<Resp
     if (!updated) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
     return c.redirect(`/setup/integrations/${encodeURIComponent(updated.id)}?status=updated`, 303);
   } catch (error) {
-    const formatted = formatIntegrationError(error);
+    const formatted = formatIntegrationError(error, endpointSecrets);
     return c.html(
       renderEditConnectionHtml({
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
         connection,
         profiles,
-        draft,
+        draft: safeDraft,
         notice: { kind: "error", message: formatted.message },
       }),
       formatted.status,
@@ -595,7 +649,7 @@ export async function handleIntegrationTokenForm(c: Context<App>): Promise<Respo
   if (auth.response) return auth.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
   if (connection.authMode !== "token" && connection.authMode !== "auto") {
     return renderErrorHtml(
@@ -625,7 +679,7 @@ export async function handleIntegrationTokenSubmit(c: Context<App>): Promise<Res
   const { fields } = parsed;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   const rawHeaderName = (fields["header_name"] ?? "Authorization").trim() || "Authorization";
@@ -646,6 +700,7 @@ export async function handleIntegrationTokenSubmit(c: Context<App>): Promise<Res
   }
 
   let result;
+  const tokenSecrets = [tokenValue, ...collectUrlSecrets(connection.endpointUrl)];
   try {
     result = await configureStaticTokenConnection(auth.db, c.env, auth.session.user_id, {
       connectionId: connection.id,
@@ -653,7 +708,7 @@ export async function handleIntegrationTokenSubmit(c: Context<App>): Promise<Res
       customHeaderName,
     });
   } catch (error) {
-    const formatted = formatIntegrationError(error, [tokenValue]);
+    const formatted = formatIntegrationError(error, tokenSecrets);
     return c.html(
       renderTokenSetupHtml({
         nav: auth.nav,
@@ -687,7 +742,7 @@ export async function handleIntegrationTokenSubmit(c: Context<App>): Promise<Res
       draftHeaderName: rawHeaderName,
       notice: {
         kind: "error",
-        message: sanitizeSecretMessage(result.message, [tokenValue]),
+        message: sanitizeSecretMessage(result.message, tokenSecrets),
       },
     }),
     httpStatus,
@@ -720,7 +775,11 @@ async function loadOAuthDiscoveryForView(
       anonymousListingSucceeded: false,
       discoveryNotice: {
         kind: probe.code === "incomplete_oauth_metadata" ? "warn" : "error",
-        message: probe.message,
+        message: sanitizeSecretMessage(
+          probe.message,
+          collectUrlSecrets(connection.endpointUrl),
+          "OAuth discovery failed",
+        ),
       },
     };
   }
@@ -734,8 +793,8 @@ export async function handleIntegrationOAuthForm(c: Context<App>): Promise<Respo
 
   const id = c.req.param("id")?.trim() ?? "";
   const [connection, profiles] = await Promise.all([
-    getConnection(auth.db, auth.session.user_id, id),
-    listOAuthProfiles(auth.db, auth.session.user_id),
+    getConnection(auth.db, c.env, auth.session.user_id, id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
   ]);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
   if (connection.authMode === "none" || connection.authMode === "token") {
@@ -773,8 +832,8 @@ export async function handleIntegrationOAuthSubmit(c: Context<App>): Promise<Res
 
   const id = c.req.param("id")?.trim() ?? "";
   const [connection, profiles] = await Promise.all([
-    getConnection(auth.db, auth.session.user_id, id),
-    listOAuthProfiles(auth.db, auth.session.user_id),
+    getConnection(auth.db, c.env, auth.session.user_id, id),
+    listOAuthProfiles(auth.db, c.env, auth.session.user_id),
   ]);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
@@ -880,7 +939,10 @@ export async function handleIntegrationOAuthSubmit(c: Context<App>): Promise<Res
       },
     );
   } catch (error) {
-    const formatted = formatIntegrationError(error, [clientSecret]);
+    const formatted = formatIntegrationError(error, [
+      clientSecret,
+      ...collectUrlSecrets(connection.endpointUrl),
+    ]);
     return c.html(
       renderOAuthSetupHtml({
         nav: auth.nav,
@@ -934,7 +996,10 @@ export async function handleIntegrationOAuthSubmit(c: Context<App>): Promise<Res
       draft,
       notice: {
         kind: "error",
-        message: sanitizeSecretMessage(result.message, [clientSecret]),
+        message: sanitizeSecretMessage(result.message, [
+          clientSecret,
+          ...collectUrlSecrets(connection.endpointUrl),
+        ]),
       },
     }),
     httpStatus,
@@ -947,12 +1012,12 @@ export async function handleIntegrationTools(c: Context<App>): Promise<Response>
   if (auth.response) return auth.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   const [tools, enabledTools] = await Promise.all([
-    listConnectionTools(auth.db, auth.session.user_id, connection.id),
-    listEnabledCatalogToolsForUser(auth.db, auth.session.user_id),
+    listConnectionTools(auth.db, c.env, auth.session.user_id, connection.id),
+    listEnabledCatalogToolsForUser(auth.db, c.env, auth.session.user_id),
   ]);
   const catalog = await buildDynamicToolCatalog(enabledTools);
   const catalogDiagnostics = catalog.diagnostics.filter((d) => d.connectionId === connection.id);
@@ -970,7 +1035,7 @@ export async function handleIntegrationTools(c: Context<App>): Promise<Response>
       tools,
       catalogDiagnostics,
       acceptedToolNames,
-      notice: buildToolsNotice(c),
+      notice: buildToolsNotice(c, tools),
     }),
   );
 }
@@ -985,26 +1050,27 @@ export async function handleIntegrationToolPermission(c: Context<App>): Promise<
   const { fields } = parsed;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
-  const toolName = (fields["tool_name"] ?? "").trim();
+  const toolId = (fields["tool_id"] ?? "").trim();
   const permission = (fields["permission"] ?? "").trim();
-  if (!toolName || !VALID_PERMISSIONS.has(permission as McpToolPermission)) {
+  if (!toolId || !VALID_PERMISSIONS.has(permission as McpToolPermission)) {
     return renderErrorHtml(c, 400, "Invalid tool permission request.", auth.nav);
   }
 
   const updated = await setToolPermission(
     auth.db,
+    c.env,
     auth.session.user_id,
     connection.id,
-    toolName,
+    toolId,
     permission as McpToolPermission,
   );
   if (!updated) return renderErrorHtml(c, 404, "Tool not found in this connection catalog.", auth.nav);
 
   return c.redirect(
-    `/setup/integrations/${encodeURIComponent(connection.id)}/tools?notice=permission_updated&tool=${encodeURIComponent(toolName)}&perm=${encodeURIComponent(permission)}`,
+    `/setup/integrations/${encodeURIComponent(connection.id)}/tools?notice=permission_updated&tool_id=${encodeURIComponent(toolId)}&perm=${encodeURIComponent(permission)}`,
     303,
   );
 }
@@ -1018,17 +1084,18 @@ export async function handleIntegrationRefresh(c: Context<App>): Promise<Respons
   if (parsed.response) return parsed.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
   if (!connection.enabled) {
     return renderErrorHtml(c, 400, "Enable this connection before refreshing tools.", auth.nav);
   }
 
+  const endpointSecrets = collectUrlSecrets(connection.endpointUrl);
   let headersResult;
   try {
     headersResult = await getValidConnectionAuthHeaders(auth.db, c.env, auth.session.user_id, connection.id);
   } catch (error) {
-    const formatted = formatIntegrationError(error);
+    const formatted = formatIntegrationError(error, endpointSecrets);
     return renderErrorHtml(c, formatted.status, formatted.message, auth.nav);
   }
 
@@ -1037,29 +1104,30 @@ export async function handleIntegrationRefresh(c: Context<App>): Promise<Respons
     return c.redirect(`/setup/integrations/${encodedId}/tools?notice=auth_required`, 303);
   }
   if (headersResult.kind === "error") {
-    await markConnectionStatus(auth.db, auth.session.user_id, connection.id, {
+    await markConnectionStatus(auth.db, c.env, auth.session.user_id, connection.id, {
       status: "error",
-      lastError: headersResult.message,
+      lastError: sanitizeSecretMessage(headersResult.message, endpointSecrets),
     }).catch(() => null);
     return c.redirect(`/setup/integrations/${encodedId}/tools?notice=refresh_failed`, 303);
   }
 
   const discovery = await discoverAndSaveCatalog({
     db: auth.db,
+    env: c.env,
     userId: auth.session.user_id,
     connectionId: connection.id,
     endpointUrl: connection.endpointUrl,
     headers: headersResult.headers,
   });
 
-  const secretsToScrub = Object.values(headersResult.headers).flatMap((val) => {
-    const bearerStripped = val.replace(/^Bearer\s+/i, "").trim();
-    return bearerStripped !== val ? [val, bearerStripped] : [val];
-  });
+  const secretsToScrub = [
+    ...endpointSecrets,
+    ...extractAuthHeaderSecrets(headersResult.headers),
+  ];
   const grantGuard = headersResult.kind === "headers" ? headersResult.grantId : null;
 
   if (discovery.ok) {
-    await markConnectionStatus(auth.db, auth.session.user_id, connection.id, {
+    await markConnectionStatus(auth.db, c.env, auth.session.user_id, connection.id, {
       status: "connected",
       lastError: null,
       expectedGrantId: grantGuard,
@@ -1076,7 +1144,7 @@ export async function handleIntegrationRefresh(c: Context<App>): Promise<Respons
     discovery.code === "authorization_required" || discovery.status === 401 || discovery.status === 403
       ? "authorization_required"
       : "unavailable";
-  await markConnectionStatus(auth.db, auth.session.user_id, connection.id, {
+  await markConnectionStatus(auth.db, c.env, auth.session.user_id, connection.id, {
     status: nextStatus,
     lastError: sanitizedMsg,
     expectedGrantId: grantGuard,
@@ -1096,7 +1164,7 @@ async function renderConnectionConfirmation(
   if (auth.response) return auth.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
   return c.html(render({ nav: auth.nav, csrfToken: auth.session.csrf_token, connection }));
 }
@@ -1115,7 +1183,7 @@ export async function handleIntegrationReconnectSubmit(c: Context<App>): Promise
   if (parsed.response) return parsed.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const connection = await getConnection(auth.db, auth.session.user_id, id);
+  const connection = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!connection) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   const encodedId = encodeURIComponent(connection.id);
@@ -1126,7 +1194,7 @@ export async function handleIntegrationReconnectSubmit(c: Context<App>): Promise
     return c.redirect(`/setup/integrations/${encodedId}/oauth`, 303);
   }
   if (connection.authMode === "none") {
-    const result = await configureNoneConnection(auth.db, auth.session.user_id, {
+    const result = await configureNoneConnection(auth.db, c.env, auth.session.user_id, {
       connectionId: connection.id,
     });
     if (result.status === "connected") {
@@ -1137,7 +1205,14 @@ export async function handleIntegrationReconnectSubmit(c: Context<App>): Promise
         nav: auth.nav,
         csrfToken: auth.session.csrf_token,
         connection,
-        notice: { kind: "error", message: result.message },
+        notice: {
+          kind: "error",
+          message: sanitizeSecretMessage(
+            result.message,
+            collectUrlSecrets(connection.endpointUrl),
+            "Failed to verify connection",
+          ),
+        },
       }),
       result.status === "authorization_required" || result.status === "unsupported_transport" ? 400 : 502,
     );
@@ -1158,7 +1233,7 @@ async function setConnectionEnabledFromRequest(c: Context<App>, enabled: boolean
   if (parsed.response) return parsed.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const updated = await setConnectionEnabled(auth.db, auth.session.user_id, id, enabled);
+  const updated = await setConnectionEnabled(auth.db, c.env, auth.session.user_id, id, enabled);
   if (!updated) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   return c.redirect(`/setup/integrations/${encodeURIComponent(id)}?status=${enabled ? "enabled" : "disabled"}`, 303);
@@ -1188,13 +1263,13 @@ export async function handleIntegrationDeleteSubmit(c: Context<App>): Promise<Re
   if (parsed.response) return parsed.response;
 
   const id = c.req.param("id")?.trim() ?? "";
-  const existing = await getConnection(auth.db, auth.session.user_id, id);
+  const existing = await getConnection(auth.db, c.env, auth.session.user_id, id);
   if (!existing) return renderErrorHtml(c, 404, "Integration not found.", auth.nav);
 
   if (existing.hasActiveGrant) {
     await revokeConnectionOAuthToken(auth.db, c.env, auth.session.user_id, id).catch(() => null);
   }
-  await deleteConnection(auth.db, auth.session.user_id, id);
+  await deleteConnection(auth.db, c.env, auth.session.user_id, id);
 
   return c.redirect("/setup/integrations?status=deleted", 303);
 }

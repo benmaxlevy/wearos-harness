@@ -1,11 +1,11 @@
 # Design Doc: Wear OS Voice-to-AI Capture Assistant
 
-**Status:** The local schema runs through migration `0021`. Deployment is separate. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery, live streaming, or live Stop behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, round-watch prototype rendering, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks), [Section 10.6](#106-opt-in-physical-watch-verification-checklist), and [Section 11.5](#115-automated-verification-vs-manual-checks)).
+**Status:** The local schema runs through migration `0022` (Wave 29 encrypted MCP `*_v2` tables; additive until cutover). Deployment is separate. Mocked Worker and Wear OS checks and isolated local D1 migration checks do not establish live notification delivery, live streaming, or live Stop behavior. Live Queue delivery and cron recovery, Gemini generation/embeddings/streaming, Vectorize, deployed dashboard desktop/mobile, live Google Tasks/Calendar MCP and non-Google MCP, deployed Worker egress, round-watch prototype rendering, and physical Galaxy Watch Ultra checks remain manual (see [Section 7.5](#75-pending-manual-live-checks), [Section 10.6](#106-opt-in-physical-watch-verification-checklist), and [Section 11.5](#115-automated-verification-vs-manual-checks)).
 
 **Related docs:** [Wave 11 MCP plan & spike findings](custom-mcp-plan.md) · [Implementation tickets](tickets.md) · [Quick Start](../README.md) · [Agent workflow](agent-workflow.md)
 
 **Target Hardware:** Samsung Galaxy Watch Ultra (Wi-Fi / Bluetooth only, no cellular)  
-**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0021`, no KV) · Room (`v5`) · Gemini API
+**Core Stack:** Kotlin + Jetpack Compose for Wear OS · Cloudflare Workers (TypeScript + Hono + `@modelcontextprotocol/client@2.6.0`) · Cloudflare D1 (`0001`–`0022`, no KV) · Room (`v5`) · Gemini API
 
 ---
 
@@ -82,7 +82,7 @@ Removed legacy variables/secrets (no longer read anywhere): `KEEP_BRIDGE_URL`, `
 1. **Browser Identity Sign-In (Google OIDC):** `/setup/signin` → `/setup/callback` requests `openid email` only, verifies the RS256 ID token signature/issuer/audience/expiry/nonce against Google JWKS (5-minute per-isolate in-memory cache with refresh on `kid` miss), maps verified `sub` to a stable internal `user_id`, enforces `ENROLLMENT_MODE` / `ALLOWED_GOOGLE_SUBS`, and issues an `HttpOnly; Path=/setup; SameSite=Lax` cookie (`setup_session`, `Secure` on HTTPS, 7-day TTL) with a per-session CSRF token checked on all state-changing POST routes.
 2. **Per-User Integration Credentials (D1 + AES-256-GCM):**
    * **Modes:** `auto`, `none`, `token` (Bearer or validated custom header), and `oauth` (CIMD via `/oauth/client-metadata.json`, DCR fallback, manual pre-registered credentials, or reusable per-user OAuth profiles).
-   * **Encryption (`worker/src/integrations/crypto.ts`):** Versioned AES-256-GCM envelopes (`{ v: 1, iv, ct }`) with AAD bound to `["wearos-mcp-v1", keyVersion, kind, userId, ...]` for `oauth_profile`, `connection_grant`, and `oauth_transaction` rows. Saved secrets are never returned in HTML views, logs, prompts, or capture journals.
+   * **Encryption (`worker/src/integrations/crypto.ts`):** Versioned AES-256-GCM envelopes. Wave 29 replaces secret-only `v: 1` (`wearos-mcp-v1`) encryption with full-row `v: 2` (`wearos-mcp-v2`) envelopes across all 6 MCP `*_v2` tables, binding AAD to `(keyVersion, table, userId, recordId)`. See [Wave 29 — Encrypted MCP Integrations (`0022`)](#wave-29--encrypted-mcp-integrations-0022) for the exact allowlist, AAD tuples, and secret endpoint policy. Saved secrets and full endpoint URLs are never returned in HTML views, logs, prompts, or capture journals.
    * **Google offline refresh:** `augmentGoogleAuthorizationUrl()` (`worker/src/mcpClient.ts`) adds both `access_type=offline` and `prompt=consent` when missing from SDK-generated Google OAuth URLs. Same-isolate refresh requests coalesce; cross-isolate refresh rotation uses conditional updates and records lineage in `mcp_grant_rotations` so valid rotated tokens are preserved and `Undo` stays safely bound across refreshes.
    * **Outbound SSRF Policy (`worker/src/utils/outbound.ts`):** HTTPS-only, rejects URL userinfo and unsafe headers, blocks localhost/internal/single-label hostnames and private/reserved/mapped IPv4/IPv6 literals, disables automatic redirects (`redirect: "manual"`), and enforces bounded response sizes and timeouts. Note: Cloudflare Workers expose no raw DNS API, so live egress protection against DNS rebinding must be confirmed on the deployed Worker.
 3. **Watch Pairing & Device Auth:**
@@ -196,7 +196,7 @@ Google adapter server-side elicitation returns the same structure with `source: 
 #### Conversational Undo
 One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** on any answer, confirmation, or reopened history turn and speak a follow-up (e.g., `"undo that"`), chaining `previous_client_capture_id` so Gemini calls the appropriate remote MCP tool using conversation history.
 
-### 3.5 D1 Schema (`migrations/0001`–`0021`)
+### 3.5 D1 Schema (`migrations/0001`–`0022`)
 
 #### D1 Migrations
 | Migration | Tables & key indexes |
@@ -222,6 +222,7 @@ One-tap `DELETE /v1/capture/:capture_id` has been removed. Users tap **Reply** o
 | `0019_capture_stop.sql` | Stop requests and partial transcripts |
 | `0020_output_tokens.sql` | Per-capture and per-turn output usage |
 | `0021_remove_gemini_grounding.sql` | Retire native search metadata and preserve replay protection |
+| `0022_mcp_encrypted_schema.sql` | Additive Wave 29 encrypted `*_v2` tables (`oauth_profiles_v2`, `mcp_connections_v2`, `mcp_connection_secrets_v2`, `mcp_oauth_transactions_v2`, `mcp_connection_tools_v2`, `mcp_execution_invocations_v2`, `mcp_invocation_approvals_v2`, `mcp_grant_rotations_v2`) and `mcp_encryption_migration_state` (legacy tables dropped only at maintenance cutover) |
 
 ### 3.6 Worker Directory Structure
 ```text
@@ -252,7 +253,8 @@ worker/
 │   ├── 0018_notification_targets.sql
 │   ├── 0019_capture_stop.sql
 │   ├── 0020_output_tokens.sql
-│   └── 0021_remove_gemini_grounding.sql
+│   ├── 0021_remove_gemini_grounding.sql
+│   └── 0022_mcp_encrypted_schema.sql
 └── src/
     ├── types/                 # All shared/domain types (`type` over `interface`)
     ├── utils/                 # base64.ts, format.ts, http.ts, outbound.ts, streamingJson.ts, time.ts
@@ -607,3 +609,42 @@ Migration 0021 strips native search fields from saved responses. Existing conver
 2. Apply migrations through 0021. Verify counts, foreign keys and replay protection for existing capture IDs. Keep older binaries offline after the schema change.
 3. Deploy the matching Worker, remove the retired `GEMINI_SEARCH_ENABLED` variable from Cloudflare and update the watch. Test a direct question without integrations, an MCP lookup and a controlled approved action. Retry the capture ID and verify only one write before reopening traffic.
 4. If checks fail, keep traffic paused. Reconcile external effects from smoke tests before restoring the backup with the matching previous Worker and watch. Do not replay external writes from a restored queue without checking their outcomes.
+
+## Wave 29 — Encrypted MCP Integrations (`0022`)
+
+Wave 29 (`WKR-096`–`WKR-100`) encrypts MCP integration data at rest using the existing `INTEGRATION_ENCRYPTION_KEY` / `INTEGRATION_ENCRYPTION_KEYS` keyring. Production cutover completed on `2026-12-28` and the one-time migration scripts were removed; the Worker reads and writes only the `*_v2` tables.
+
+### Schema & Plaintext Exception Allowlist (`worker/migrations/0022_mcp_encrypted_schema.sql`)
+
+| Table | Plaintext columns (exceptions) | Encrypted column & contents |
+| :--- | :--- | :--- |
+| `oauth_profiles_v2` | `id`, `user_id`, `credentials_key_version`, `created_at`, `updated_at` | `credentials_ciphertext` (name, issuer, client ID, masked client ID, optional client secret, `hasClientSecret`) |
+| `mcp_connections_v2` | `id`, `user_id`, `auth_mode`, `status`, `enabled`, `oauth_profile_id`, `active_grant_id`, `catalog_revision`, `catalog_fetched_at`, `metadata_key_version`, `created_at`, `updated_at` | `metadata_ciphertext` (name, `endpointUrl`, `endpointHost`, issuer, auth/token/registration URLs, scopes, custom header name, protocol version, `lastError`) |
+| `mcp_connection_secrets_v2` | `grant_id`, `connection_id`, `user_id`, `kind`, `key_version`, `expires_at`, `revoked_at`, `created_at`, `updated_at` | `ciphertext` (token + header or OAuth access/refresh tokens, issuer, scope, client credentials/mode, endpoints, resource) |
+| `mcp_oauth_transactions_v2` | `id`, `user_id`, `session_id`, `connection_id`, `state_hash`, `key_version`, `expires_at`, `consumed_at`, `created_at` | `pkce_ciphertext` (code verifier, issuer, redirect URI, scopes, client/profile fields, endpoints, resource, discovery state) |
+| `mcp_connection_tools_v2` | `tool_id`, `user_id`, `connection_id`, `material_hash`, `catalog_revision`, `permission`, `present_in_catalog`, `key_version`, `updated_at` | `tool_ciphertext` (remote `toolName`, title, description, input schema, annotations) |
+| `mcp_execution_invocations_v2` | `invocation_id`, `user_id`, `client_capture_id`, `step_key`, `connection_id`, `grant_id`, `catalog_revision`, `tool_id`, `material_hash`, `is_read_only`, `local_approved`, `approval_id`, `status`, `key_version`, `created_at`, `updated_at` | `payload_ciphertext` (`connectionName`, `toolName`, `argumentsJson`, `elicitationJson`, `resultJson`, `errorCode`, `errorMessage`) |
+| `mcp_invocation_approvals_v2` | `user_id`, `client_capture_id`, `approval_id`, `invocation_id`, `created_at` | None — opaque IDs, scoping keys, and timestamps only |
+| `mcp_grant_rotations_v2` | `user_id`, `connection_id`, `old_grant_id`, `new_grant_id`, `created_at` | None — opaque IDs, scoping keys, and timestamps only |
+
+The singleton operational table `mcp_encryption_migration_state` (`id`, `status`, `run_id`, `schema_version`, `table_cursors_json`, `source_counts_json`, `target_counts_json`, `last_error`, `started_at`, `updated_at`, `completed_at`) tracks migration progress and completion with sanitized error summaries only.
+
+### Envelope, AAD Format & Opaque `tool_id`
+
+* **Envelope (`worker/src/integrations/crypto.ts`):** `{ v: 2, iv, ct }` encrypted with AES-256-GCM. Decryption checks the envelope version, key version, AAD, and strict payload schema validators, failing closed on any mismatch or tampering.
+* **AAD (`wearos-mcp-v2`):** UTF-8 JSON array bound to key version, table name, user ID, and record identity:
+  * `oauth_profiles_v2`: `["wearos-mcp-v2", keyVersion, "oauth_profiles_v2", userId, profileId]`
+  * `mcp_connections_v2`: `["wearos-mcp-v2", keyVersion, "mcp_connections_v2", userId, connectionId]`
+  * `mcp_connection_secrets_v2`: `["wearos-mcp-v2", keyVersion, "mcp_connection_secrets_v2", userId, connectionId, grantId]`
+  * `mcp_oauth_transactions_v2`: `["wearos-mcp-v2", keyVersion, "mcp_oauth_transactions_v2", userId, connectionId, transactionId]`
+  * `mcp_connection_tools_v2`: `["wearos-mcp-v2", keyVersion, "mcp_connection_tools_v2", userId, connectionId, toolId]`
+  * `mcp_execution_invocations_v2`: `["wearos-mcp-v2", keyVersion, "mcp_execution_invocations_v2", userId, invocationId]`
+* **Opaque `tool_id`:** Remote tool names are removed from primary keys and indexes. Each tool row receives a server-generated opaque ID (`tol_<uuid>` via `createOpaqueToolId()`) with `PRIMARY KEY (user_id, connection_id, tool_id)` and `UNIQUE (tool_id)`. Refresh and key-rotation updates preserve existing `tool_id` values (and therefore permissions and invocation links) without duplicating tools per connection.
+
+### Secret Endpoint Policy
+
+* Full MCP endpoint URLs are treated as secrets: encrypted at rest in `mcp_connections_v2.metadata_ciphertext` and omitted from HTML forms, hidden inputs, logs, API errors, and model context.
+* `endpointHost` (derived from `url.host`) remains visible in the dashboard UI (saved-endpoint indicator) and model tool summaries.
+* Leaving the endpoint field blank on edit retains the saved URL and active grant; supplying a replacement URL validates it, invalidates the saved grant, and clears the tool catalog.
+* OAuth discovery strips query/hash secrets, and redirects/error messages scrub endpoint URLs.
+* **Caveat (RFC 9728 / RFC 8707):** For OAuth-enabled MCP servers using RFC 9728 path-based discovery or RFC 8707 `resource` identifiers, avoid placing secrets in the URL path segment because the path may be sent on same-origin `.well-known` discovery requests or as `resource` to the authorization server.

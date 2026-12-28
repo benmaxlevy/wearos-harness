@@ -39,7 +39,11 @@ import {
   saveHistoryTurn,
 } from "./history";
 import { McpApprovalRequired } from "./integrations/dispatcher";
-import { hasApprovalForCapture, invalidatePendingApprovalsForCapture } from "./integrations/journal";
+import {
+  hasApprovalForCapture,
+  invalidatePendingApprovalsForCapture,
+  listInvocationsForCapture,
+} from "./integrations/journal";
 import { recordStop, captureFetch } from "./capture-coordinator";
 import { runCaptureAgent } from "./agent";
 import type { ApprovalDecision } from "./types/mcp";
@@ -47,7 +51,23 @@ import { formatDisplaySummary, formatDisplaySubtitle } from "./utils/format";
 import { publishOutbox } from "./outbox";
 import { errorResponse, failureStatus } from "./capture-errors";
 import { CaptureStoppedError, formatSseEvent, UpstreamError } from "./utils/http";
+import { redactUrlsInMessage } from "./utils/outbound";
 import { parseCaptureRequest } from "./capture-request";
+
+function logApprovalInvalidationError(error: unknown): 0 {
+  const errorCode =
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  console.warn("[capture] Failed to invalidate pending approvals", {
+    errorName: error instanceof Error ? error.name : typeof error,
+    ...(errorCode ? { errorCode } : {}),
+  });
+  return 0;
+}
 
 const CAPTURE_STATE_TTL_MS = 86_400_000;
 const CAPTURE_LEASE_MS = 60_000;
@@ -408,31 +428,13 @@ type ReconciledStoppedEffects = {
  */
 async function reconcileStoppedCaptureEffects(
   db: D1Database,
+  env: Env,
   userId: string,
   clientCaptureId: string,
 ): Promise<ReconciledStoppedEffects> {
   const reader = primaryD1(db);
   const [mcpRows, noteRows, memoryRows] = await Promise.all([
-    reader
-      .prepare(
-        `SELECT invocation_id, connection_id, connection_name, tool_name,
-                is_read_only, status, result_json, error_code, error_message
-         FROM mcp_execution_invocations
-         WHERE user_id = ? AND client_capture_id = ?
-         ORDER BY created_at, step_key`,
-      )
-      .bind(userId, clientCaptureId)
-      .all<{
-        invocation_id: string;
-        connection_id: string;
-        connection_name: string;
-        tool_name: string;
-        is_read_only: number;
-        status: string;
-        result_json: string | null;
-        error_code: string | null;
-        error_message: string | null;
-      }>(),
+    listInvocationsForCapture(db, env, userId, clientCaptureId),
     reader
       .prepare(
         `SELECT r.operation, r.memory_id, r.version, m.title
@@ -476,7 +478,7 @@ async function reconcileStoppedCaptureEffects(
   let unknownFailure: ApiErrorResponse | undefined;
   let failedInvocation: ApiErrorResponse | undefined;
 
-  for (const row of mcpRows.results) {
+  for (const row of mcpRows) {
     if (row.status === "completed") {
       let summary: DynamicMcpExecutionSummary | undefined;
       if (row.result_json) {
@@ -628,6 +630,7 @@ function mergeActions(
  */
 export async function finalizeStoppedCapture(
   db: D1Database,
+  env: Env,
   input: {
     userId: string;
     clientCaptureId: string;
@@ -646,15 +649,15 @@ export async function finalizeStoppedCapture(
   const settled = await readSettledOutcome(db, input.userId, input.clientCaptureId, nowIso);
   if (settled) return settled;
 
-  await invalidatePendingApprovalsForCapture(db, input.userId, input.clientCaptureId, nowIso).catch(
-    () => 0,
+  await invalidatePendingApprovalsForCapture(db, env, input.userId, input.clientCaptureId, nowIso).catch(
+    logApprovalInvalidationError,
   );
 
   const [durable, reconciled] = await Promise.all([
     input.row.previous_client_capture_id
       ? getHistoryContext(db, input.userId, input.row.previous_client_capture_id, 1)
       : Promise.resolve(null),
-    reconcileStoppedCaptureEffects(db, input.userId, input.clientCaptureId),
+    reconcileStoppedCaptureEffects(db, env, input.userId, input.clientCaptureId),
   ]);
 
   const transcript = input.transcript?.trim()
@@ -835,7 +838,9 @@ captureRoutes.post("/capture/stop", async (c) => {
 
   if (row?.stop_requested_at) {
     inFlightControllers.get(`${userId}:${clientCaptureId}`)?.abort(new CaptureStoppedError());
-    await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, nowIso).catch(() => 0);
+    await invalidatePendingApprovalsForCapture(db, c.env, userId, clientCaptureId, nowIso).catch(
+      logApprovalInvalidationError,
+    );
   }
 
   const postStopSettled = await readSettledOutcome(db, userId, clientCaptureId, nowIso);
@@ -862,7 +867,7 @@ captureRoutes.post("/capture/stop", async (c) => {
   }
 
   try {
-    const finalized = await finalizeStoppedCapture(db, {
+    const finalized = await finalizeStoppedCapture(db, c.env, {
       userId,
       clientCaptureId,
       row: claimed,
@@ -949,7 +954,7 @@ captureRoutes.post("/capture", async (c) => {
     }
     leaseAcquired = true;
     captureStopped = true;
-    const finalized = await finalizeStoppedCapture(db, {
+    const finalized = await finalizeStoppedCapture(db, c.env, {
       userId,
       clientCaptureId: client_capture_id,
       row: claimedStop,
@@ -1163,8 +1168,8 @@ captureRoutes.post("/capture", async (c) => {
         }
         const checkIso = new Date().toISOString();
         const checkExpiresAt = nextExpiry();
-        await invalidatePendingApprovalsForCapture(db, userId, client_capture_id, checkIso).catch(
-          () => 0,
+        await invalidatePendingApprovalsForCapture(db, c.env, userId, client_capture_id, checkIso).catch(
+          logApprovalInvalidationError,
         );
         const current = await getCaptureState(db, userId, client_capture_id, checkIso);
         if (current?.stop_requested_at && current.lease_token === leaseToken && !current.response_json) {
@@ -1181,7 +1186,7 @@ captureRoutes.post("/capture", async (c) => {
               stopRow = { ...current, stopped_transcript: stoppedData.transcript };
             }
           }
-          const finalized = await finalizeStoppedCapture(db, {
+          const finalized = await finalizeStoppedCapture(db, c.env, {
             userId,
             clientCaptureId: client_capture_id,
             row: stopRow,
@@ -1289,9 +1294,10 @@ captureRoutes.post("/capture", async (c) => {
           upstreamStatus: result.failure instanceof UpstreamError ? result.failure.status : undefined,
           upstreamService: result.failure instanceof UpstreamError ? result.failure.service : undefined,
           upstreamReason: result.failure instanceof UpstreamError ? result.failure.reason : undefined,
-          message: result.failure instanceof Error ? result.failure.message : String(result.failure),
+          message: redactUrlsInMessage(
+            result.failure instanceof Error ? result.failure.message : String(result.failure),
+          ),
           connectionId: failure.connection_id,
-          toolName: failure.tool_name,
         });
       }
       const confirmedActionCount =

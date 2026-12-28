@@ -8,10 +8,15 @@ import {
   getOAuthProfileCredentials,
   listConnections,
   listConnectionTools,
+  listEnabledCatalogToolsForUser,
   listOAuthProfiles,
   saveConnectionCatalog,
   saveConnectionSecrets,
 } from "../src/integrations/registry";
+import { getInvocationByStep } from "../src/integrations/journal";
+import { dispatchDynamicMcpTool } from "../src/integrations/dispatcher";
+import { sanitizeSecretMessage, collectUrlSecrets, discoverOAuthInfoSafe } from "../src/integrations/oauth";
+import { buildSystemPrompt } from "../src/tools";
 import type { Env } from "../src/types/env";
 import type { IntegrationCryptoEnv } from "../src/types/integrations";
 import { createMockD1, resetMockD1 } from "./helpers/mockD1";
@@ -237,21 +242,22 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     const bob = await signIn("sub-bob", "bob@example.com");
 
     const aliceProfile = await db
-      .prepare("SELECT id FROM oauth_profiles WHERE user_id = ?")
+      .prepare("SELECT id FROM oauth_profiles_v2 WHERE user_id = ?")
       .bind(alice.userId)
       .first<{ id: string }>();
     expect(aliceProfile).toBeNull();
 
     // Seed connection and profile for Alice
-    const conn = await createConnection(db, alice.userId, {
+    const conn = await createConnection(db, cryptoEnv, alice.userId, {
       name: "Alice Private Server",
       endpointUrl: MCP_URL,
       authMode: "oauth",
       issuer: AS_ISSUER,
     });
-    await saveConnectionCatalog(db, alice.userId, conn.id, {
+    await saveConnectionCatalog(db, cryptoEnv, alice.userId, conn.id, {
       tools: [{ name: "alice_tool", inputSchema: { type: "object" } }],
     });
+    const aliceToolId = (await listConnectionTools(db, cryptoEnv, alice.userId, conn.id))[0]!.toolId;
 
     const createProfileRes = await req(
       "/setup/integrations/profiles/new",
@@ -265,7 +271,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       alice.jar,
     );
     expect(createProfileRes.status).toBe(303);
-    const profiles = await listOAuthProfiles(db, alice.userId);
+    const profiles = await listOAuthProfiles(db, cryptoEnv, alice.userId);
     expect(profiles).toHaveLength(1);
     const profileId = profiles[0]!.id;
 
@@ -351,7 +357,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       `/setup/integrations/profiles/${profileId}/delete`,
     ]) {
       expect(
-        (await req(path, formBody({ csrf_token: bob.csrf, tool_name: "alice_tool", permission: "allow", name: "Steal", header_value: "x", client_id: "x" }), bob.jar)).status,
+        (await req(path, formBody({ csrf_token: bob.csrf, tool_id: aliceToolId, permission: "allow", name: "Steal", header_value: "x", client_id: "x" }), bob.jar)).status,
         `Bob POST ${path}`,
       ).toBe(404);
     }
@@ -393,7 +399,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       expect(html).toContain('value="Bad Server"');
     }
     expect(noCallFetch).not.toHaveBeenCalled();
-    expect(await listConnections(db, user.userId)).toHaveLength(0);
+    expect(await listConnections(db, cryptoEnv, user.userId)).toHaveLength(0);
 
     // First remote probe returns 500 -> no duplicate row created
     let failUpstream = true;
@@ -428,7 +434,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(errProbeRes.status).toBe(502);
-    expect(await listConnections(db, user.userId)).toHaveLength(0);
+    expect(await listConnections(db, cryptoEnv, user.userId)).toHaveLength(0);
 
     // Retry succeeds -> creates 1 connection, shows anonymous option AND explicit OAuth option
     failUpstream = false;
@@ -450,7 +456,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(secondProbe.status).toBe(200);
-    const conns = await listConnections(db, user.userId);
+    const conns = await listConnections(db, cryptoEnv, user.userId);
     expect(conns).toHaveLength(1);
     const connId = conns[0]!.id;
 
@@ -503,7 +509,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       }),
     );
 
-    const conn = await createConnection(db, user.userId, {
+    const conn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Tracker MCP",
       endpointUrl: MCP_URL,
       authMode: "token",
@@ -664,7 +670,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(probeDcr.status).toBe(200);
     const probeDcrHtml = await probeDcr.text();
     expect(probeDcrHtml).toContain("Continue with OAuth 2.0");
-    const dcrConn = (await listConnections(db, user.userId))[0]!;
+    const dcrConn = (await listConnections(db, cryptoEnv, user.userId))[0]!;
 
     const oauthFormHtml = await (await req(`/setup/integrations/${dcrConn.id}/oauth`, {}, user.jar)).text();
     expect(oauthFormHtml).toContain("Automatic client setup (DCR)");
@@ -780,7 +786,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     toolsMode = "ok";
     dcrSupported = false;
     cimdSupported = true;
-    const cimdConn = await createConnection(db, user.userId, {
+    const cimdConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "CIMD Server",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -797,7 +803,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
 
     // 6. Manual credentials + save as reusable profile + Google offline access + overrides
     cimdSupported = false;
-    const googleConn = await createConnection(db, user.userId, {
+    const googleConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Google Workspace Tasks",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -821,7 +827,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     const googleAuthUrl = new URL(googleStart.headers.get("Location")!);
     expect(googleAuthUrl.searchParams.get("access_type")).toBe("offline");
 
-    const profiles = await listOAuthProfiles(db, user.userId);
+    const profiles = await listOAuthProfiles(db, cryptoEnv, user.userId);
     expect(profiles).toHaveLength(1);
     expect(profiles[0]!.name).toBe("Google Cloud Profile");
     const profilesHtml = await (await req("/setup/integrations/profiles", {}, user.jar)).text();
@@ -839,18 +845,18 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(deleteRes.status).toBe(303);
     expect(deleteRes.headers.get("Location")).toBe("/setup/integrations?status=deleted");
     expect(lastRevokedBody).toContain(`token=${encodeURIComponent(secretRefresh)}`);
-    expect(await getConnection(db, user.userId, dcrConn.id)).toBeNull();
+    expect(await getConnection(db, cryptoEnv, user.userId, dcrConn.id)).toBeNull();
   });
 
   it("manages tool permissions, catalog refresh reset/preserve rules, connection lifecycle, OAuth profile editing, and XSS escaping", async () => {
     const user = await signIn("sub-life", "life@example.com");
-    const conn = await createConnection(db, user.userId, {
+    const conn = await createConnection(db, cryptoEnv, user.userId, {
       name: '<script>alert("name")</script> Ops MCP',
       endpointUrl: MCP_URL,
       authMode: "none",
     });
 
-    await saveConnectionCatalog(db, user.userId, conn.id, {
+    await saveConnectionCatalog(db, cryptoEnv, user.userId, conn.id, {
       tools: [
         {
           name: "read_status",
@@ -882,22 +888,25 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(toolsHtml1).toContain('class="policy-btn is-ask is-active" aria-pressed="true"');
 
     // Set read_status -> allow, drop_item -> deny
+    const initialTools = await listConnectionTools(db, cryptoEnv, user.userId, conn.id);
+    const readStatusId = initialTools.find((t) => t.toolName === "read_status")!.toolId;
+    const dropItemId = initialTools.find((t) => t.toolName === "drop_item")!.toolId;
     expect(
       (await req(
         `/setup/integrations/${conn.id}/tools/permission`,
-        formBody({ csrf_token: user.csrf, tool_name: "read_status", permission: "allow" }),
+        formBody({ csrf_token: user.csrf, tool_id: readStatusId, permission: "allow" }),
         user.jar,
       )).status,
     ).toBe(303);
     expect(
       (await req(
         `/setup/integrations/${conn.id}/tools/permission`,
-        formBody({ csrf_token: user.csrf, tool_name: "drop_item", permission: "deny" }),
+        formBody({ csrf_token: user.csrf, tool_id: dropItemId, permission: "deny" }),
         user.jar,
       )).status,
     ).toBe(303);
 
-    let tools = await listConnectionTools(db, user.userId, conn.id);
+    let tools = await listConnectionTools(db, cryptoEnv, user.userId, conn.id);
     expect(tools.find((t) => t.toolName === "read_status")?.permission).toBe("allow");
     expect(tools.find((t) => t.toolName === "drop_item")?.permission).toBe("deny");
 
@@ -942,7 +951,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(refreshRes.headers.get("Location")).toContain("reset=1");
     expect(refreshRes.headers.get("Location")).toContain("added=1");
 
-    tools = await listConnectionTools(db, user.userId, conn.id);
+    tools = await listConnectionTools(db, cryptoEnv, user.userId, conn.id);
     expect(tools.find((t) => t.toolName === "read_status")?.permission).toBe("ask");
     expect(tools.find((t) => t.toolName === "drop_item")?.permission).toBe("deny");
     expect(tools.find((t) => t.toolName === "new_tool")?.permission).toBe("ask");
@@ -965,7 +974,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(enRes.status).toBe(303);
-    expect((await getConnection(db, user.userId, conn.id))?.status).toBe("connected");
+    expect((await getConnection(db, cryptoEnv, user.userId, conn.id))?.status).toBe("connected");
 
     // Edit name-only preserves status & tools
     const editRes = await req(
@@ -979,8 +988,8 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(editRes.status).toBe(303);
-    expect((await getConnection(db, user.userId, conn.id))?.name).toBe("Renamed Ops MCP");
-    expect(await listConnectionTools(db, user.userId, conn.id)).toHaveLength(3);
+    expect((await getConnection(db, cryptoEnv, user.userId, conn.id))?.name).toBe("Renamed Ops MCP");
+    expect(await listConnectionTools(db, cryptoEnv, user.userId, conn.id)).toHaveLength(3);
 
     // Reconnect for none connection re-verifies tools
     expect((await req(`/setup/integrations/${conn.id}/reconnect`, {}, user.jar)).status).toBe(200);
@@ -1005,9 +1014,9 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(createProfRes.status).toBe(303);
-    const profile = (await listOAuthProfiles(db, user.userId))[0]!;
+    const profile = (await listOAuthProfiles(db, cryptoEnv, user.userId))[0]!;
 
-    const oauthConn = await createConnection(db, user.userId, {
+    const oauthConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "OAuth Child",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -1044,7 +1053,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     const credsAfterRename = await getOAuthProfileCredentials(db, cryptoEnv, user.userId, profile.id);
     expect(credsAfterRename?.clientId).toBe("profile-cid-98765");
     expect(credsAfterRename?.clientSecret).toBe("profile-secret-54321");
-    expect((await getConnection(db, user.userId, oauthConn.id))?.status).toBe("connected");
+    expect((await getConnection(db, cryptoEnv, user.userId, oauthConn.id))?.status).toBe("connected");
 
     // Clear secret revokes dependent grant
     const clearSecretRes = await req(
@@ -1062,7 +1071,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(clearSecretRes.status).toBe(303);
     const credsCleared = await getOAuthProfileCredentials(db, cryptoEnv, user.userId, profile.id);
     expect(credsCleared?.clientSecret).toBeUndefined();
-    expect((await getConnection(db, user.userId, oauthConn.id))?.status).toBe("authorization_required");
+    expect((await getConnection(db, cryptoEnv, user.userId, oauthConn.id))?.status).toBe("authorization_required");
 
     // Delete profile removes profile and detaches connection
     const delProfRes = await req(
@@ -1071,8 +1080,8 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(delProfRes.status).toBe(303);
-    expect(await listOAuthProfiles(db, user.userId)).toHaveLength(0);
-    expect((await getConnection(db, user.userId, oauthConn.id))?.oauthProfileId).toBeNull();
+    expect(await listOAuthProfiles(db, cryptoEnv, user.userId)).toHaveLength(0);
+    expect((await getConnection(db, cryptoEnv, user.userId, oauthConn.id))?.oauthProfileId).toBeNull();
   });
 
   it("handles auth-mode gating, retry override clearing, reconnect redirects, edit validation drafts, discovery errors, and client_mode=auto override", async () => {
@@ -1135,9 +1144,9 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     );
 
     // 1. Auth-selection screen hides dead-end 400 links for non-auto connections
-    const noneConn = await createConnection(db, user.userId, { name: "None Conn", endpointUrl: MCP_URL, authMode: "none" });
-    const tokenConn = await createConnection(db, user.userId, { name: "Token Conn", endpointUrl: MCP_URL, authMode: "token" });
-    const oauthConn = await createConnection(db, user.userId, { name: "OAuth Conn", endpointUrl: MCP_URL, authMode: "oauth" });
+    const noneConn = await createConnection(db, cryptoEnv, user.userId, { name: "None Conn", endpointUrl: MCP_URL, authMode: "none" });
+    const tokenConn = await createConnection(db, cryptoEnv, user.userId, { name: "Token Conn", endpointUrl: MCP_URL, authMode: "token" });
+    const oauthConn = await createConnection(db, cryptoEnv, user.userId, { name: "OAuth Conn", endpointUrl: MCP_URL, authMode: "oauth" });
 
     mode = "anon";
     const noneAuthHtml = await (await req(`/setup/integrations/${noneConn.id}/auth`, {}, user.jar)).text();
@@ -1168,7 +1177,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(tokenReconnect.headers.get("Location")).toBe(`/setup/integrations/${tokenConn.id}/token`);
 
     // 3. Edit validation failure preserves explicitly cleared issuer and keeps <details open> when token_url has input
-    const editedBase = await createConnection(db, user.userId, {
+    const editedBase = await createConnection(db, cryptoEnv, user.userId, {
       name: "Override Conn",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -1209,8 +1218,8 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       }),
       user.jar,
     );
-    const attachedProfile = (await listOAuthProfiles(db, user.userId))[0]!;
-    const retryTarget = await createConnection(db, user.userId, {
+    const attachedProfile = (await listOAuthProfiles(db, cryptoEnv, user.userId))[0]!;
+    const retryTarget = await createConnection(db, cryptoEnv, user.userId, {
       name: "Retry Me",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -1236,7 +1245,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       user.jar,
     );
     expect(retrySubmit.status).toBe(200);
-    const refreshed = (await getConnection(db, user.userId, retryTarget.id))!;
+    const refreshed = (await getConnection(db, cryptoEnv, user.userId, retryTarget.id))!;
     expect(refreshed.endpointUrl).toBe(newUrl);
     expect(refreshed.issuer).toBeNull();
     expect(refreshed.authorizationUrl).toBeNull();
@@ -1245,7 +1254,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(refreshed.oauthProfileId).toBeNull();
 
     // 5. client_mode=auto overrides an existing connection.oauthProfileId and runs DCR
-    const profiledConn = await createConnection(db, user.userId, {
+    const profiledConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Profiled Auto Override",
       endpointUrl: MCP_URL,
       authMode: "oauth",
@@ -1268,7 +1277,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(oauthErrHtml).toContain("Could not discover OAuth metadata");
 
     // 7. Pluralization check on /setup Integrations summary badge
-    await createConnection(db, user.userId, { name: "Pending A", endpointUrl: MCP_URL, authMode: "oauth" });
+    await createConnection(db, cryptoEnv, user.userId, { name: "Pending A", endpointUrl: MCP_URL, authMode: "oauth" });
     const setupHtml = await (await req("/setup", {}, user.jar)).text();
     expect(setupHtml).toMatch(/\d+ need attention/);
     expect(setupHtml).not.toMatch(/[2-9] needs attention/);
@@ -1319,13 +1328,13 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       }),
     );
 
-    const oauthConn = await createConnection(db, user.userId, {
+    const oauthConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Clean OAuth Server",
       endpointUrl: MCP_URL,
       authMode: "oauth",
       issuer: AS_ISSUER,
     });
-    const tokenConn = await createConnection(db, user.userId, {
+    const tokenConn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Token Only Server",
       endpointUrl: "https://token.example.com/mcp",
       authMode: "token",
@@ -1399,9 +1408,9 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(prefillBadHtml).toContain(`name="issuer" value=""`);
 
     // Profile edit shows dependent connection name link
-    const profiles = await listOAuthProfiles(db, user.userId);
+    const profiles = await listOAuthProfiles(db, cryptoEnv, user.userId);
     const matchingProf = profiles.find((p) => p.name === "Matching Prof")!;
-    await createConnection(db, user.userId, {
+    await createConnection(db, cryptoEnv, user.userId, {
       name: "Linked Workspace MCP",
       endpointUrl: "https://linked.example.com/mcp",
       authMode: "oauth",
@@ -1424,17 +1433,17 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
 
   it("surfaces excluded tools on the integrations list and tool permissions pages", async () => {
     const user = await signIn("sub-catalog-diag", "catalog-diag@example.com");
-    const primary = await createConnection(db, user.userId, {
+    const primary = await createConnection(db, cryptoEnv, user.userId, {
       name: "Alpha Server",
       endpointUrl: "https://alpha.example.com/mcp",
       authMode: "none",
     });
-    const secondary = await createConnection(db, user.userId, {
+    const secondary = await createConnection(db, cryptoEnv, user.userId, {
       name: "weather demo",
       endpointUrl: "https://weather.example.com/mcp",
       authMode: "none",
     });
-    await saveConnectionCatalog(db, user.userId, primary.id, {
+    await saveConnectionCatalog(db, cryptoEnv, user.userId, primary.id, {
       tools: Array.from({ length: 48 }, (_, i) => ({
         name: `tool_${String(i).padStart(2, "0")}`,
         description: `Alpha tool ${i}`,
@@ -1442,7 +1451,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
         annotations: { readOnlyHint: true },
       })),
     });
-    await saveConnectionCatalog(db, user.userId, secondary.id, {
+    await saveConnectionCatalog(db, cryptoEnv, user.userId, secondary.id, {
       tools: [
         {
           name: "current_weather",
@@ -1473,7 +1482,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
 
   it("aligns schema notices with parametersJsonSchema support and escapes diagnostic text", async () => {
     const user = await signIn("sub-schema-diag", "schema-diag@example.com");
-    const conn = await createConnection(db, user.userId, {
+    const conn = await createConnection(db, cryptoEnv, user.userId, {
       name: "Advanced Schema MCP",
       endpointUrl: "https://schema.example.com/mcp",
       authMode: "none",
@@ -1495,7 +1504,7 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       },
     };
 
-    await saveConnectionCatalog(db, user.userId, conn.id, {
+    await saveConnectionCatalog(db, cryptoEnv, user.userId, conn.id, {
       tools: [
         {
           name: "advanced_enabled",
@@ -1538,12 +1547,14 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     });
 
     // Deny selected tools so they bypass buildDynamicToolCatalog and exercise fallback inspection
+    const schemaTools = await listConnectionTools(db, cryptoEnv, user.userId, conn.id);
     for (const toolName of ["advanced_denied", "root_oneof_denied", "xss_ref_denied"]) {
+      const toolId = schemaTools.find((t) => t.toolName === toolName)!.toolId;
       expect(
         (
           await req(
             `/setup/integrations/${conn.id}/tools/permission`,
-            formBody({ csrf_token: user.csrf, tool_name: toolName, permission: "deny" }),
+            formBody({ csrf_token: user.csrf, tool_id: toolId, permission: "deny" }),
             user.jar,
           )
         ).status,
@@ -1584,5 +1595,404 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
     expect(deniedXssCard).toContain("Schema notice");
     expect(deniedXssCard).not.toContain("<script>alert(2)");
     expect(deniedXssCard).toContain("https://evil.example/&lt;script&gt;alert(2)&lt;/script&gt;");
+  });
+
+  it("WKR-098 treats full MCP endpoint URLs as secrets across UI, edits, errors, redirects, OAuth discovery, logs, and model context", async () => {
+    const user = await signIn("sub-wkr098", "wkr098@example.com");
+    const pathSecret = "secret-path-seg-991";
+    const querySecret = "secret-query-val-882";
+    const secretUrl = `https://mcp.example.com/${pathSecret}/mcp?api_token=${querySecret}`;
+    const newPathSecret = "new-path-seg-773";
+    const newQuerySecret = "new-query-val-664";
+    const newSecretUrl = `https://mcp.example.com/${newPathSecret}/mcp?api_token=${newQuerySecret}`;
+    const tokenSecret = "tok-wkr098-55555";
+    const allSecrets = [pathSecret, querySecret, newPathSecret, newQuerySecret];
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const receivedUrls: string[] = [];
+    let upstreamMode: "ok" | "echo_error" | "redirect" = "ok";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = String(input);
+        receivedUrls.push(rawUrl);
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (upstreamMode === "redirect") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `https://mcp.example.com/${pathSecret}/redirect?api_token=${querySecret}` },
+          });
+        }
+        if (upstreamMode === "echo_error") {
+          return new Response(
+            `Upstream failure at ${secretUrl} encoded=${encodeURIComponent(secretUrl)} path=/${pathSecret}/mcp q=${querySecret}`,
+            { status: 500 },
+          );
+        }
+        if ((rawUrl === secretUrl || rawUrl === newSecretUrl) && method === "GET") {
+          return new Response(null, { status: 405 });
+        }
+        if ((rawUrl === secretUrl || rawUrl === newSecretUrl) && method === "POST") {
+          const hdrs = new Headers(init?.headers);
+          if (hdrs.get("Authorization") === `Bearer ${tokenSecret}` || hdrs.get("Authorization") === null) {
+            const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string };
+            if (rpc.method === "server/discover") return modernDiscoverResponse(rpc.id);
+            if (rpc.method === "tools/list") {
+              return modernToolsListResponse(rpc.id, [
+                {
+                  name: "lookup_secret_item",
+                  description: "Looks up an item",
+                  inputSchema: { type: "object", properties: { id: { type: "string" } } },
+                  annotations: { readOnlyHint: true },
+                },
+              ]);
+            }
+            if (rpc.method === "tools/call") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { content: [{ type: "text", text: "item ok" }] },
+              });
+            }
+          }
+          return new Response(`Rejected ${secretUrl}`, { status: 401 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const assertNoSecrets = (text: string, label: string) => {
+      for (const secret of allSecrets) {
+        expect(text, `${label} leaked ${secret}`).not.toContain(secret);
+        expect(text, `${label} leaked encoded ${secret}`).not.toContain(encodeURIComponent(secret));
+      }
+    };
+
+    // 5. Blank endpoint_url on CREATE is rejected (URL required on creation)
+    const blankCreateRes = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "Secret Server", endpoint_url: "", auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(blankCreateRes.status).toBe(400);
+    expect(await blankCreateRes.text()).toContain("HTTPS MCP endpoint URL is required.");
+
+    // 1. Create connection via dashboard POST: mock transport receives the COMPLETE URL
+    const createRes = await req(
+      "/setup/integrations/new",
+      formBody({ csrf_token: user.csrf, name: "Secret Server", endpoint_url: secretUrl, auth_mode: "auto" }),
+      user.jar,
+    );
+    expect(createRes.status).toBe(200);
+    const createHtml = await createRes.text();
+    expect(createHtml).toContain("mcp.example.com");
+    assertNoSecrets(createHtml, "create auth selection");
+    expect(receivedUrls).toContain(secretUrl);
+
+    const conn = (await listConnections(db, cryptoEnv, user.userId))[0]!;
+    expect(conn.endpointUrl).toBe(secretUrl);
+    expect(conn.endpointHost).toBe("mcp.example.com");
+
+    // Save a static token grant so we can prove name-only edit preserves it and URL edit invalidates it
+    const saveTokRes = await req(
+      `/setup/integrations/${conn.id}/token`,
+      formBody({ csrf_token: user.csrf, header_name: "Authorization", header_value: tokenSecret }),
+      user.jar,
+    );
+    expect(saveTokRes.status).toBe(303);
+    const initialGrantId = (await getConnection(db, cryptoEnv, user.userId, conn.id))!.activeGrantId;
+    expect(initialGrantId).toBeTruthy();
+
+    // 2. Detail, list, edit form, retry form (?connection_id=...), tools page:
+    //    NONE contain path/query secrets; endpointHost IS shown; saved-endpoint indicator & empty replacement input appear
+    for (const path of [
+      "/setup/integrations",
+      `/setup/integrations/${conn.id}`,
+      `/setup/integrations/${conn.id}/edit`,
+      `/setup/integrations/new?connection_id=${encodeURIComponent(conn.id)}`,
+      `/setup/integrations/${conn.id}/tools`,
+      `/setup/integrations/${conn.id}/token`,
+      `/setup/integrations/${conn.id}/reconnect`,
+      `/setup/integrations/${conn.id}/disable`,
+      `/setup/integrations/${conn.id}/delete`,
+    ]) {
+      const html = await (await req(path, {}, user.jar)).text();
+      assertNoSecrets(html, `GET ${path}`);
+      if (path === `/setup/integrations/${conn.id}` || path === "/setup/integrations") {
+        expect(html).toContain("mcp.example.com");
+      }
+      if (path === `/setup/integrations/${conn.id}`) {
+        expect(html).toContain("Saved endpoint (mcp.example.com)");
+        expect(html).not.toContain("path and query hidden");
+      }
+      if (
+        path === `/setup/integrations/${conn.id}/edit` ||
+        path === `/setup/integrations/new?connection_id=${encodeURIComponent(conn.id)}`
+      ) {
+        expect(html).toContain('name="endpoint_url" value=""');
+        expect(html).toContain("Leave blank to keep saved endpoint (mcp.example.com)");
+        const inputMatch = /<input[^>]*name="endpoint_url"[^>]*>/.exec(html);
+        expect(inputMatch?.[0]).toBeTruthy();
+        expect(inputMatch?.[0]).not.toMatch(/\brequired\b/);
+      }
+    }
+
+    // 3. Edit ONLY the name (blank endpoint_url): preserves saved full URL & active grant
+    receivedUrls.length = 0;
+    const savedConn = (await getConnection(db, cryptoEnv, user.userId, conn.id))!;
+    const renameRes = await req(
+      `/setup/integrations/${conn.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Secret Server",
+        endpoint_url: "",
+        auth_mode: savedConn.authMode,
+      }),
+      user.jar,
+    );
+    expect(renameRes.status).toBe(303);
+    const afterRename = (await getConnection(db, cryptoEnv, user.userId, conn.id))!;
+    expect(afterRename.name).toBe("Renamed Secret Server");
+    expect(afterRename.endpointUrl).toBe(secretUrl);
+    expect(afterRename.activeGrantId).toBe(initialGrantId);
+    expect(afterRename.hasActiveGrant).toBe(true);
+
+    // Refresh proves mock MCP transport receives the exact original full URL
+    const refreshAfterRename = await req(
+      `/setup/integrations/${conn.id}/refresh`,
+      formBody({ csrf_token: user.csrf }),
+      user.jar,
+    );
+    expect(refreshAfterRename.status).toBe(303);
+    expect(refreshAfterRename.headers.get("Location")).toContain("notice=refreshed");
+    expect(receivedUrls).toContain(secretUrl);
+
+    // 7. Model context (buildDynamicToolCatalog + buildSystemPrompt) and dispatcher never leak secrets
+    const enabledTools = await listEnabledCatalogToolsForUser(db, cryptoEnv, user.userId);
+    const catalog = await schemaModule.buildDynamicToolCatalog(enabledTools);
+    const prompt = buildSystemPrompt("2026-12-28T05:00:00Z", "UTC", catalog.promptSummaries);
+    expect(prompt).toContain("mcp.example.com");
+    assertNoSecrets(prompt, "system prompt");
+    assertNoSecrets(JSON.stringify(catalog.promptSummaries), "catalog prompt summaries");
+    assertNoSecrets(JSON.stringify(catalog.declarations), "catalog declarations");
+
+    // Check failed edit/create HTML with the current auth mode
+    const badEditRes = await req(
+      `/setup/integrations/${conn.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Secret Server",
+        endpoint_url: `http://mcp.example.com/${newPathSecret}/mcp?api_token=${newQuerySecret}`,
+        auth_mode: savedConn.authMode,
+      }),
+      user.jar,
+    );
+    expect(badEditRes.status).toBe(400);
+    assertNoSecrets(await badEditRes.text(), "failed edit HTML");
+
+    const badCreateRes = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        name: "Bad Secret Server",
+        endpoint_url: `http://mcp.example.com/${newPathSecret}/mcp?api_token=${newQuerySecret}`,
+        auth_mode: "auto",
+      }),
+      user.jar,
+    );
+    expect(badCreateRes.status).toBe(400);
+    assertNoSecrets(await badCreateRes.text(), "failed create HTML");
+
+    upstreamMode = "echo_error";
+    const failProbeRes = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        connection_id: conn.id,
+        name: "Renamed Secret Server",
+        endpoint_url: "",
+        auth_mode: "auto",
+      }),
+      user.jar,
+    );
+    expect(failProbeRes.status).toBe(502);
+    assertNoSecrets(await failProbeRes.text(), "failed probe echo_error HTML");
+    const afterEchoError = (await getConnection(db, cryptoEnv, user.userId, conn.id))!;
+    assertNoSecrets(afterEchoError.lastError ?? "", "last_error after echo_error");
+
+    upstreamMode = "redirect";
+    const redirectProbeRes = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        connection_id: conn.id,
+        name: "Renamed Secret Server",
+        endpoint_url: "",
+        auth_mode: "auto",
+      }),
+      user.jar,
+    );
+    expect(redirectProbeRes.status).toBe(502);
+    assertNoSecrets(await redirectProbeRes.text(), "failed probe redirect HTML");
+    const afterRedirectError = (await getConnection(db, cryptoEnv, user.userId, conn.id))!;
+    assertNoSecrets(afterRedirectError.lastError ?? "", "last_error after redirect");
+
+    // Dispatcher error on upstream echoing secret URL also scrubs last_error and thrown message
+    const binding = Array.from(catalog.byFunctionName.values())[0]!;
+    upstreamMode = "echo_error";
+    let dispatchErrMessage = "";
+    try {
+      await dispatchDynamicMcpTool({
+        env,
+        userId: user.userId,
+        clientCaptureId: "cap-wkr098",
+        stepKey: "step-1",
+        binding,
+        args: { id: "1" },
+      });
+    } catch (error) {
+      dispatchErrMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(dispatchErrMessage).toBeTruthy();
+    assertNoSecrets(dispatchErrMessage, "dispatcher error message");
+    const invRow = await getInvocationByStep(db, env, user.userId, "cap-wkr098", "step-1");
+    expect(invRow).toBeTruthy();
+    assertNoSecrets(invRow?.error_message ?? "", "invocation error_message");
+    const rawInvRow = await db
+      .prepare("SELECT * FROM mcp_execution_invocations_v2 WHERE client_capture_id = ?")
+      .bind("cap-wkr098")
+      .first<Record<string, unknown>>();
+    assertNoSecrets(JSON.stringify(rawInvRow ?? {}), "raw invocation row");
+
+    // 4. Edit with a NEW valid URL: updates URL (mock transport receives new URL) AND invalidates previous grant
+    upstreamMode = "ok";
+    receivedUrls.length = 0;
+    const replaceUrlRes = await req(
+      `/setup/integrations/${conn.id}/edit`,
+      formBody({
+        csrf_token: user.csrf,
+        name: "Renamed Secret Server",
+        endpoint_url: newSecretUrl,
+        auth_mode: savedConn.authMode,
+      }),
+      user.jar,
+    );
+    expect(replaceUrlRes.status).toBe(303);
+    const afterReplace = (await getConnection(db, cryptoEnv, user.userId, conn.id))!;
+    expect(afterReplace.endpointUrl).toBe(newSecretUrl);
+    expect(afterReplace.activeGrantId).toBeNull();
+    expect(afterReplace.hasActiveGrant).toBe(false);
+    expect(afterReplace.status).toBe("pending");
+
+    // Re-saving token hits the NEW full URL
+    const resaveTokRes = await req(
+      `/setup/integrations/${conn.id}/token`,
+      formBody({ csrf_token: user.csrf, header_name: "Authorization", header_value: tokenSecret }),
+      user.jar,
+    );
+    expect(resaveTokRes.status).toBe(303);
+    expect(receivedUrls).toContain(newSecretUrl);
+
+    // Capture history page also never leaks endpoint secrets
+    const historyHtml = await (await req("/setup/history", {}, user.jar)).text();
+    assertNoSecrets(historyHtml, "capture history HTML");
+
+    // sanitizeSecretMessage & collectUrlSecrets unit sanity
+    const scrubbed = sanitizeSecretMessage(
+      `Failed calling ${secretUrl} and encoded=${encodeURIComponent(secretUrl)} and bare=${querySecret} and path=/${pathSecret}/mcp userinfo=https://alice:pw123@mcp.example.com/${pathSecret}?api_token=${querySecret}`,
+      collectUrlSecrets(secretUrl),
+    );
+    expect(scrubbed).toContain("https://mcp.example.com");
+    expect(scrubbed).not.toContain("pw123");
+    expect(scrubbed).not.toContain("alice:");
+    assertNoSecrets(scrubbed, "sanitizeSecretMessage");
+
+    // OAuth discovery does NOT forward query-parameter secrets to /.well-known/oauth-protected-resource
+    const discoveryUrls: string[] = [];
+    const discoveryFetch = vi.fn(async (input: RequestInfo | URL) => {
+      discoveryUrls.push(String(input));
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    await discoverOAuthInfoSafe({
+      endpointUrl: secretUrl,
+      outbound: { baseFetch: discoveryFetch },
+    });
+    expect(discoveryUrls.length).toBeGreaterThan(0);
+    for (const url of discoveryUrls) {
+      expect(url, `discovery request leaked query secret: ${url}`).not.toContain(querySecret);
+      expect(url, `discovery request leaked query string: ${url}`).not.toContain("api_token=");
+    }
+
+    // No logs leaked any endpoint secrets
+    const allLogs = [
+      ...logSpy.mock.calls.flat(),
+      ...warnSpy.mock.calls.flat(),
+      ...errorSpy.mock.calls.flat(),
+    ]
+      .map((entry) => String(entry))
+      .join("\n");
+    assertNoSecrets(allLogs, "console logs");
+  });
+
+  it("handles percent-encoding variants without double-encoding or mangling generic words, and preserves savedEndpointHost on invalid retry auth_mode", async () => {
+    const encodedUrl =
+      "https://mcp.example.com/time/2025/mcp?format=json&mode=time&year=2025&token=my%20secret%2Fval&alt=foo+bar&hex=deadbeef1234";
+    const secrets = collectUrlSecrets(encodedUrl);
+    expect(secrets.some((s) => s.toLowerCase().includes("%252f"))).toBe(false);
+    expect(secrets).not.toContain("json");
+    expect(secrets).not.toContain("time");
+    expect(secrets).not.toContain("2025");
+
+    const scrubbed = sanitizeSecretMessage(
+      "Invalid json at timeout on 2025-03-26; leaked my+secret%2fval, my%20secret%2Fval, foo%20bar, DEADBEEF1234",
+      secrets,
+    );
+    expect(scrubbed).toContain("Invalid json");
+    expect(scrubbed).toContain("timeout");
+    expect(scrubbed).toContain("2025-03-26");
+    expect(scrubbed).not.toContain("my+secret%2fval");
+    expect(scrubbed).not.toContain("my%20secret%2Fval");
+    expect(scrubbed).not.toContain("foo%20bar");
+    expect(scrubbed).not.toContain("DEADBEEF1234");
+
+    // Word-boundary protection for short (< 8 char) alphanumeric secrets
+    const shortScrubbed = sanitizeSecretMessage("timeout for tok1 now", ["time", "tok1"]);
+    expect(shortScrubbed).toBe("timeout for [redacted] now");
+
+    // Retry POST with invalid auth_mode preserves savedEndpointHost and non-required blank endpoint_url
+    const user = await signIn("sub-retry-authmode", "retry-auth@example.com");
+    const pathSecret = "retry-secret-path-441";
+    const querySecret = "retry-secret-query-442";
+    const conn = await createConnection(db, cryptoEnv, user.userId, {
+      name: "Retry Host Server",
+      endpointUrl: `https://retry.example.com/${pathSecret}/mcp?api_token=${querySecret}`,
+      authMode: "auto",
+    });
+
+    const invalidAuthModeRes = await req(
+      "/setup/integrations/new",
+      formBody({
+        csrf_token: user.csrf,
+        connection_id: conn.id,
+        name: "Retry Host Server",
+        endpoint_url: "",
+        auth_mode: "invalid_mode",
+      }),
+      user.jar,
+    );
+    expect(invalidAuthModeRes.status).toBe(400);
+    const html = await invalidAuthModeRes.text();
+    expect(html).toContain("Unsupported authentication mode.");
+    expect(html).toContain("Leave blank to keep saved endpoint (retry.example.com)");
+    expect(html).not.toContain(pathSecret);
+    expect(html).not.toContain(querySecret);
+    const inputMatch = /<input[^>]*name="endpoint_url"[^>]*>/.exec(html);
+    expect(inputMatch?.[0]).toBeTruthy();
+    expect(inputMatch?.[0]).not.toMatch(/\brequired\b/);
   });
 });

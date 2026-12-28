@@ -28,6 +28,8 @@ import type {
 import {
   OutboundPolicyError,
   createSafeOutboundFetch,
+  redactUrlForMessage,
+  redactUrlsInMessage,
   validateOutboundHeaders,
   validateOutboundUrlSync,
 } from "./utils/outbound";
@@ -63,7 +65,7 @@ export function assertStreamableHttpEndpoint(
   if (/^(stdio|command|exec|ws|wss):/i.test(trimmed)) {
     throw new McpClientError(
       "unsupported_transport",
-      `Unsupported MCP endpoint scheme in "${trimmed}"`,
+      `Unsupported MCP endpoint scheme in "${redactUrlForMessage(trimmed)}"`,
     );
   }
   if (/^sse:/i.test(trimmed)) {
@@ -322,6 +324,10 @@ export function createGoogleApprovalContinuation(
   };
 }
 
+function redactRedirectErrorMessage(message: string): string {
+  return redactUrlsInMessage(message);
+}
+
 function mapSdkError(error: unknown): McpClientError {
   if (error instanceof McpClientError) return error;
   const policyError =
@@ -342,13 +348,14 @@ function mapSdkError(error: unknown): McpClientError {
   }
   if (error instanceof SdkHttpError) {
     const status = typeof error.data?.status === "number" ? error.data.status : undefined;
+    const message = redactRedirectErrorMessage(error.message);
     if (status === 401 || status === 403) {
-      return new McpClientError("authorization_required", error.message, status);
+      return new McpClientError("authorization_required", message, status);
     }
     if (status === 400 || status === 404 || status === 409 || status === 422) {
-      return new McpClientError("request_rejected", error.message, status);
+      return new McpClientError("request_rejected", message, status);
     }
-    return new McpClientError("upstream_error", error.message, status);
+    return new McpClientError("upstream_error", message, status);
   }
   if (error instanceof ProtocolError) {
     if (error.code === -32021) {
@@ -363,11 +370,11 @@ function mapSdkError(error: unknown): McpClientError {
     if (error.code === SdkErrorCode.RequestTimeout) {
       return new McpClientError("timeout", error.message);
     }
-    return new McpClientError("upstream_error", error.message);
+    return new McpClientError("upstream_error", redactRedirectErrorMessage(error.message));
   }
   return new McpClientError(
     "upstream_error",
-    error instanceof Error ? error.message : String(error),
+    redactRedirectErrorMessage(error instanceof Error ? error.message : String(error)),
   );
 }
 

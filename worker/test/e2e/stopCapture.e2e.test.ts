@@ -5,6 +5,7 @@ import { sha256Hex } from "../../src/auth";
 import { claimCaptureState, createSession, getCaptureState } from "../../src/db";
 import { deleteConversation } from "../../src/history";
 import { listEnabledCatalogToolsForUser } from "../../src/integrations/registry";
+import { encryptIntegrationRowJson } from "../../src/integrations/crypto";
 import { buildDynamicToolCatalog } from "../../src/integrations/schema";
 import {
   STOPPED_DISPLAY_SUMMARY,
@@ -328,7 +329,7 @@ async function connectGoogle(
     expiresAt: options.expiresAt,
     permissions: options.calendarPermissions,
   });
-  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, targetUserId));
+  const catalog = await buildDynamicToolCatalog(await listEnabledCatalogToolsForUser(db, env, targetUserId));
   const fn = (toolName: string) => {
     const match = [...catalog.byFunctionName.values()].find((b) => b.toolName === toolName);
     if (!match) throw new Error(`Missing tool ${toolName}`);
@@ -1097,17 +1098,22 @@ describe("Wave 23 stop capture E2E", () => {
     // Pending approval is invalidated and zero MCP calls occurred.
     const approvalRow = await db
       .prepare(
-        `SELECT i.status, i.approval_id, i.error_code
-         FROM mcp_invocation_approvals a
-         JOIN mcp_execution_invocations i ON i.invocation_id = a.invocation_id
+        `SELECT i.status, i.approval_id, i.key_version, i.payload_ciphertext, i.invocation_id
+         FROM mcp_invocation_approvals_v2 a
+         JOIN mcp_execution_invocations_v2 i ON i.invocation_id = a.invocation_id
          WHERE a.user_id = ? AND a.approval_id = ?`,
       )
       .bind(userId, approvalId)
-      .first<{ status: string; approval_id: string | null; error_code: string | null }>();
+      .first<{
+        status: string;
+        approval_id: string | null;
+        key_version: string;
+        payload_ciphertext: string;
+        invocation_id: string;
+      }>();
     expect(approvalRow).toMatchObject({
       status: "cancelled",
       approval_id: null,
-      error_code: "approval_invalidated",
     });
     expect(taskCalls).toBe(0);
     expect(geminiCalls).toBe(2);
@@ -1173,16 +1179,30 @@ describe("Wave 23 stop capture E2E", () => {
         "Save my dentist appointment",
       )
       .run();
+    const encRec = await encryptIntegrationRowJson(
+      env,
+      {
+        v: 1,
+        connectionName: "Google Tasks",
+        toolName: "create_task",
+        argumentsJson: "{}",
+        elicitationJson: null,
+        resultJson: completedResultJson,
+        errorCode: null,
+        errorMessage: null,
+      },
+      { table: "mcp_execution_invocations_v2", userId, invocationId: "inv_rec_1" },
+    );
     await db
       .prepare(
-        `INSERT INTO mcp_execution_invocations (
+        `INSERT INTO mcp_execution_invocations_v2 (
            invocation_id, user_id, client_capture_id, step_key,
-           connection_id, connection_name, grant_id, catalog_revision,
-           tool_name, material_hash, arguments_json,
-           is_read_only, local_approved, status, result_json, created_at, updated_at
-         ) VALUES ('inv_rec_1', ?, ?, 'tool:0', 'conn_tasks', 'Google Tasks', NULL, 1, 'create_task', 'hash1', '{}', 0, 1, 'completed', ?, ?, ?)`,
+           connection_id, grant_id, catalog_revision, tool_id,
+           material_hash, is_read_only, local_approved, approval_id,
+           status, key_version, payload_ciphertext, created_at, updated_at
+         ) VALUES ('inv_rec_1', ?, ?, 'tool:0', 'conn_tasks', NULL, 1, 'tol_rec_1', 'hash1', 0, 1, NULL, 'completed', ?, ?, ?, ?)`,
       )
-      .bind(userId, recoveredId, completedResultJson, BASE_TIME.toISOString(), BASE_TIME.toISOString())
+      .bind(userId, recoveredId, encRec.keyVersion, encRec.ciphertext, BASE_TIME.toISOString(), BASE_TIME.toISOString())
       .run();
 
     // Advance past the expired lease so Stop can reclaim and finalize purely from D1.

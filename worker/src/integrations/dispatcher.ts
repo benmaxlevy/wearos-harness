@@ -36,7 +36,9 @@ import {
 import {
   DEFAULT_AUTH_TIMEOUT_MS,
   DEFAULT_MAX_MCP_RESPONSE_BYTES,
+  collectUrlSecrets,
   createInstrumentedSafeFetch,
+  extractAuthHeaderSecrets,
   getValidConnectionAuthHeaders,
   sanitizeSecretMessage,
 } from "./oauth";
@@ -237,17 +239,18 @@ export function diagnoseBindingFailure(
   return null;
 }
 
-function extractSecretValues(headers: Record<string, string>): string[] {
-  const secrets: string[] = [];
-  for (const [key, value] of Object.entries(headers)) {
-    if (!value) continue;
-    if (/authorization|key|token|secret|cookie/i.test(key)) {
-      secrets.push(value);
-      const bearer = /^Bearer\s+(.+)$/i.exec(value);
-      if (bearer?.[1]) secrets.push(bearer[1]);
-    }
-  }
-  return secrets;
+function logApprovalInvalidationError(error: unknown): void {
+  const errorCode =
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  console.warn("[dispatcher] Failed to invalidate pending approvals", {
+    errorName: error instanceof Error ? error.name : typeof error,
+    ...(errorCode ? { errorCode } : {}),
+  });
 }
 
 async function ensureDispatchAdmitted(
@@ -275,6 +278,7 @@ async function resolveAuthHeaders(
   connectionName: string,
   toolName: string,
   options: DynamicMcpDispatchOptions,
+  endpointUrl?: string,
 ): Promise<Exclude<McpConnectionAuthHeadersResult, { kind: "error" }>> {
   const getHeaders = options.getAuthHeadersFn ?? getValidConnectionAuthHeaders;
   const result = await getHeaders(db, env, userId, connectionId, {
@@ -286,9 +290,14 @@ async function resolveAuthHeaders(
     return result;
   }
   if (result.kind === "error") {
+    const safeMessage = sanitizeSecretMessage(
+      result.message,
+      collectUrlSecrets(endpointUrl),
+      "Failed to load credentials",
+    );
     throw new McpExecutionError(
       result.code === "connection_disabled" ? "connection_disabled" : "connection_unavailable",
-      `${connectionName}: ${result.message}`,
+      `${connectionName}: ${safeMessage}`,
       { connectionId, connectionName, toolName },
     );
   }
@@ -314,7 +323,10 @@ async function executeClaimedInvocation(input: {
   const timeoutMs = options.timeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS;
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
   const maxResultChars = options.maxResultChars ?? MAX_TOOL_RESULT_CHARS;
-  const secretValues = extractSecretValues(input.authHeaders);
+  const secretValues = [
+    ...extractAuthHeaderSecrets(input.authHeaders),
+    ...collectUrlSecrets(input.endpointUrl),
+  ];
   const exactArgs = parseJsonRecord(invocation.arguments_json);
   const connectFn = options.connectMcpClientFn ?? connectMcpClient;
 
@@ -351,7 +363,7 @@ async function executeClaimedInvocation(input: {
 
     if (sawUnsupportedElicitation) {
       const msg = `${invocation.connection_name} requested interactive input that cannot be completed on the watch`;
-      await failInvocation(db, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
+      await failInvocation(db, env, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
       throw new McpExecutionError("approval_unavailable", msg, {
         ...meta,
         displaySummary: `${invocation.connection_name} needs input`,
@@ -384,7 +396,7 @@ async function executeClaimedInvocation(input: {
           round: input.nextRound,
           prompt,
         };
-        const saved = await saveElicitationChallenge(db, {
+        const saved = await saveElicitationChallenge(db, env, {
           userId,
           invocationId: invocation.invocation_id,
           approvalId: nextApprovalId,
@@ -403,7 +415,7 @@ async function executeClaimedInvocation(input: {
       }
 
       const msg = `${invocation.connection_name} requested interactive input that is not supported on the watch`;
-      await failInvocation(db, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
+      await failInvocation(db, env, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
       throw new McpExecutionError("approval_unavailable", msg, {
         ...meta,
         displaySummary: `${invocation.connection_name} needs confirmation`,
@@ -416,7 +428,7 @@ async function executeClaimedInvocation(input: {
         /user declined the confirmation/i.test(outcome.text)
       ) {
         const msg = `${invocation.connection_name} action declined`;
-        await failInvocation(db, userId, invocation.invocation_id, "approval_denied", msg, options.nowIso);
+        await failInvocation(db, env, userId, invocation.invocation_id, "approval_denied", msg, options.nowIso);
         throw new McpExecutionError("approval_denied", msg, {
           ...meta,
           displaySummary: `${invocation.connection_name} action declined`,
@@ -427,7 +439,7 @@ async function executeClaimedInvocation(input: {
         /administrator has blocked/i.test(outcome.text)
       ) {
         const msg = `${invocation.connection_name} blocked this action by policy`;
-        await failInvocation(db, userId, invocation.invocation_id, "google_policy_block", msg, options.nowIso);
+        await failInvocation(db, env, userId, invocation.invocation_id, "google_policy_block", msg, options.nowIso);
         throw new McpExecutionError("google_policy_block", msg, {
           ...meta,
           displaySummary: `Blocked by ${invocation.connection_name}`,
@@ -461,7 +473,7 @@ async function executeClaimedInvocation(input: {
     };
 
     const resultJson = JSON.stringify(dispatchResult);
-    await completeInvocation(db, {
+    await completeInvocation(db, env, {
       userId,
       invocationId: invocation.invocation_id,
       resultJson,
@@ -475,6 +487,7 @@ async function executeClaimedInvocation(input: {
       if (!sentToolCall) {
         await cancelClaimedUnsentInvocation(
           db,
+          env,
           userId,
           invocation.invocation_id,
           "approval_invalidated",
@@ -500,7 +513,7 @@ async function executeClaimedInvocation(input: {
 
     if (sawUnsupportedElicitation) {
       const msg = `${invocation.connection_name} requested interactive input that cannot be completed on the watch`;
-      await failInvocation(db, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
+      await failInvocation(db, env, userId, invocation.invocation_id, "approval_unavailable", msg, options.nowIso);
       throw new McpExecutionError("approval_unavailable", msg, meta);
     }
 
@@ -511,7 +524,7 @@ async function executeClaimedInvocation(input: {
       status === 403
     ) {
       const msg = `Reconnect ${invocation.connection_name} to continue`;
-      await markConnectionStatus(db, userId, invocation.connection_id, {
+      await markConnectionStatus(db, env, userId, invocation.connection_id, {
         status: "authorization_required",
         lastError: safeMessage,
         expectedGrantId: input.grantId,
@@ -519,6 +532,7 @@ async function executeClaimedInvocation(input: {
       }).catch(() => {});
       await failInvocation(
         db,
+        env,
         userId,
         invocation.invocation_id,
         "connection_authorization_required",
@@ -535,7 +549,7 @@ async function executeClaimedInvocation(input: {
       activeError instanceof McpClientError &&
       (activeError.code === "request_rejected" || activeError.code === "approval_unavailable")
     ) {
-      await failInvocation(db, userId, invocation.invocation_id, activeError.code, safeMessage, options.nowIso);
+      await failInvocation(db, env, userId, invocation.invocation_id, activeError.code, safeMessage, options.nowIso);
       throw new McpExecutionError(activeError.code, `${invocation.connection_name}: ${safeMessage}`, meta);
     }
 
@@ -543,6 +557,7 @@ async function executeClaimedInvocation(input: {
       const msg = `Outcome unknown for ${invocation.connection_name}: ${invocation.tool_name}. Check before retrying.`;
       await markInvocationUnknownOutcome(
         db,
+        env,
         userId,
         invocation.invocation_id,
         "write_outcome_unknown",
@@ -556,7 +571,7 @@ async function executeClaimedInvocation(input: {
     }
 
     const msg = `${invocation.connection_name} is unavailable: ${safeMessage}`;
-    await failInvocation(db, userId, invocation.invocation_id, "connection_unavailable", msg, options.nowIso);
+    await failInvocation(db, env, userId, invocation.invocation_id, "connection_unavailable", msg, options.nowIso);
     throw new McpExecutionError("connection_unavailable", msg, {
       ...meta,
       displaySummary: `${invocation.connection_name} unavailable`,
@@ -573,6 +588,7 @@ async function executeClaimedInvocation(input: {
  */
 export async function replayExistingMcpInvocation(
   db: D1Database,
+  env: Env,
   userId: string,
   clientCaptureId: string,
   stepKey: string,
@@ -581,7 +597,7 @@ export async function replayExistingMcpInvocation(
   if (options) {
     await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
   }
-  const existing = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
+  const existing = await getInvocationByStep(db, env, userId, clientCaptureId, stepKey);
   if (!existing) return null;
   if (existing.status === "completed" && existing.result_json) {
     return JSON.parse(existing.result_json) as DynamicMcpDispatchResult;
@@ -617,7 +633,7 @@ export async function dispatchDynamicMcpTool(input: {
 
   // 1. Check durable journal first so completed replays reuse results and pending
   //    Ask prompts are never auto-executed by a later Ask -> Allow change.
-  const existing = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
+  const existing = await getInvocationByStep(db, env, userId, clientCaptureId, stepKey);
   if (existing) {
     if (existing.status !== "pending_approval") {
       return throwForTerminalRow(existing);
@@ -625,14 +641,16 @@ export async function dispatchDynamicMcpTool(input: {
 
     const liveState = await getToolExecutionState(
       db,
+      env,
       userId,
       existing.connection_id,
-      existing.tool_name,
+      existing.tool_id,
     );
     const invalidReason = diagnoseBindingFailure(liveState, existing);
     if (invalidReason) {
       await cancelPendingInvocation(
         db,
+        env,
         userId,
         existing.invocation_id,
         invalidReason.code,
@@ -647,7 +665,9 @@ export async function dispatchDynamicMcpTool(input: {
         await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
       } catch (error) {
         if (error instanceof CaptureStoppedError) {
-          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+          await invalidatePendingApprovalsForCapture(db, env, userId, clientCaptureId, options.nowIso).catch(
+            logApprovalInvalidationError,
+          );
         }
         throw error;
       }
@@ -659,12 +679,15 @@ export async function dispatchDynamicMcpTool(input: {
         await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
       } catch (error) {
         if (error instanceof CaptureStoppedError) {
-          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+          await invalidatePendingApprovalsForCapture(db, env, userId, clientCaptureId, options.nowIso).catch(
+            logApprovalInvalidationError,
+          );
         }
         throw error;
       }
       const denied = await denyPendingInvocation(
         db,
+        env,
         userId,
         existing.invocation_id,
         existing.approval_id,
@@ -680,7 +703,7 @@ export async function dispatchDynamicMcpTool(input: {
           },
         );
       }
-      const latest = await getInvocationByStep(db, userId, clientCaptureId, stepKey);
+      const latest = await getInvocationByStep(db, env, userId, clientCaptureId, stepKey);
       if (latest) return throwForTerminalRow(latest);
       throw new McpExecutionError("approval_invalidated", "Pending approval is no longer available", metaFromRow(existing));
     }
@@ -689,7 +712,9 @@ export async function dispatchDynamicMcpTool(input: {
       await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
     } catch (error) {
       if (error instanceof CaptureStoppedError) {
-        await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+        await invalidatePendingApprovalsForCapture(db, env, userId, clientCaptureId, options.nowIso).catch(
+          logApprovalInvalidationError,
+        );
       }
       throw error;
     }
@@ -698,6 +723,7 @@ export async function dispatchDynamicMcpTool(input: {
     if (elicitation && !elicitation.challenge.allowOnce) {
       await cancelPendingInvocation(
         db,
+        env,
         userId,
         existing.invocation_id,
         "approval_unavailable",
@@ -711,7 +737,7 @@ export async function dispatchDynamicMcpTool(input: {
       );
     }
 
-    const claim = await claimApprovedInvocation(db, {
+    const claim = await claimApprovedInvocation(db, env, {
       userId,
       invocationId: existing.invocation_id,
       approvalId: decision.id,
@@ -724,14 +750,17 @@ export async function dispatchDynamicMcpTool(input: {
           options.leaseToken !== undefined &&
           !(await admitCaptureWork(db, userId, clientCaptureId, options.leaseToken))
         ) {
-          await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+          await invalidatePendingApprovalsForCapture(db, env, userId, clientCaptureId, options.nowIso).catch(
+            logApprovalInvalidationError,
+          );
           throw new CaptureStoppedError();
         }
         const refreshedLive = await getToolExecutionState(
           db,
+          env,
           userId,
           claim.existing.connection_id,
-          claim.existing.tool_name,
+          claim.existing.tool_id,
         );
         const failure = diagnoseBindingFailure(refreshedLive, claim.existing) ?? {
           code: "approval_invalidated" as const,
@@ -739,6 +768,7 @@ export async function dispatchDynamicMcpTool(input: {
         };
         await cancelPendingInvocation(
           db,
+          env,
           userId,
           claim.existing.invocation_id,
           failure.code,
@@ -762,6 +792,7 @@ export async function dispatchDynamicMcpTool(input: {
       if (error instanceof CaptureStoppedError) {
         await cancelClaimedUnsentInvocation(
           db,
+          env,
           userId,
           claim.invocation.invocation_id,
           "approval_invalidated",
@@ -780,17 +811,27 @@ export async function dispatchDynamicMcpTool(input: {
       claim.invocation.connection_name,
       claim.invocation.tool_name,
       options,
+      liveState?.endpointUrl,
     ).catch(async (error) => {
       const code = error instanceof McpExecutionError ? error.code : "connection_unavailable";
-      const msg = error instanceof Error ? error.message : "Failed to load credentials";
-      await failInvocation(db, userId, claim.invocation.invocation_id, code, msg, options.nowIso);
-      throw error;
+      const rawMsg = error instanceof Error ? error.message : "Failed to load credentials";
+      const msg = sanitizeSecretMessage(
+        rawMsg,
+        collectUrlSecrets(liveState?.endpointUrl),
+        "Failed to load credentials",
+      );
+      await failInvocation(db, env, userId, claim.invocation.invocation_id, code, msg, options.nowIso);
+      if (error instanceof McpExecutionError) {
+        throw new McpExecutionError(error.code, msg, error.meta);
+      }
+      throw new McpExecutionError(code, msg, metaFromRow(claim.invocation));
     });
 
     if (auth.kind === "authorization_required") {
       const msg = `Reconnect ${claim.invocation.connection_name}: ${auth.message}`;
       await failInvocation(
         db,
+        env,
         userId,
         claim.invocation.invocation_id,
         "connection_authorization_required",
@@ -809,6 +850,7 @@ export async function dispatchDynamicMcpTool(input: {
       const msg = `${claim.invocation.connection_name} authorization changed before execution`;
       await failInvocation(
         db,
+        env,
         userId,
         claim.invocation.invocation_id,
         "authorization_changed",
@@ -838,7 +880,7 @@ export async function dispatchDynamicMcpTool(input: {
   }
 
   // 2. Fresh step: recheck live connection, tool presence, permission, and material hash.
-  const liveState = await getToolExecutionState(db, userId, binding.connectionId, binding.toolName);
+  const liveState = await getToolExecutionState(db, env, userId, binding.connectionId, binding.toolId);
   const meta = {
     connectionId: binding.connectionId,
     connectionName: binding.connectionName,
@@ -885,7 +927,7 @@ export async function dispatchDynamicMcpTool(input: {
   // 4. Ask: persist exact pending invocation bound to current grant/revision/hash/args and prompt user.
   if (liveState.permission === "ask") {
     await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
-    const pendingRow = await createPendingApprovalInvocation(db, {
+    const pendingRow = await createPendingApprovalInvocation(db, env, {
       invocationId: crypto.randomUUID(),
       userId,
       clientCaptureId,
@@ -894,6 +936,7 @@ export async function dispatchDynamicMcpTool(input: {
       connectionName: liveState.connectionName,
       grantId: liveState.activeGrantId,
       catalogRevision: liveState.catalogRevision,
+      toolId: liveState.toolId,
       toolName: liveState.toolName,
       materialHash: liveState.materialHash,
       argumentsJson,
@@ -908,7 +951,9 @@ export async function dispatchDynamicMcpTool(input: {
       await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
     } catch (error) {
       if (error instanceof CaptureStoppedError) {
-        await invalidatePendingApprovalsForCapture(db, userId, clientCaptureId, options.nowIso).catch(() => {});
+        await invalidatePendingApprovalsForCapture(db, env, userId, clientCaptureId, options.nowIso).catch(
+          logApprovalInvalidationError,
+        );
       }
       throw error;
     }
@@ -925,6 +970,7 @@ export async function dispatchDynamicMcpTool(input: {
     liveState.connectionName,
     liveState.toolName,
     options,
+    liveState.endpointUrl,
   );
   if (auth.kind === "authorization_required") {
     throw new McpExecutionError(
@@ -936,7 +982,7 @@ export async function dispatchDynamicMcpTool(input: {
 
   await ensureDispatchAdmitted(db, userId, clientCaptureId, options);
   const grantId = auth.kind === "headers" ? auth.grantId : null;
-  const claim = await claimDirectInvocation(db, {
+  const claim = await claimDirectInvocation(db, env, {
     invocationId: crypto.randomUUID(),
     userId,
     clientCaptureId,
@@ -945,6 +991,7 @@ export async function dispatchDynamicMcpTool(input: {
     connectionName: liveState.connectionName,
     grantId,
     catalogRevision: liveState.catalogRevision,
+    toolId: liveState.toolId,
     toolName: liveState.toolName,
     materialHash: liveState.materialHash,
     argumentsJson,
@@ -969,7 +1016,7 @@ export async function dispatchDynamicMcpTool(input: {
     if (options.checkAdmission && !(await options.checkAdmission())) {
       throw new CaptureStoppedError();
     }
-    const refreshedLive = await getToolExecutionState(db, userId, binding.connectionId, binding.toolName);
+    const refreshedLive = await getToolExecutionState(db, env, userId, binding.connectionId, binding.toolId);
     const failure = diagnoseBindingFailure(refreshedLive, {
       connection_id: binding.connectionId,
       connection_name: binding.connectionName,

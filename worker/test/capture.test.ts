@@ -70,6 +70,7 @@ beforeEach(async () => {
     GEMINI_API_KEY: "key",
     GOOGLE_CLIENT_ID: "cid",
     GOOGLE_CLIENT_SECRET: "csecret",
+    INTEGRATION_ENCRYPTION_KEY: btoa(String.fromCharCode(...new Uint8Array(32).fill(11))),
   };
   vi.mocked(runCaptureAgent)
     .mockReset()
@@ -514,7 +515,7 @@ it("replays confirmed actions when a follow-up thread is deleted during executio
 it("keeps denied approval IDs recognizable in D1 after capture_state is deleted", async () => {
   const approvalCap = "550e8400-e29b-41d4-a716-446655440042";
   const invId = "550e8400-e29b-41d4-a716-446655440043";
-  await createPendingApprovalInvocation(db, {
+  await createPendingApprovalInvocation(db, env, {
     invocationId: invId,
     userId: "alice",
     clientCaptureId: approvalCap,
@@ -523,12 +524,13 @@ it("keeps denied approval IDs recognizable in D1 after capture_state is deleted"
     connectionName: "Remote",
     grantId: "grant-1",
     catalogRevision: 1,
+    toolId: "tol_write",
     toolName: "write",
     materialHash: "hash-1",
     argumentsJson: "{}",
     isReadOnly: false,
   });
-  expect(await denyPendingInvocation(db, "alice", invId, invId)).toBe(true);
+  expect(await denyPendingInvocation(db, env, "alice", invId, invId)).toBe(true);
   await db.prepare("DELETE FROM capture_state WHERE user_id = 'alice' AND client_capture_id = ?").bind(approvalCap).run();
   expect(await hasApprovalForCapture(db, "alice", approvalCap, invId)).toBe(true);
   expect(await hasApprovalForCapture(db, "bob", approvalCap, invId)).toBe(false);

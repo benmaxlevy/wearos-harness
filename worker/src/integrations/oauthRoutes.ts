@@ -139,7 +139,7 @@ export async function handleIntegrationOAuthCallback(c: Context<App>): Promise<R
   }
 
   const ownedConnection = result.connectionId
-    ? (await getConnection(auth.db, auth.session.user_id, result.connectionId)) ?? undefined
+    ? (await getConnection(auth.db, c.env, auth.session.user_id, result.connectionId)) ?? undefined
     : undefined;
   const httpStatus =
     result.code === "connection_not_found" || result.code === "profile_not_found"

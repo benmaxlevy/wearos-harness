@@ -1,6 +1,7 @@
 import { defaultToolPermission } from "../../src/integrations/helpers";
 import {
   createConnection,
+  listConnectionTools,
   saveConnectionCatalog,
   saveConnectionSecrets,
   setToolPermission,
@@ -50,7 +51,7 @@ export async function seedGoogleMcpConnection(input: {
 }> {
   const { db, env, userId, service } = input;
   const defaults = SERVICE_DEFAULTS[service];
-  let connection = await createConnection(db, userId, {
+  let connection = await createConnection(db, env, userId, {
     name: input.name ?? defaults.name,
     endpointUrl: `https://${service}mcp.googleapis.com/mcp/v1`,
     authMode: "oauth",
@@ -93,7 +94,7 @@ export async function seedGoogleMcpConnection(input: {
       },
     }));
     const allTools = [...baseTools, ...(input.extraTools ?? [])];
-    await saveConnectionCatalog(db, userId, connection.id, {
+    await saveConnectionCatalog(db, env, userId, connection.id, {
       tools: allTools,
       protocolVersion: "2026-07-28",
       fetchedAt: input.nowIso,
@@ -102,7 +103,12 @@ export async function seedGoogleMcpConnection(input: {
     for (const tool of allTools) {
       const perm = input.permissions?.[tool.name] ?? fallbackPermission;
       if (perm !== defaultToolPermission(tool.annotations)) {
-        await setToolPermission(db, userId, connection.id, tool.name, perm, input.nowIso);
+        const storedTool = (await listConnectionTools(db, env, userId, connection.id)).find(
+          (entry) => entry.toolName === tool.name,
+        );
+        if (storedTool) {
+          await setToolPermission(db, env, userId, connection.id, storedTool.toolId, perm, input.nowIso);
+        }
       }
     }
   }
