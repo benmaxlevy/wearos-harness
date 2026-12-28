@@ -1242,6 +1242,7 @@ export function renderToolPermissionsHtml(input: {
   connection: McpConnectionView;
   tools: McpToolView[];
   catalogDiagnostics?: ToolSchemaDiagnostic[];
+  acceptedToolNames?: ReadonlySet<string>;
   notice?: IntegrationNotice;
 }): string {
   const { connection, tools } = input;
@@ -1274,7 +1275,9 @@ export function renderToolPermissionsHtml(input: {
             const catalogDiag = catalogDiagnosticsByTool.get(tool.toolName);
             const diagnostic: IntegrationToolSchemaDiagnostic = catalogDiag
               ? { supported: false, reason: catalogDiag.message }
-              : inspectToolSchemaDiagnostic(tool.inputSchema);
+              : input.acceptedToolNames?.has(tool.toolName)
+                ? { supported: true }
+                : inspectToolSchemaDiagnostic(tool.inputSchema);
             const hintPills: string[] = [];
             if (hints.readOnly) hintPills.push('<span class="hint-pill hint-readonly">Read-only hint</span>');
             if (hints.destructive) hintPills.push('<span class="hint-pill hint-destructive">Destructive hint</span>');

@@ -605,8 +605,11 @@ it("streams audio capture end-to-end with early transcript before paused tool co
   const turn1Decls = ((geminiBodies[1]?.tools as Array<{ functionDeclarations?: Array<{ name: string; parameters?: { properties?: Record<string, unknown> }; parametersJsonSchema?: { properties?: Record<string, unknown> } }> }>) ?? [])
     .flatMap((t) => t.functionDeclarations ?? []);
   for (const decl of turn1Decls) {
-    expect(decl.parameters?.properties).not.toHaveProperty("transcript");
-    if (decl.parametersJsonSchema) {
+    expect(decl.parameters !== undefined && decl.parametersJsonSchema !== undefined).toBe(false);
+    if (decl.parameters?.properties) {
+      expect(decl.parameters.properties).not.toHaveProperty("transcript");
+    }
+    if (decl.parametersJsonSchema?.properties) {
       expect(decl.parametersJsonSchema.properties).not.toHaveProperty("transcript");
     }
   }

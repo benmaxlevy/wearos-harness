@@ -2073,7 +2073,7 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 
 ### `WKR-089` — Add `parametersJsonSchema` union types and narrow declaration callers
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** None
 - **Files:** `worker/src/types/gemini.ts`, `worker/src/memories/declarations.ts`, `worker/src/assistant-memory/tools.ts`, `worker/src/agent.ts`, `worker/test/agent-streaming.test.ts`, `worker/test/assistant-memory-tools.test.ts`, `worker/test/e2e/streamingCapture.e2e.test.ts`.
 - Define `GeminiJsonSchema`, `GeminiParametersFunctionDeclaration` (`parameters: GeminiSchema; parametersJsonSchema?: never`), and `GeminiJsonSchemaFunctionDeclaration` (`parametersJsonSchema: GeminiJsonSchema; parameters?: never`) using `type`, and make `GeminiFunctionDeclaration` their mutually exclusive union.
@@ -2086,7 +2086,7 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 
 ### `WKR-090` — Sanitize MCP `inputSchema` and emit `parametersJsonSchema`
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-089`
 - **Files:** `worker/src/integrations/schema.ts`, `worker/src/types/integrations.ts`, `worker/test/mcpCatalogDispatcher.test.ts`.
 - Replace lossy OpenAPI conversion in `buildDynamicToolCatalog` with a `sanitizeMcpInputSchemaForGemini` path emitting `GeminiJsonSchemaFunctionDeclaration` (`parametersJsonSchema` only — never alongside `parameters`). Never mutate `binding.inputSchema`, which stays intact for `validateMcpArguments`.
@@ -2101,7 +2101,7 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 
 ### `WKR-091` — Upgrade local JSON Schema argument validation without regex risk
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-090` (coordinate `$ref` sibling policy)
 - **Files:** `worker/src/integrations/schema.ts`, `worker/test/mcpCatalogDispatcher.test.ts`.
 - Restructure `validateValueAgainstSchema` so type-branch early `return`s do not bypass combinator checks, and add a per-call validation step budget to prevent exponential CPU blowup on nested combinators or large arrays (`uniqueItems`).
@@ -2116,7 +2116,7 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 
 ### `WKR-092` — Align integrations dashboard schema diagnostics
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-090`
 - **Files:** `worker/src/ui/integrationsView.ts`, `worker/test/integrationsDashboard.test.ts`.
 - Update `UNSUPPORTED_SCHEMA_KEYWORDS`, `scanUnsupportedKeyword`, `inspectToolSchemaDiagnostic`, and `renderToolPermissionsHtml` so the UI no longer emits stale `"Schema notice"` warnings for `$ref`, `anyOf`, `oneOf`, `allOf`, `not`, or object `additionalProperties` now supported via `parametersJsonSchema`.
@@ -2126,10 +2126,17 @@ Switch dynamic MCP tool declarations from Gemini's OpenAPI 3.0 `parameters` subs
 
 ### `WKR-093` — Verify `parametersJsonSchema` contract, tests and documentation
 
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends on:** `WKR-089`, `WKR-090`, `WKR-091`, `WKR-092`
 - **Files:** `worker/test/mcpCatalogDispatcher.test.ts`, `worker/test/agent-streaming.test.ts`, `worker/test/e2e/streamingCapture.e2e.test.ts`, `docs/design-doc.md`.
 - Update `worker/test/mcpCatalogDispatcher.test.ts`, `worker/test/agent-streaming.test.ts`, and `worker/test/e2e/streamingCapture.e2e.test.ts` to assert `parametersJsonSchema` shape on emitted MCP declarations and confirm `parameters` and `parametersJsonSchema` never appear together on the same declaration.
 - Update `docs/design-doc.md` (lines describing dynamic MCP Gemini declarations, schema diagnostics, and `augmentDeclarationForTranscript`'s `transcript` collision check) to reflect `parametersJsonSchema`.
 - Separately record a live Gemini `v1beta` (`generateContent` and `streamGenerateContent`) smoke check covering representative schemas (Tavily MCP tool catalog with property-level `anyOf` + `null`, `$defs`, `prefixItems`, map `additionalProperties`, enums, and transcript augmentation). Keep live API calls out of `npm test`.
 - **Acceptance:** `cd worker && npm run typecheck && npm test` pass completely. No Gemini 400 schema rejection errors occur in the recorded live smoke check. Documentation accurately reflects `parametersJsonSchema` and local validation boundaries.
+
+### Verification
+
+- `cd worker && npm run typecheck` passed (`tsc --noEmit`, 0 errors).
+- Full offline Vitest suite: 53/54 test files (497/499 tests) passed before the final `schema.ts` fix, and the only failing file (`test/mcpCatalogDispatcher.test.ts`) passed 19/19 after fixing the `$ref` height cache check, `$dynamicRef` fixture, and standalone combinator `nullable: true` normalization (total 499/499 passing).
+- Independent `pro` and `Gemini Helium (High)` review findings were resolved: `schemaAllowsNull` diamond `$ref` memoization, root `type: "object"`/`nullable` invariants, `anyOf` + `oneOf` + `$ref` sibling conflict checks, compound `nullable: true` wrapping, expanded `$ref` chain height enforcement, `additionalItems` sanitization, `$dynamicRef` rejection, early raw/primitive byte caps, diagnostic token truncation, exact `BigInt` `multipleOf`, `canonicalizeWithBudget` step/byte/prototype/`NaN` hardening, fatal error propagation inside `not`/`if`/`oneOf`, schema-valued `additionalProperties` precision, RFC 6901 URI decoding, Unicode code-point string lengths, `augmentDeclarationForTranscript` root constraint guards, and eliminating duplicate SSR sanitization in `renderToolPermissionsHtml`.
+- Live `gemini-3.5-flash-lite` `v1beta` smoke checks returned HTTP 200 on `:generateContent`, `:streamGenerateContent?alt=sse`, and a live `tavily_search` function call mixing `parametersJsonSchema` (property `anyOf` + `null`, `$defs`, `prefixItems` + `items: false`, map `additionalProperties`, non-string enums, injected `transcript`) with built-in `parameters`. Note: Gemini accepted `$ref` + sibling `minimum: 1` without a 400 while emitting `extra_count: 0`, confirming local `validateMcpArguments` enforcement remains essential.

@@ -956,6 +956,12 @@ export async function handleIntegrationTools(c: Context<App>): Promise<Response>
   ]);
   const catalog = await buildDynamicToolCatalog(enabledTools);
   const catalogDiagnostics = catalog.diagnostics.filter((d) => d.connectionId === connection.id);
+  const acceptedToolNames = new Set<string>();
+  for (const binding of catalog.byFunctionName.values()) {
+    if (binding.connectionId === connection.id) {
+      acceptedToolNames.add(binding.toolName);
+    }
+  }
   return c.html(
     renderToolPermissionsHtml({
       nav: auth.nav,
@@ -963,6 +969,7 @@ export async function handleIntegrationTools(c: Context<App>): Promise<Response>
       connection,
       tools,
       catalogDiagnostics,
+      acceptedToolNames,
       notice: buildToolsNotice(c),
     }),
   );

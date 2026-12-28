@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../src/index";
+import * as schemaModule from "../src/integrations/schema";
 import {
   createConnection,
   getConnection,
@@ -1549,7 +1550,11 @@ describe("WKR-024 browser integration dashboard and OAuth profile UI", () => {
       ).toBe(303);
     }
 
+    const sanitizeSpy = vi.spyOn(schemaModule, "sanitizeMcpInputSchemaForGemini");
     const toolsHtml = await (await req(`/setup/integrations/${conn.id}/tools`, {}, user.jar)).text();
+    // Accepted (advanced_enabled) and catalog-excluded (xss_ref_enabled) tools skip fallback sanitization;
+    // only the 3 denied tools call sanitizeMcpInputSchemaForGemini during SSR.
+    expect(sanitizeSpy).toHaveBeenCalledTimes(3);
     const cards = toolsHtml.split('<article class="card tool-card">').slice(1);
     const getCard = (toolName: string): string => {
       const found = cards.find((card) => card.includes(`<div class="tool-name">${toolName}</div>`));

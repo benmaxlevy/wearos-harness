@@ -79,7 +79,24 @@ export function augmentDeclarationForTranscript(
       schema.oneOf !== undefined ||
       schema.anyOf !== undefined ||
       schema.allOf !== undefined ||
-      schema.$ref !== undefined
+      schema.$ref !== undefined ||
+      schema.maxProperties !== undefined ||
+      schema.not !== undefined ||
+      schema.if !== undefined ||
+      schema.then !== undefined ||
+      schema.else !== undefined ||
+      schema.dependentRequired !== undefined ||
+      schema.dependentSchemas !== undefined ||
+      schema.dependencies !== undefined ||
+      schema.propertyNames !== undefined ||
+      schema.unevaluatedProperties !== undefined
+    ) {
+      return { declaration, augmented: false };
+    }
+    if (
+      schema.required !== undefined &&
+      (!Array.isArray(schema.required) ||
+        !schema.required.every((item) => typeof item === "string"))
     ) {
       return { declaration, augmented: false };
     }

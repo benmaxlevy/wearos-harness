@@ -389,7 +389,6 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
       $id: "https://example.com/tool.json",
       $anchor: "root",
       $dynamicAnchor: "dyn",
-      $dynamicRef: "#dyn",
       $vocabulary: { "https://json-schema.org/draft/2020-12/vocab/core": true },
       $comment: "internal note",
       type: "object",
@@ -492,7 +491,7 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
 
     const out = res.value;
     // Meta keywords stripped.
-    for (const meta of ["$schema", "$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$vocabulary", "$comment"]) {
+    for (const meta of ["$schema", "$id", "$anchor", "$dynamicAnchor", "$vocabulary", "$comment"]) {
       expect(Object.hasOwn(out, meta)).toBe(false);
     }
     // Root title/description sanitized and truncated.
@@ -1078,6 +1077,230 @@ describe("WKR-025 schema conversion, naming, validation, and redaction", () => {
     if (!hugeUniqueResult.ok) {
       expect(hugeUniqueResult.errors).toHaveLength(1);
       expect(hugeUniqueResult.errors[0]).toContain("schema validation complexity limit exceeded");
+    }
+  });
+
+  it("enforces sanitizer and validator review-fix invariants", () => {
+    // 1. Diamond $ref DAG inside schemaAllowsNull runs in linear time (no exponential blowup).
+    const diamondDefs: Record<string, unknown> = { d24: { type: "string" } };
+    for (let i = 23; i >= 0; i--) {
+      diamondDefs[`d${i}`] = {
+        anyOf: [{ $ref: `#/$defs/d${i + 1}` }, { $ref: `#/$defs/d${i + 1}` }],
+      };
+    }
+    const diamondResult = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      $defs: diamondDefs,
+      properties: { x: { $ref: "#/$defs/d0", nullable: true } },
+    });
+    // Height exceeds MAX_SCHEMA_DEPTH (8) cleanly and instantaneously.
+    expect(diamondResult.ok).toBe(false);
+    if (!diamondResult.ok) expect(diamondResult.failure.reason).toBe("max_depth_exceeded");
+
+    // Shallow diamond DAG (height <= 8) passes and keeps nullable handling fast.
+    const shallowDefs: Record<string, unknown> = {
+      d3: { type: "string", nullable: true },
+      d2: { anyOf: [{ $ref: "#/$defs/d3" }, { $ref: "#/$defs/d3" }] },
+      d1: { anyOf: [{ $ref: "#/$defs/d2" }, { $ref: "#/$defs/d2" }] },
+    };
+    const shallowDiamond = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      $defs: shallowDefs,
+      properties: { x: { $ref: "#/$defs/d1", nullable: true } },
+    });
+    expect(shallowDiamond.ok).toBe(true);
+    if (shallowDiamond.ok) {
+      // Because d3 has nullable: true, x does NOT get a redundant { type: "null" } wrapper.
+      const props = shallowDiamond.value.properties as Record<string, Record<string, unknown>>;
+      expect(props.x?.anyOf).toBeUndefined();
+      expect(props.x?.$ref).toBe("#/$defs/d1");
+    }
+
+    // 2. Root nullable rejected; implicit object root checked before sibling combinators; root type preserved.
+    expect(sanitizeMcpInputSchemaForGemini({ type: "object", nullable: true, properties: {} }).ok).toBe(false);
+    expect(
+      sanitizeMcpInputSchemaForGemini({
+        properties: { a: { type: "string" } },
+        anyOf: [{ type: "string" }],
+      }).ok,
+    ).toBe(false);
+    const rootWithAnyOf = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+      anyOf: [{ type: "object", required: ["a"] }, { type: "object", required: ["b"] }],
+    });
+    expect(rootWithAnyOf.ok).toBe(true);
+    if (rootWithAnyOf.ok) {
+      expect(rootWithAnyOf.value.type).toBe("object");
+    }
+
+    // 3. anyOf + conflicting oneOf caught even when anyOf matches parent type; $ref branch type conflict caught.
+    expect(
+      sanitizeMcpInputSchemaForGemini({
+        type: "object",
+        properties: {
+          x: {
+            type: "string",
+            anyOf: [{ type: "string", minLength: 2 }],
+            oneOf: [{ type: "integer" }],
+          },
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      sanitizeMcpInputSchemaForGemini({
+        type: "object",
+        $defs: { Int: { type: "integer" } },
+        properties: {
+          x: { type: "string", anyOf: [{ $ref: "#/$defs/Int" }] },
+        },
+      }).ok,
+    ).toBe(false);
+
+    // 4. Compound nullable: true wraps the constraint node in anyOf with { type: "null" }.
+    const compoundNullable = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: {
+        c: { const: "foo", nullable: true },
+        a: { allOf: [{ type: "string", minLength: 2 }], nullable: true },
+        tc: { type: "string", const: "bar", nullable: true },
+      },
+    });
+    expect(compoundNullable.ok).toBe(true);
+    if (compoundNullable.ok) {
+      const props = compoundNullable.value.properties as Record<string, Record<string, unknown>>;
+      expect(props.c).toEqual({ anyOf: [{ const: "foo" }, { type: "null" }] });
+      expect(props.a).toEqual({ anyOf: [{ allOf: [{ type: "string", minLength: 2 }] }, { type: "null" }] });
+      expect(props.tc).toEqual({ anyOf: [{ type: "string", const: "bar" }, { type: "null" }] });
+    }
+
+    // 5. additionalItems subschema is sanitized; $dynamicRef is rejected.
+    const badAdditionalItems = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: {
+        t: {
+          type: "array",
+          items: [{ type: "string" }],
+          additionalItems: { $ref: "https://evil.example/schema" },
+        },
+      },
+    });
+    expect(badAdditionalItems.ok).toBe(false);
+    if (!badAdditionalItems.ok) expect(badAdditionalItems.failure.reason).toBe("external_ref_unsupported");
+
+    const dynRef = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { x: { $dynamicRef: "#node" } },
+    });
+    expect(dynRef.ok).toBe(false);
+    if (!dynRef.ok) expect(dynRef.failure.reason).toBe("external_ref_unsupported");
+
+    // 6. Diagnostic messages strip control chars and truncate long untrusted tokens.
+    const longRef = `https://evil.example/${"a".repeat(300)}\n\u0000bad`;
+    const badRefRes = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { x: { $ref: longRef } },
+    });
+    expect(badRefRes.ok).toBe(false);
+    if (!badRefRes.ok) {
+      expect(badRefRes.failure.message.length).toBeLessThan(180);
+      expect(badRefRes.failure.message).not.toMatch(/[\u0000-\u001f]/);
+    }
+
+    // 7. Validator: exact multipleOf (overflow, Infinity, precision).
+    const multSchema = {
+      type: "object",
+      properties: {
+        big: { type: "number", multipleOf: 0.01 },
+        inf: { type: "number", multipleOf: Infinity },
+        small: { type: "number", multipleOf: 1 },
+        dec: { type: "number", multipleOf: 0.00001 },
+      },
+    };
+    expect(validateMcpArguments(multSchema, { big: 1e308 }).ok).toBe(false);
+    expect(validateMcpArguments(multSchema, { inf: 5 }).ok).toBe(false);
+    expect(validateMcpArguments(multSchema, { small: 5e-10 }).ok).toBe(false);
+    expect(validateMcpArguments(multSchema, { small: 1.0000000005 }).ok).toBe(false);
+    expect(validateMcpArguments(multSchema, { dec: 1000000.1 }).ok).toBe(true);
+
+    // 8. Validator: canonicalizeWithBudget preserves prototype keys, rejects nested NaN/undefined/bigint.
+    expect(
+      validateMcpArguments(
+        { type: "object", properties: { v: { const: {} } } },
+        { v: { constructor: "evil" } },
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateMcpArguments(
+        { type: "object", properties: { v: { const: { a: null } } } },
+        { v: { a: Number.NaN } },
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateMcpArguments(
+        { type: "object", properties: { v: { type: "array", uniqueItems: true } } },
+        { v: [null, Number.NaN] },
+      ).ok,
+    ).toBe(false);
+
+    // 9. Validator: fatal $ref errors inside not/if/oneOf never invert results.
+    expect(
+      validateMcpArguments(
+        { type: "object", properties: { x: { not: { $ref: "https://evil.example/x" } } } },
+        { x: "hello" },
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateMcpArguments(
+        {
+          type: "object",
+          properties: {
+            x: {
+              if: { $ref: "#/$defs/missing" },
+              then: false,
+              else: true,
+            },
+          },
+        },
+        { x: "hello" },
+      ).ok,
+    ).toBe(false);
+
+    // 10. Validator: schema-valued additionalProperties is still enforced with non-pattern combinators.
+    const typedExtraSchema = {
+      type: "object",
+      properties: { a: { type: "string" } },
+      allOf: [{ required: ["a"] }],
+      additionalProperties: { type: "number" },
+    };
+    expect(validateMcpArguments(typedExtraSchema, { a: "ok", extra: 42 }).ok).toBe(true);
+    expect(validateMcpArguments(typedExtraSchema, { a: "ok", extra: "bad" }).ok).toBe(false);
+
+    // 11. Validator: RFC 6901 URI fragment decoding and Unicode code-point string length.
+    const encodedRefSchema = {
+      type: "object",
+      $defs: { "my def": { type: "string", minLength: 1, maxLength: 1 } },
+      properties: { x: { $ref: "#/$defs/my%20def" } },
+    };
+    expect(validateMcpArguments(encodedRefSchema, { x: "😀" }).ok).toBe(true);
+    expect(validateMcpArguments(encodedRefSchema, { x: "😀a" }).ok).toBe(false);
+
+    // 12. Oversized primitive array fails fast with schema_too_large.
+    const hugeEnum = sanitizeMcpInputSchemaForGemini({
+      type: "object",
+      properties: { x: { enum: Array.from({ length: 600 }, (_, i) => `v${i}`) } },
+    });
+    expect(hugeEnum.ok).toBe(false);
+    if (!hugeEnum.ok) expect(hugeEnum.failure.reason).toBe("schema_too_large");
+
+    // 13. Huge string array in uniqueItems trips byte budget before allocating tens of MB.
+    const hugeStrUnique = validateMcpArguments(
+      { type: "object", properties: { arr: { type: "array", uniqueItems: true } } },
+      { arr: Array.from({ length: 200 }, (_, i) => `${i}:${"a".repeat(1_000)}`) },
+    );
+    expect(hugeStrUnique.ok).toBe(false);
+    if (!hugeStrUnique.ok) {
+      expect(hugeStrUnique.errors[0]).toContain("schema validation complexity limit exceeded");
     }
   });
 

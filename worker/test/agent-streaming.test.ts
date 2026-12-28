@@ -322,8 +322,12 @@ describe("runCaptureAgent streaming events", () => {
     const turn1Decls = getDeclaredTools(routed.geminiBodies[1]!);
     const loadDecl1 = getParameters(turn1Decls.find((d) => d.name === "load_tools")!);
     expect(loadDecl1.properties?.transcript).toBeUndefined();
-    const mcpDecl1 = getParameters(turn1Decls.find((d) => d.name === createFn)!);
-    expect(mcpDecl1.properties?.transcript).toBeUndefined();
+    const mcpDecl1 = turn1Decls.find((d) => d.name === createFn)!;
+    expect(mcpDecl1.parameters).toBeUndefined();
+    expect(mcpDecl1.parametersJsonSchema).toBeDefined();
+    expect(
+      (mcpDecl1.parametersJsonSchema?.properties as Record<string, unknown> | undefined)?.transcript,
+    ).toBeUndefined();
     expect(getSystemText(routed.geminiBodies[1]!)).not.toContain("When calling a function that includes a transcript parameter");
 
     // Shared declarations were never mutated.
@@ -1035,7 +1039,7 @@ describe("augmentDeclarationForTranscript", () => {
     expect(preReqRes.declaration.parametersJsonSchema?.required).toEqual(["q", "transcript"]);
   });
 
-  it("skips parametersJsonSchema declarations with non-object type, root combinators, $ref, invalid properties, or transcript collision", () => {
+  it("skips parametersJsonSchema declarations with non-object type, root combinators, $ref, constraining keywords, invalid properties/required, or transcript collision", () => {
     const cases: Array<{ label: string; schema: Record<string, unknown> }> = [
       { label: "uppercase OBJECT", schema: { type: "OBJECT", properties: {} } },
       { label: "array type", schema: { type: "array", items: { type: "string" } } },
@@ -1043,6 +1047,18 @@ describe("augmentDeclarationForTranscript", () => {
       { label: "root anyOf", schema: { type: "object", anyOf: [{ required: ["a"] }] } },
       { label: "root allOf", schema: { type: "object", allOf: [{ required: ["a"] }] } },
       { label: "root $ref", schema: { type: "object", $ref: "#/$defs/Input" } },
+      { label: "root maxProperties", schema: { type: "object", maxProperties: 1, properties: { a: { type: "string" } } } },
+      { label: "root not", schema: { type: "object", not: { required: ["transcript"] } } },
+      { label: "root if", schema: { type: "object", if: { required: ["a"] } } },
+      { label: "root then", schema: { type: "object", then: { required: ["b"] } } },
+      { label: "root else", schema: { type: "object", else: { required: ["c"] } } },
+      { label: "root dependentRequired", schema: { type: "object", dependentRequired: { a: ["b"] } } },
+      { label: "root dependentSchemas", schema: { type: "object", dependentSchemas: { a: { required: ["b"] } } } },
+      { label: "root dependencies", schema: { type: "object", dependencies: { a: ["b"] } } },
+      { label: "root propertyNames", schema: { type: "object", propertyNames: { maxLength: 5 } } },
+      { label: "root unevaluatedProperties", schema: { type: "object", unevaluatedProperties: false } },
+      { label: "non-array required", schema: { type: "object", required: "a" } },
+      { label: "non-string required element", schema: { type: "object", required: ["a", 42] } },
       { label: "non-object properties (array)", schema: { type: "object", properties: [] } },
       { label: "non-object properties (null)", schema: { type: "object", properties: null } },
       {

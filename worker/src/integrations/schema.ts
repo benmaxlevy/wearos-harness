@@ -30,9 +30,14 @@ const MAX_PREVIEW_ARRAY_ITEMS = 10;
 const MAX_PREVIEW_STRING_CHARS = 120;
 
 const MAX_VALIDATION_STEPS = 2_000;
+const MAX_VALIDATION_BYTES = 128_000;
 const MAX_VALIDATION_ERRORS = 10;
+const MAX_RUNTIME_DEPTH = 32;
+const MAX_RAW_SCHEMA_CHARS = 131_072;
+const MAX_SCHEMA_PRIMITIVES = 512;
+const MAX_SCHEMA_NULL_CHECK_STEPS = 256;
 
-const ADDITIONAL_PROPS_DEFER_KEYWORDS = [
+const ADDITIONAL_PROPS_FALSE_DEFER_KEYWORDS = [
   "patternProperties",
   "unevaluatedProperties",
   "allOf",
@@ -45,6 +50,11 @@ const ADDITIONAL_PROPS_DEFER_KEYWORDS = [
   "dependencies",
 ] as const;
 
+const ADDITIONAL_PROPS_SCHEMA_DEFER_KEYWORDS = [
+  "patternProperties",
+  "unevaluatedProperties",
+] as const;
+
 const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const STRIPPED_META_KEYWORDS = new Set([
@@ -52,7 +62,6 @@ const STRIPPED_META_KEYWORDS = new Set([
   "$id",
   "$anchor",
   "$dynamicAnchor",
-  "$dynamicRef",
   "$vocabulary",
   "$comment",
 ]);
@@ -77,6 +86,7 @@ const SUBSCHEMA_MAP_KEYWORDS = new Set([
 
 const SUBSCHEMA_VALUE_KEYWORDS = new Set([
   "items",
+  "additionalItems",
   "additionalProperties",
   "propertyNames",
   "contains",
@@ -181,6 +191,10 @@ function unescapeJsonPointer(token: string): string {
   return token.replace(/~1/g, "/").replace(/~0/g, "~");
 }
 
+function safeDiagToken(value: unknown): string {
+  return sanitizeInlineText(String(value), 120);
+}
+
 function resolveLocalRef(
   rootSchema: Record<string, unknown>,
   ref: string,
@@ -191,15 +205,29 @@ function resolveLocalRef(
       ok: false,
       failure: {
         reason: "external_ref_unsupported",
-        message: `External or unsupported $ref "${ref}" is not supported`,
+        message: `External or unsupported $ref "${safeDiagToken(ref)}" is not supported`,
         path,
       },
     };
   }
-  const segments = ref
-    .slice(2)
-    .split("/")
-    .map(unescapeJsonPointer);
+  const rawSegments = ref.slice(2).split("/");
+  const segments: string[] = [];
+  for (const rawSeg of rawSegments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return {
+        ok: false,
+        failure: {
+          reason: "unresolved_ref",
+          message: `Unresolved local $ref "${safeDiagToken(ref)}"`,
+          path,
+        },
+      };
+    }
+    segments.push(unescapeJsonPointer(decoded));
+  }
   if (segments.length < 2 || (segments[0] !== "$defs" && segments[0] !== "definitions")) {
     return {
       ok: false,
@@ -215,7 +243,7 @@ function resolveLocalRef(
       ok: false,
       failure: {
         reason: "external_ref_unsupported",
-        message: `Unsupported $ref "${ref}"`,
+        message: `Unsupported $ref "${safeDiagToken(ref)}"`,
         path,
       },
     };
@@ -227,7 +255,7 @@ function resolveLocalRef(
         ok: false,
         failure: {
           reason: "unresolved_ref",
-          message: `Unresolved local $ref "${ref}"`,
+          message: `Unresolved local $ref "${safeDiagToken(ref)}"`,
           path,
         },
       };
@@ -239,7 +267,7 @@ function resolveLocalRef(
       ok: false,
       failure: {
         reason: "invalid_schema_node",
-        message: `Resolved $ref "${ref}" must be an object or boolean schema`,
+        message: `Resolved $ref "${safeDiagToken(ref)}" must be an object or boolean schema`,
         path,
       },
     };
@@ -250,7 +278,10 @@ function resolveLocalRef(
 type SanitizeState = {
   rootSchema: Record<string, unknown>;
   nodeCount: number;
-  verifiedRefs: Set<string>;
+  primitiveCount: number;
+  approxBytes: number;
+  refHeights: Map<string, number>;
+  nullCheckMemo: Map<string, boolean>;
 };
 
 function consumeNode(state: SanitizeState, path: string): SchemaFailure | undefined {
@@ -265,13 +296,44 @@ function consumeNode(state: SanitizeState, path: string): SchemaFailure | undefi
   return undefined;
 }
 
+function consumePrimitive(
+  state: SanitizeState,
+  path: string,
+  approxByteDelta = 8,
+): SchemaFailure | undefined {
+  state.primitiveCount++;
+  state.approxBytes += approxByteDelta;
+  if (state.primitiveCount > MAX_SCHEMA_PRIMITIVES) {
+    return {
+      reason: "schema_too_large",
+      message: `Schema primitive count exceeds maximum (${MAX_SCHEMA_PRIMITIVES})`,
+      path,
+    };
+  }
+  if (state.approxBytes > MAX_RAW_SCHEMA_CHARS) {
+    return {
+      reason: "schema_too_large",
+      message: `Schema size exceeds maximum (${MAX_SCHEMA_BYTES} bytes)`,
+      path,
+    };
+  }
+  return undefined;
+}
+
 function cloneJsonValueSafe(
   value: unknown,
   path: string,
   depth: number,
   state: SanitizeState,
 ): SchemaResult<unknown> {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
+  if (value === null || typeof value === "boolean") {
+    const primErr = consumePrimitive(state, path, 5);
+    if (primErr) return { ok: false, failure: primErr };
+    return { ok: true, value };
+  }
+  if (typeof value === "string") {
+    const primErr = consumePrimitive(state, path, value.length + 2);
+    if (primErr) return { ok: false, failure: primErr };
     return { ok: true, value };
   }
   if (typeof value === "number") {
@@ -285,6 +347,8 @@ function cloneJsonValueSafe(
         },
       };
     }
+    const primErr = consumePrimitive(state, path, 8);
+    if (primErr) return { ok: false, failure: primErr };
     return { ok: true, value };
   }
   if (depth > MAX_SCHEMA_DEPTH + 4) {
@@ -336,11 +400,13 @@ function checkRefNodeAcyclic(
   node: unknown,
   path: string,
   visiting: Set<string>,
-): SchemaResult<void> {
-  if (!isPlainObject(node)) return { ok: true, value: undefined };
+): SchemaResult<number> {
+  if (!isPlainObject(node)) return { ok: true, value: 0 };
+  let maxHeight = 0;
   if (typeof node.$ref === "string") {
     const refRes = checkRefAcyclic(state, node.$ref, path, visiting);
     if (!refRes.ok) return refRes;
+    if (refRes.value > maxHeight) maxHeight = refRes.value;
   }
   for (const key of Object.keys(node)) {
     if (PROTO_POLLUTION_KEYS.has(key)) continue;
@@ -350,24 +416,29 @@ function checkRefNodeAcyclic(
         if (PROTO_POLLUTION_KEYS.has(mapKey)) continue;
         const childRes = checkRefNodeAcyclic(state, val[mapKey], `${path}.${key}.${mapKey}`, visiting);
         if (!childRes.ok) return childRes;
+        if (childRes.value > maxHeight) maxHeight = childRes.value;
       }
     } else if (key === "items") {
       if (Array.isArray(val)) {
         for (let i = 0; i < val.length; i++) {
           const childRes = checkRefNodeAcyclic(state, val[i], `${path}.items[${i}]`, visiting);
           if (!childRes.ok) return childRes;
+          if (childRes.value > maxHeight) maxHeight = childRes.value;
         }
       } else {
         const childRes = checkRefNodeAcyclic(state, val, `${path}.items`, visiting);
         if (!childRes.ok) return childRes;
+        if (childRes.value > maxHeight) maxHeight = childRes.value;
       }
     } else if (SUBSCHEMA_VALUE_KEYWORDS.has(key)) {
       const childRes = checkRefNodeAcyclic(state, val, `${path}.${key}`, visiting);
       if (!childRes.ok) return childRes;
+      if (childRes.value > maxHeight) maxHeight = childRes.value;
     } else if (SUBSCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(val)) {
       for (let i = 0; i < val.length; i++) {
         const childRes = checkRefNodeAcyclic(state, val[i], `${path}.${key}[${i}]`, visiting);
         if (!childRes.ok) return childRes;
+        if (childRes.value > maxHeight) maxHeight = childRes.value;
       }
     } else if (key === "dependencies" && isPlainObject(val)) {
       for (const depKey of Object.keys(val)) {
@@ -375,11 +446,12 @@ function checkRefNodeAcyclic(
         if (isPlainObject(val[depKey])) {
           const childRes = checkRefNodeAcyclic(state, val[depKey], `${path}.dependencies.${depKey}`, visiting);
           if (!childRes.ok) return childRes;
+          if (childRes.value > maxHeight) maxHeight = childRes.value;
         }
       }
     }
   }
-  return { ok: true, value: undefined };
+  return { ok: true, value: maxHeight };
 }
 
 function checkRefAcyclic(
@@ -387,31 +459,55 @@ function checkRefAcyclic(
   ref: string,
   path: string,
   visiting: Set<string>,
-): SchemaResult<void> {
+): SchemaResult<number> {
   if (visiting.has(ref)) {
     return {
       ok: false,
       failure: {
         reason: "circular_ref",
-        message: `Circular $ref "${ref}" is not supported`,
+        message: `Circular $ref "${safeDiagToken(ref)}" is not supported`,
         path,
       },
     };
   }
-  if (state.verifiedRefs.has(ref)) {
-    return { ok: true, value: undefined };
+  const cachedHeight = state.refHeights.get(ref);
+  if (cachedHeight !== undefined) {
+    if (cachedHeight > MAX_SCHEMA_DEPTH) {
+      return {
+        ok: false,
+        failure: {
+          reason: "max_depth_exceeded",
+          message: `Expanded $ref chain depth exceeds maximum (${MAX_SCHEMA_DEPTH})`,
+          path,
+        },
+      };
+    }
+    return { ok: true, value: cachedHeight };
   }
   const resolved = resolveLocalRef(state.rootSchema, ref, path);
   if (!resolved.ok) return resolved;
   visiting.add(ref);
+  let bodyHeight = 0;
   try {
     const bodyRes = checkRefNodeAcyclic(state, resolved.value, path, visiting);
     if (!bodyRes.ok) return bodyRes;
+    bodyHeight = bodyRes.value;
   } finally {
     visiting.delete(ref);
   }
-  state.verifiedRefs.add(ref);
-  return { ok: true, value: undefined };
+  const totalHeight = bodyHeight + 1;
+  if (totalHeight > MAX_SCHEMA_DEPTH) {
+    return {
+      ok: false,
+      failure: {
+        reason: "max_depth_exceeded",
+        message: `Expanded $ref chain depth exceeds maximum (${MAX_SCHEMA_DEPTH})`,
+        path,
+      },
+    };
+  }
+  state.refHeights.set(ref, totalHeight);
+  return { ok: true, value: totalHeight };
 }
 
 function verifyRootRefResolvesToObject(
@@ -426,7 +522,7 @@ function verifyRootRefResolvesToObject(
         ok: false,
         failure: {
           reason: "circular_ref",
-          message: `Circular $ref "${currentRef}" is not supported`,
+          message: `Circular $ref "${safeDiagToken(currentRef)}" is not supported`,
           path: "$",
         },
       };
@@ -440,7 +536,7 @@ function verifyRootRefResolvesToObject(
         ok: false,
         failure: {
           reason: "unsupported_root_schema",
-          message: `Root $ref "${initialRef}" must resolve to type "object"`,
+          message: `Root $ref "${safeDiagToken(initialRef)}" must resolve to type "object"`,
           path: "$",
         },
       };
@@ -451,7 +547,7 @@ function verifyRootRefResolvesToObject(
           ok: false,
           failure: {
             reason: "unsupported_root_schema",
-            message: `Root $ref "${initialRef}" must resolve to type "object"`,
+            message: `Root $ref "${safeDiagToken(initialRef)}" must resolve to type "object"`,
             path: "$",
           },
         };
@@ -469,7 +565,7 @@ function verifyRootRefResolvesToObject(
       ok: false,
       failure: {
         reason: "unsupported_root_schema",
-        message: `Root $ref "${initialRef}" must resolve to type "object"`,
+        message: `Root $ref "${safeDiagToken(initialRef)}" must resolve to type "object"`,
         path: "$",
       },
     };
@@ -481,35 +577,65 @@ function schemaAllowsNull(
   rootSchema: Record<string, unknown>,
   node: unknown,
   seenRefs: Set<string>,
+  memo: Map<string, boolean>,
+  budget: { steps: number },
 ): boolean {
+  if (++budget.steps > MAX_SCHEMA_NULL_CHECK_STEPS) return false;
   if (node === true) return true;
   if (node === false || !isPlainObject(node)) return false;
+  if (node.nullable === true) return true;
   if (node.type === "null") return true;
   if (Array.isArray(node.type) && node.type.includes("null")) return true;
   if (node.const === null) return true;
   if (Array.isArray(node.enum) && node.enum.includes(null)) return true;
-  if (Array.isArray(node.anyOf) && node.anyOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs))) {
+  if (
+    Array.isArray(node.anyOf) &&
+    node.anyOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs, memo, budget))
+  ) {
     return true;
   }
-  if (Array.isArray(node.oneOf) && node.oneOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs))) {
+  if (
+    Array.isArray(node.oneOf) &&
+    node.oneOf.some((b) => schemaAllowsNull(rootSchema, b, seenRefs, memo, budget))
+  ) {
     return true;
   }
   if (typeof node.$ref === "string" && !seenRefs.has(node.$ref)) {
+    const cached = memo.get(node.$ref);
+    if (cached !== undefined) return cached;
     const resolved = resolveLocalRef(rootSchema, node.$ref, "$");
     if (resolved.ok) {
       seenRefs.add(node.$ref);
-      const allows = schemaAllowsNull(rootSchema, resolved.value, seenRefs);
+      const allows = schemaAllowsNull(rootSchema, resolved.value, seenRefs, memo, budget);
       seenRefs.delete(node.$ref);
+      if (budget.steps <= MAX_SCHEMA_NULL_CHECK_STEPS) {
+        memo.set(node.$ref, allows);
+      }
       return allows;
     }
   }
   return false;
 }
 
-function getExplicitTypeSet(node: Record<string, unknown>): Set<string> | undefined {
+function resolveExplicitTypeSet(
+  rootSchema: Record<string, unknown>,
+  node: Record<string, unknown>,
+  seenRefs: Set<string>,
+  budget: { steps: number },
+): Set<string> | undefined {
+  if (++budget.steps > MAX_SCHEMA_NULL_CHECK_STEPS) return undefined;
   if (typeof node.type === "string") return new Set([node.type]);
   if (Array.isArray(node.type) && node.type.every((t) => typeof t === "string")) {
     return new Set(node.type);
+  }
+  if (typeof node.$ref === "string" && !seenRefs.has(node.$ref)) {
+    const resolved = resolveLocalRef(rootSchema, node.$ref, "$");
+    if (resolved.ok && isPlainObject(resolved.value)) {
+      seenRefs.add(node.$ref);
+      const resolvedTypes = resolveExplicitTypeSet(rootSchema, resolved.value, seenRefs, budget);
+      seenRefs.delete(node.$ref);
+      return resolvedTypes;
+    }
   }
   return undefined;
 }
@@ -523,48 +649,74 @@ function jsonTypesOverlap(parentTypes: Set<string>, branchTypes: Set<string>): b
   return false;
 }
 
-function normalizeSiblingTypeWithCombinator(
+function checkSiblingTypeWithCombinator(
+  rootSchema: Record<string, unknown>,
   out: Record<string, unknown>,
+  originalType: unknown,
+  parentTypes: Set<string>,
   keyword: "anyOf" | "oneOf",
   path: string,
-): SchemaFailure | undefined {
+): { failure?: SchemaFailure; redundant: boolean } {
   const branches = out[keyword];
-  if (!Array.isArray(branches) || branches.length === 0) return undefined;
-  const parentTypes = getExplicitTypeSet(out);
-  if (!parentTypes) return undefined;
+  if (!Array.isArray(branches) || branches.length === 0) {
+    return { redundant: false };
+  }
 
   let allBranchesTyped = true;
   const branchTypeUnion = new Set<string>();
+  const budget = { steps: 0 };
   for (const branch of branches) {
     if (!isPlainObject(branch)) {
       allBranchesTyped = false;
       continue;
     }
-    const branchTypes = getExplicitTypeSet(branch);
+    const branchTypes = resolveExplicitTypeSet(rootSchema, branch, new Set(), budget);
     if (!branchTypes) {
       allBranchesTyped = false;
       continue;
     }
     if (!jsonTypesOverlap(parentTypes, branchTypes)) {
       return {
-        reason: "invalid_schema_node",
-        message: `Sibling type ${JSON.stringify(out.type)} conflicts with ${keyword} branch type ${JSON.stringify(branch.type)}`,
-        path,
+        redundant: false,
+        failure: {
+          reason: "invalid_schema_node",
+          message: `Sibling type ${safeDiagToken(JSON.stringify(originalType))} conflicts with ${keyword} branch type ${safeDiagToken(JSON.stringify(branch.type ?? branch.$ref))}`,
+          path,
+        },
       };
     }
     for (const t of branchTypes) branchTypeUnion.add(t);
   }
 
-  // Drop redundant sibling `type` when it exactly matches the union of all branch types
-  // so Gemini does not reject redundant `type` + `anyOf`/`oneOf` combinations.
-  if (
+  const redundant =
     allBranchesTyped &&
     parentTypes.size === branchTypeUnion.size &&
-    Array.from(parentTypes).every((t) => branchTypeUnion.has(t))
-  ) {
-    delete out.type;
+    Array.from(parentTypes).every((t) => branchTypeUnion.has(t));
+  return { redundant };
+}
+
+function isStandaloneCombinatorNode(out: Record<string, unknown>, keyword: "anyOf" | "oneOf"): boolean {
+  for (const k of Object.keys(out)) {
+    if (k === keyword || WRAPPER_ANNOTATION_KEYS.has(k)) continue;
+    return false;
   }
-  return undefined;
+  return Array.isArray(out[keyword]);
+}
+
+function addNullToType(out: Record<string, unknown>): void {
+  if (typeof out.type === "string") {
+    out.type = out.type === "null" ? "null" : [out.type, "null"];
+  } else if (Array.isArray(out.type) && !out.type.includes("null")) {
+    out.type = [...out.type, "null"];
+  }
+}
+
+function isSimpleNullableNode(out: Record<string, unknown>): boolean {
+  for (const k of Object.keys(out)) {
+    if (k === "type" || k === "enum" || WRAPPER_ANNOTATION_KEYS.has(k)) continue;
+    return false;
+  }
+  return true;
 }
 
 function sanitizeSchemaNode(
@@ -600,8 +752,20 @@ function sanitizeSchemaNode(
   const nodeErr = consumeNode(state, path);
   if (nodeErr) return { ok: false, failure: nodeErr };
 
+  if (rawNode.$dynamicRef !== undefined) {
+    return {
+      ok: false,
+      failure: {
+        reason: "external_ref_unsupported",
+        message: "$dynamicRef is not supported",
+        path,
+      },
+    };
+  }
+
   const out: Record<string, unknown> = {};
   const wasNullable = rawNode.nullable === true;
+  const isRoot = depth === 0;
 
   // Validate $ref first (2020-12 validation siblings are intentionally allowed and co-evaluated in WKR-091).
   if (rawNode.$ref !== undefined) {
@@ -627,6 +791,8 @@ function sanitizeSchemaNode(
 
     if (key === "description" || key === "title") {
       if (typeof val === "string") {
+        const primErr = consumePrimitive(state, `${path}.${key}`, val.length + 2);
+        if (primErr) return { ok: false, failure: primErr };
         out[key] = sanitizeInlineText(val, MAX_DESCRIPTION_CHARS);
       } else {
         return {
@@ -642,7 +808,7 @@ function sanitizeSchemaNode(
         if (!VALID_JSON_SCHEMA_TYPES.has(val)) {
           return {
             ok: false,
-            failure: { reason: "invalid_schema_node", message: `Invalid JSON Schema type "${val}"`, path },
+            failure: { reason: "invalid_schema_node", message: `Invalid JSON Schema type "${safeDiagToken(val)}"`, path },
           };
         }
         out.type = val;
@@ -670,6 +836,10 @@ function sanitizeSchemaNode(
           failure: { reason: "invalid_schema_node", message: "Object required list must be an array of strings", path: `${path}.required` },
         };
       }
+      for (const item of val) {
+        const primErr = consumePrimitive(state, `${path}.required`, item.length + 2);
+        if (primErr) return { ok: false, failure: primErr };
+      }
       out.required = Array.from(new Set(val));
       continue;
     }
@@ -688,8 +858,12 @@ function sanitizeSchemaNode(
         if (!Array.isArray(depList) || !depList.every((item) => typeof item === "string")) {
           return {
             ok: false,
-            failure: { reason: "invalid_schema_node", message: `dependentRequired.${depKey} must be a string array`, path: `${path}.dependentRequired.${depKey}` },
+            failure: { reason: "invalid_schema_node", message: `dependentRequired.${safeDiagToken(depKey)} must be a string array`, path: `${path}.dependentRequired.${depKey}` },
           };
+        }
+        for (const item of depList) {
+          const primErr = consumePrimitive(state, `${path}.dependentRequired.${depKey}`, item.length + 2);
+          if (primErr) return { ok: false, failure: primErr };
         }
         depOut[depKey] = Array.from(new Set(depList));
       }
@@ -712,8 +886,12 @@ function sanitizeSchemaNode(
           if (!depVal.every((item) => typeof item === "string")) {
             return {
               ok: false,
-              failure: { reason: "invalid_schema_node", message: `dependencies.${depKey} must be a string array or schema`, path: `${path}.dependencies.${depKey}` },
+              failure: { reason: "invalid_schema_node", message: `dependencies.${safeDiagToken(depKey)} must be a string array or schema`, path: `${path}.dependencies.${depKey}` },
             };
+          }
+          for (const item of depVal) {
+            const primErr = consumePrimitive(state, `${path}.dependencies.${depKey}`, item.length + 2);
+            if (primErr) return { ok: false, failure: primErr };
           }
           depOut[depKey] = Array.from(new Set(depVal));
         } else {
@@ -753,8 +931,8 @@ function sanitizeSchemaNode(
         const childPointer = isDefs
           ? `${pointerPrefix ?? "#"}/${key}/${escapeJsonPointer(mapKey)}`
           : undefined;
-        // For unreferenced $defs/definitions entries, verify internal acyclicity directly.
-        if (isDefs && childPointer && !state.verifiedRefs.has(childPointer)) {
+        // For unreferenced $defs/definitions entries, verify internal acyclicity and ref height directly.
+        if (isDefs && childPointer && !state.refHeights.has(childPointer)) {
           const defCheck = checkRefNodeAcyclic(
             state,
             val[mapKey],
@@ -762,7 +940,18 @@ function sanitizeSchemaNode(
             new Set([childPointer]),
           );
           if (!defCheck.ok) return defCheck;
-          state.verifiedRefs.add(childPointer);
+          const totalDefHeight = defCheck.value + 1;
+          if (totalDefHeight > MAX_SCHEMA_DEPTH) {
+            return {
+              ok: false,
+              failure: {
+                reason: "max_depth_exceeded",
+                message: `Expanded $ref chain depth exceeds maximum (${MAX_SCHEMA_DEPTH})`,
+                path: `${path}.${key}.${mapKey}`,
+              },
+            };
+          }
+          state.refHeights.set(childPointer, totalDefHeight);
         }
         const sanitized = sanitizeSchemaNode(
           state,
@@ -824,60 +1013,106 @@ function sanitizeSchemaNode(
     out[key] = cloned.value;
   }
 
+  // Treat implicit object roots (`properties` without `type` or `$ref`) as `type: "object"`
+  // BEFORE sibling combinator checks so conflicting root combinators are caught accurately.
+  if (isRoot && out.type === undefined && isPlainObject(out.properties) && typeof out.$ref !== "string") {
+    out.type = "object";
+  }
+
   // Normalize OpenAPI 3.0 `nullable: true` into standard JSON Schema 2020-12.
   if (wasNullable) {
-    if (typeof out.type === "string") {
-      out.type = out.type === "null" ? "null" : [out.type, "null"];
+    if (isSimpleNullableNode(out)) {
+      if (typeof out.type === "string" || Array.isArray(out.type)) {
+        addNullToType(out);
+        if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+          out.enum = [...out.enum, null];
+        }
+      } else if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+        out.enum = [...out.enum, null];
+      }
+    } else if (isStandaloneCombinatorNode(out, "anyOf")) {
+      const branches = out.anyOf as unknown[];
+      if (!branches.some((b) => schemaAllowsNull(state.rootSchema, b, new Set(), state.nullCheckMemo, { steps: 0 }))) {
+        out.anyOf = [...branches, { type: "null" }];
+      }
+    } else if (isStandaloneCombinatorNode(out, "oneOf")) {
+      const branches = out.oneOf as unknown[];
+      if (!branches.some((b) => schemaAllowsNull(state.rootSchema, b, new Set(), state.nullCheckMemo, { steps: 0 }))) {
+        out.oneOf = [...branches, { type: "null" }];
+      }
+    } else if (
+      out.type !== undefined &&
+      out.const === undefined &&
+      out.$ref === undefined &&
+      out.allOf === undefined &&
+      out.not === undefined &&
+      out.if === undefined &&
+      (Array.isArray(out.anyOf) || Array.isArray(out.oneOf))
+    ) {
+      // `type` + `anyOf`/`oneOf` + `nullable: true` (e.g. FastMCP / Pydantic schemas):
+      // include "null" in `type` and ensure the combinator accepts null before redundant-type stripping.
+      addNullToType(out);
       if (Array.isArray(out.enum) && !out.enum.includes(null)) {
         out.enum = [...out.enum, null];
       }
-    } else if (Array.isArray(out.type)) {
-      if (!out.type.includes("null")) {
-        out.type = [...out.type, "null"];
-      }
-      if (Array.isArray(out.enum) && !out.enum.includes(null)) {
-        out.enum = [...out.enum, null];
-      }
-    } else if (Array.isArray(out.anyOf)) {
-      if (!out.anyOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set()))) {
+      if (
+        Array.isArray(out.anyOf) &&
+        !out.anyOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set(), state.nullCheckMemo, { steps: 0 }))
+      ) {
         out.anyOf = [...out.anyOf, { type: "null" }];
       }
-    } else if (Array.isArray(out.oneOf)) {
-      if (!out.oneOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set()))) {
+      if (
+        Array.isArray(out.oneOf) &&
+        !out.oneOf.some((b) => schemaAllowsNull(state.rootSchema, b, new Set(), state.nullCheckMemo, { steps: 0 }))
+      ) {
         out.oneOf = [...out.oneOf, { type: "null" }];
       }
-    } else if (typeof out.$ref === "string") {
-      if (!schemaAllowsNull(state.rootSchema, out, new Set())) {
-        const annotations: Record<string, unknown> = {};
-        const refBranch: Record<string, unknown> = {};
-        for (const k of Object.keys(out)) {
-          if (WRAPPER_ANNOTATION_KEYS.has(k)) {
-            annotations[k] = out[k];
-          } else {
-            refBranch[k] = out[k];
-          }
+    } else if (
+      !schemaAllowsNull(state.rootSchema, out, new Set(), state.nullCheckMemo, { steps: 0 })
+    ) {
+      // Any compound node (`type` + `anyOf`, `type` + `$ref`, `const`, `allOf`, `not`,
+      // `properties`, `enum` + `anyOf`, etc.) is wrapped so `null` is faithfully accepted
+      // across every sibling constraint instead of silently dropped or partially applied.
+      const annotations: Record<string, unknown> = {};
+      const constraintBranch: Record<string, unknown> = {};
+      for (const k of Object.keys(out)) {
+        if (WRAPPER_ANNOTATION_KEYS.has(k)) {
+          annotations[k] = out[k];
+        } else {
+          constraintBranch[k] = out[k];
         }
-        return {
-          ok: true,
-          value: {
-            ...annotations,
-            anyOf: [refBranch, { type: "null" }],
-          },
-        };
       }
-    } else if (Array.isArray(out.enum) && !out.enum.includes(null)) {
-      out.enum = [...out.enum, null];
+      return {
+        ok: true,
+        value: {
+          ...annotations,
+          anyOf: [constraintBranch, { type: "null" }],
+        },
+      };
     }
   }
 
-  // Check conflicting / redundant sibling `type` alongside `anyOf` or `oneOf`.
-  if (out.anyOf !== undefined && out.type !== undefined) {
-    const err = normalizeSiblingTypeWithCombinator(out, "anyOf", path);
-    if (err) return { ok: false, failure: err };
-  }
-  if (out.oneOf !== undefined && out.type !== undefined) {
-    const err = normalizeSiblingTypeWithCombinator(out, "oneOf", path);
-    if (err) return { ok: false, failure: err };
+  // Check BOTH `anyOf` and `oneOf` against original `type` before removing any redundant `type`.
+  if (out.type !== undefined) {
+    const parentTypes = resolveExplicitTypeSet(state.rootSchema, out, new Set(), { steps: 0 });
+    if (parentTypes) {
+      let redundantAnyOf = false;
+      let redundantOneOf = false;
+      if (out.anyOf !== undefined) {
+        const res = checkSiblingTypeWithCombinator(state.rootSchema, out, out.type, parentTypes, "anyOf", path);
+        if (res.failure) return { ok: false, failure: res.failure };
+        redundantAnyOf = res.redundant;
+      }
+      if (out.oneOf !== undefined) {
+        const res = checkSiblingTypeWithCombinator(state.rootSchema, out, out.type, parentTypes, "oneOf", path);
+        if (res.failure) return { ok: false, failure: res.failure };
+        redundantOneOf = res.redundant;
+      }
+      // Never delete root `type: "object"` (Gemini requires an object-typed root schema).
+      if (!isRoot && (redundantAnyOf || redundantOneOf)) {
+        delete out.type;
+      }
+    }
   }
 
   return { ok: true, value: out };
@@ -890,7 +1125,7 @@ function sanitizeSchemaNode(
  * stripping, text truncation, and OpenAPI `nullable: true` normalization.
  *
  * Policy: JSON Schema 2020-12 `$ref` validation siblings (e.g. `description`,
- * `minimum` alongside `$ref`) are ALLOWED here and must be co-evaluated in
+ * `minimum` alongside `$ref`) are ALLOWED here and co-evaluated in
  * `validateMcpArguments` (`WKR-091`).
  */
 export function sanitizeMcpInputSchemaForGemini(
@@ -907,9 +1142,54 @@ export function sanitizeMcpInputSchemaForGemini(
     };
   }
 
+  let rawSerialized: string | undefined;
+  try {
+    rawSerialized = JSON.stringify(inputSchema);
+  } catch {
+    return {
+      ok: false,
+      failure: {
+        reason: "invalid_schema_node",
+        message: "Tool inputSchema could not be serialized as JSON",
+        path: "$",
+      },
+    };
+  }
+  if (rawSerialized === undefined) {
+    return {
+      ok: false,
+      failure: {
+        reason: "invalid_schema_node",
+        message: "Tool inputSchema could not be serialized as JSON",
+        path: "$",
+      },
+    };
+  }
+  if (rawSerialized.length > MAX_RAW_SCHEMA_CHARS) {
+    return {
+      ok: false,
+      failure: {
+        reason: "schema_too_large",
+        message: `Schema input size exceeds maximum (${MAX_SCHEMA_BYTES} bytes)`,
+        path: "$",
+      },
+    };
+  }
+
   const rootKeys = Object.keys(inputSchema);
   if (rootKeys.length === 0) {
     return { ok: true, value: { type: "object", properties: {} } };
+  }
+
+  if (inputSchema.nullable === true) {
+    return {
+      ok: false,
+      failure: {
+        reason: "unsupported_root_schema",
+        message: 'Tool inputSchema root cannot be nullable',
+        path: "$",
+      },
+    };
   }
 
   if (inputSchema.type !== undefined && inputSchema.type !== "object") {
@@ -945,7 +1225,10 @@ export function sanitizeMcpInputSchemaForGemini(
   const state: SanitizeState = {
     rootSchema: inputSchema,
     nodeCount: 0,
-    verifiedRefs: new Set(),
+    primitiveCount: 0,
+    approxBytes: 0,
+    refHeights: new Map(),
+    nullCheckMemo: new Map(),
   };
 
   const sanitized = sanitizeSchemaNode(state, inputSchema, "$", 0, "#");
@@ -962,8 +1245,15 @@ export function sanitizeMcpInputSchemaForGemini(
   }
 
   const result = sanitized.value;
-  if (result.type === undefined && hasRootProperties && !hasRootRef) {
-    result.type = "object";
+  if (result.type === undefined && !hasRootRef) {
+    return {
+      ok: false,
+      failure: {
+        reason: "unsupported_root_schema",
+        message: 'Tool inputSchema root must have type "object"',
+        path: "$",
+      },
+    };
   }
 
   let serialized: string | undefined;
@@ -1103,16 +1393,21 @@ export async function buildDynamicToolCatalog(
 type ValidationBudget = {
   steps: number;
   maxSteps: number;
+  bytes: number;
+  maxBytes: number;
   limitExceeded: boolean;
   limitPath: string;
+  fatalError?: string;
 };
+
+const CANONICAL_INVALID = Symbol("canonical_invalid");
 
 function consumeValidationStep(
   budget: ValidationBudget,
   path: string,
   amount = 1,
 ): boolean {
-  if (budget.limitExceeded) return false;
+  if (budget.limitExceeded || budget.fatalError !== undefined) return false;
   budget.steps += amount;
   if (budget.steps > budget.maxSteps) {
     budget.limitExceeded = true;
@@ -1122,34 +1417,145 @@ function consumeValidationStep(
   return true;
 }
 
+function consumeValidationBytes(
+  budget: ValidationBudget,
+  path: string,
+  bytes: number,
+): boolean {
+  if (budget.limitExceeded || budget.fatalError !== undefined) return false;
+  budget.bytes += bytes;
+  if (budget.bytes > budget.maxBytes) {
+    budget.limitExceeded = true;
+    budget.limitPath = path;
+    return false;
+  }
+  return true;
+}
+
+function setFatalValidationError(budget: ValidationBudget, message: string): void {
+  if (budget.fatalError === undefined) {
+    budget.fatalError = message;
+  }
+}
+
+function countCodePoints(value: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+function parseDecimalToBigInt(value: number): { digits: bigint; scale: number } | undefined {
+  if (!Number.isFinite(value)) return undefined;
+  const raw = value.toString();
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (!match) return undefined;
+  const sign = match[1] === "-" ? "-" : "";
+  const intPart = match[2] ?? "0";
+  const fracPart = match[3] ?? "";
+  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
+  const digitsStr = `${sign}${intPart}${fracPart}`;
+  const scale = exp - fracPart.length;
+  return { digits: BigInt(digitsStr), scale };
+}
+
+function isExactMultipleOf(value: number, multipleOf: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(multipleOf) || multipleOf <= 0) return false;
+  if (value === 0) return true;
+  const quotient = value / multipleOf;
+  if (!Number.isFinite(quotient)) return false;
+  const v = parseDecimalToBigInt(value);
+  const m = parseDecimalToBigInt(multipleOf);
+  if (!v || !m || m.digits === 0n) return false;
+  const minScale = Math.min(v.scale, m.scale);
+  const diffV = v.scale - minScale;
+  const diffM = m.scale - minScale;
+  // Avoid huge BigInt allocations for extreme scientific exponents (fall back to integer quotient check).
+  if (diffV > 400 || diffM > 400) {
+    return Number.isInteger(quotient);
+  }
+  const scaledV = v.digits * 10n ** BigInt(diffV);
+  const scaledM = m.digits * 10n ** BigInt(diffM);
+  return scaledV % scaledM === 0n;
+}
+
 function canonicalizeWithBudget(
   value: unknown,
   budget: ValidationBudget,
   path: string,
   depth = 0,
 ): unknown {
-  if (!consumeValidationStep(budget, path)) return undefined;
-  if (depth > MAX_SCHEMA_DEPTH + 4) {
+  if (!consumeValidationStep(budget, path)) return CANONICAL_INVALID;
+  if (depth > MAX_RUNTIME_DEPTH) {
     budget.limitExceeded = true;
     budget.limitPath = path;
-    return undefined;
+    return CANONICAL_INVALID;
+  }
+  if (value === null || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    if (!consumeValidationBytes(budget, path, value.length)) return CANONICAL_INVALID;
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return CANONICAL_INVALID;
+    return value;
+  }
+  if (typeof value === "undefined" || typeof value === "bigint") {
+    return CANONICAL_INVALID;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeWithBudget(item, budget, path, depth + 1));
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = canonicalizeWithBudget(value[i], budget, path, depth + 1);
+      if (item === CANONICAL_INVALID) return CANONICAL_INVALID;
+      out.push(item);
+    }
+    return out;
   }
   if (isPlainObject(value)) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      if (PROTO_POLLUTION_KEYS.has(key)) continue;
+    const keys: string[] = [];
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (!consumeValidationStep(budget, path)) return CANONICAL_INVALID;
+      keys.push(key);
+    }
+    if (keys.length > 0 && !consumeValidationStep(budget, path, keys.length)) {
+      return CANONICAL_INVALID;
+    }
+    keys.sort();
+    // Use null-prototype object so __proto__ / constructor / prototype keys are preserved safely without mutating Object.prototype.
+    const sorted = Object.create(null) as Record<string, unknown>;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
       const entry = value[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalizeWithBudget(entry, budget, path, depth + 1);
-      }
-      if (budget.limitExceeded) return undefined;
+      if (entry === undefined) continue;
+      const canonEntry = canonicalizeWithBudget(entry, budget, path, depth + 1);
+      if (canonEntry === CANONICAL_INVALID) return CANONICAL_INVALID;
+      sorted[key] = canonEntry;
     }
     return sorted;
   }
-  return value;
+  return CANONICAL_INVALID;
+}
+
+function stringifyCanonical(
+  value: unknown,
+  budget: ValidationBudget,
+  path: string,
+): string | undefined {
+  const canonical = canonicalizeWithBudget(value, budget, path);
+  if (budget.limitExceeded || budget.fatalError !== undefined || canonical === CANONICAL_INVALID) {
+    return undefined;
+  }
+  return JSON.stringify(canonical);
 }
 
 function deepJsonEqual(
@@ -1158,11 +1564,15 @@ function deepJsonEqual(
   budget: ValidationBudget,
   path: string,
 ): boolean {
-  const canonA = canonicalizeWithBudget(a, budget, path);
-  if (budget.limitExceeded) return false;
-  const canonB = canonicalizeWithBudget(b, budget, path);
-  if (budget.limitExceeded) return false;
-  return JSON.stringify(canonA) === JSON.stringify(canonB);
+  const strA = stringifyCanonical(a, budget, path);
+  if (strA === undefined) return false;
+  const strB = stringifyCanonical(b, budget, path);
+  if (strB === undefined) return false;
+  return strA === strB;
+}
+
+function hasValidationAbort(budget: ValidationBudget): boolean {
+  return budget.limitExceeded || budget.fatalError !== undefined;
 }
 
 function matchesJsonType(value: unknown, expectedType: string): boolean {
@@ -1198,8 +1608,8 @@ function validateValueAgainstSchema(
 ): void {
   if (!consumeValidationStep(budget, path)) return;
 
-  if (depth > MAX_SCHEMA_DEPTH + 2) {
-    errors.push(`${path}: nesting depth exceeded`);
+  if (depth > MAX_RUNTIME_DEPTH) {
+    setFatalValidationError(budget, `${path}: nesting depth exceeded`);
     return;
   }
 
@@ -1227,30 +1637,30 @@ function validateValueAgainstSchema(
   if (typeof schema.$ref === "string") {
     const ref = schema.$ref;
     if (activeRefs.has(ref)) {
-      errors.push(`${path}: circular $ref "${ref}"`);
-    } else {
-      const resolved = resolveLocalRef(rootSchema, ref, path);
-      if (!resolved.ok) {
-        errors.push(`${path}: ${resolved.failure.message}`);
-      } else {
-        activeRefs.add(ref);
-        try {
-          validateValueAgainstSchema(
-            rootSchema,
-            resolved.value,
-            value,
-            path,
-            depth + 1,
-            activeRefs,
-            budget,
-            errors,
-          );
-        } finally {
-          activeRefs.delete(ref);
-        }
-      }
+      setFatalValidationError(budget, `${path}: circular $ref "${safeDiagToken(ref)}"`);
+      return;
     }
-    if (budget.limitExceeded) return;
+    const resolved = resolveLocalRef(rootSchema, ref, path);
+    if (!resolved.ok) {
+      setFatalValidationError(budget, `${path}: ${resolved.failure.message}`);
+      return;
+    }
+    activeRefs.add(ref);
+    try {
+      validateValueAgainstSchema(
+        rootSchema,
+        resolved.value,
+        value,
+        path,
+        depth + 1,
+        activeRefs,
+        budget,
+        errors,
+      );
+    } finally {
+      activeRefs.delete(ref);
+    }
+    if (hasValidationAbort(budget)) return;
   }
 
   const nodeTypeAllowsNull = Array.isArray(schema.type) && schema.type.includes("null");
@@ -1268,7 +1678,7 @@ function validateValueAgainstSchema(
 
   if (schema.const !== undefined) {
     const equal = deepJsonEqual(value, schema.const, budget, path);
-    if (budget.limitExceeded) return;
+    if (hasValidationAbort(budget)) return;
     if (!equal) {
       errors.push(`${path}: must equal constant value`);
     }
@@ -1278,13 +1688,17 @@ function validateValueAgainstSchema(
   // when a node declares `type: [..., "null"]`, `null` satisfies its `enum` even if `null`
   // is not duplicated inside the `enum` array.
   if (Array.isArray(schema.enum) && !(value === null && nodeTypeAllowsNull)) {
+    const valueStr = stringifyCanonical(value, budget, path);
+    if (hasValidationAbort(budget)) return;
     let matchedEnum = false;
-    for (const entry of schema.enum) {
-      const equal = deepJsonEqual(value, entry, budget, path);
-      if (budget.limitExceeded) return;
-      if (equal) {
-        matchedEnum = true;
-        break;
+    if (valueStr !== undefined) {
+      for (const entry of schema.enum) {
+        const entryStr = stringifyCanonical(entry, budget, path);
+        if (hasValidationAbort(budget)) return;
+        if (entryStr !== undefined && valueStr === entryStr) {
+          matchedEnum = true;
+          break;
+        }
       }
     }
     if (!matchedEnum) {
@@ -1295,11 +1709,14 @@ function validateValueAgainstSchema(
   // Type-scoped assertions (no early returns so combinators always evaluate).
   // `pattern` and `format` are intentionally delegated to the remote MCP server (no dynamic RegExp).
   if (typeof value === "string") {
-    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
-      errors.push(`${path}: string length must be >= ${schema.minLength}`);
-    }
-    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
-      errors.push(`${path}: string length must be <= ${schema.maxLength}`);
+    if (typeof schema.minLength === "number" || typeof schema.maxLength === "number") {
+      const length = countCodePoints(value);
+      if (typeof schema.minLength === "number" && length < schema.minLength) {
+        errors.push(`${path}: string length must be >= ${schema.minLength}`);
+      }
+      if (typeof schema.maxLength === "number" && length > schema.maxLength) {
+        errors.push(`${path}: string length must be <= ${schema.maxLength}`);
+      }
     }
   } else if (typeof value === "number") {
     if (!Number.isFinite(value)) {
@@ -1330,8 +1747,7 @@ function validateValueAgainstSchema(
         errors.push(`${path}: must be < ${schema.maximum}`);
       }
       if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
-        const quotient = value / schema.multipleOf;
-        if (Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+        if (!isExactMultipleOf(value, schema.multipleOf)) {
           errors.push(`${path}: must be a multiple of ${schema.multipleOf}`);
         }
       }
@@ -1346,9 +1762,12 @@ function validateValueAgainstSchema(
     if (schema.uniqueItems === true) {
       const seen = new Set<string>();
       for (const item of value) {
-        const canonical = canonicalizeWithBudget(item, budget, path);
-        if (budget.limitExceeded) return;
-        const key = JSON.stringify(canonical);
+        const key = stringifyCanonical(item, budget, path);
+        if (hasValidationAbort(budget)) return;
+        if (key === undefined) {
+          errors.push(`${path}: array item must be a valid finite JSON value`);
+          break;
+        }
         if (seen.has(key)) {
           errors.push(`${path}: array items must be unique`);
           break;
@@ -1369,7 +1788,7 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
       for (let i = schema.prefixItems.length; i < value.length; i++) {
         if (!consumeValidationStep(budget, `${path}[${i}]`)) return;
@@ -1386,7 +1805,7 @@ function validateValueAgainstSchema(
             budget,
             errors,
           );
-          if (budget.limitExceeded) return;
+          if (hasValidationAbort(budget)) return;
         }
       }
     } else if (Array.isArray(schema.items)) {
@@ -1402,7 +1821,7 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
       for (let i = schema.items.length; i < value.length; i++) {
         if (!consumeValidationStep(budget, `${path}[${i}]`)) return;
@@ -1419,7 +1838,7 @@ function validateValueAgainstSchema(
             budget,
             errors,
           );
-          if (budget.limitExceeded) return;
+          if (hasValidationAbort(budget)) return;
         }
       }
     } else if (schema.items === false) {
@@ -1438,7 +1857,7 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
     }
     if (schema.contains !== undefined) {
@@ -1457,7 +1876,7 @@ function validateValueAgainstSchema(
           budget,
           itemErrors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
         if (itemErrors.length === 0) matchCount++;
       }
       if (matchCount < minContains) {
@@ -1469,15 +1888,23 @@ function validateValueAgainstSchema(
     }
   } else if (isPlainObject(value)) {
     const properties = isPlainObject(schema.properties) ? schema.properties : {};
-    const keys = Object.keys(value);
-    if (typeof schema.minProperties === "number" && keys.length < schema.minProperties) {
-      errors.push(`${path}: must have at least ${schema.minProperties} properties`);
-    }
-    if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) {
-      errors.push(`${path}: must have at most ${schema.maxProperties} properties`);
+    if (typeof schema.minProperties === "number" || typeof schema.maxProperties === "number") {
+      let propCount = 0;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        if (!consumeValidationStep(budget, path)) return;
+        propCount++;
+      }
+      if (typeof schema.minProperties === "number" && propCount < schema.minProperties) {
+        errors.push(`${path}: must have at least ${schema.minProperties} properties`);
+      }
+      if (typeof schema.maxProperties === "number" && propCount > schema.maxProperties) {
+        errors.push(`${path}: must have at most ${schema.maxProperties} properties`);
+      }
     }
     if (Array.isArray(schema.required)) {
       for (const requiredKey of schema.required) {
+        if (!consumeValidationStep(budget, path)) return;
         if (
           typeof requiredKey === "string" &&
           (!Object.hasOwn(value, requiredKey) || value[requiredKey] === undefined)
@@ -1494,6 +1921,7 @@ function validateValueAgainstSchema(
         const requiredList = schema.dependentRequired[triggerKey];
         if (!Array.isArray(requiredList)) continue;
         for (const reqKey of requiredList) {
+          if (!consumeValidationStep(budget, path)) return;
           if (
             typeof reqKey === "string" &&
             (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined)
@@ -1518,7 +1946,7 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
     }
     if (isPlainObject(schema.dependencies)) {
@@ -1529,6 +1957,7 @@ function validateValueAgainstSchema(
         const dep = schema.dependencies[triggerKey];
         if (Array.isArray(dep)) {
           for (const reqKey of dep) {
+            if (!consumeValidationStep(budget, path)) return;
             if (
               typeof reqKey === "string" &&
               (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined)
@@ -1547,13 +1976,14 @@ function validateValueAgainstSchema(
             budget,
             errors,
           );
-          if (budget.limitExceeded) return;
+          if (hasValidationAbort(budget)) return;
         }
       }
     }
     if (schema.propertyNames !== undefined) {
-      for (const [key, entry] of Object.entries(value)) {
-        if (entry === undefined) continue;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        if (value[key] === undefined) continue;
         validateValueAgainstSchema(
           rootSchema,
           schema.propertyNames,
@@ -1564,17 +1994,23 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
     }
-    // Skip strict additionalProperties enforcement when keywords that can declare or allow
-    // properties outside `properties` (regex, annotation-dependent, combinator, conditional,
-    // or dependent schemas) are present on this node to prevent false-positive local rejections.
-    const deferAdditionalProperties = ADDITIONAL_PROPS_DEFER_KEYWORDS.some(
+    // Defer `additionalProperties: false` when keywords that can declare or allow
+    // properties outside `properties` are present on this node. For schema-valued
+    // `additionalProperties: { ... }`, defer only when `patternProperties` or
+    // `unevaluatedProperties` could legitimately claim the key.
+    const deferAdditionalFalse = ADDITIONAL_PROPS_FALSE_DEFER_KEYWORDS.some(
       (kw) => Object.hasOwn(schema, kw) && schema[kw] !== undefined,
     );
-    for (const [key, entry] of Object.entries(value)) {
+    const deferAdditionalSchema = ADDITIONAL_PROPS_SCHEMA_DEFER_KEYWORDS.some(
+      (kw) => Object.hasOwn(schema, kw) && schema[kw] !== undefined,
+    );
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
       if (!consumeValidationStep(budget, `${path}.${key}`)) return;
+      const entry = value[key];
       if (entry === undefined) continue;
       if (Object.hasOwn(properties, key)) {
         validateValueAgainstSchema(
@@ -1587,23 +2023,23 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
-      } else if (!deferAdditionalProperties) {
-        if (schema.additionalProperties === false) {
+        if (hasValidationAbort(budget)) return;
+      } else if (schema.additionalProperties === false) {
+        if (!deferAdditionalFalse) {
           errors.push(`${path}.${key}: additional property not allowed`);
-        } else if (isPlainObject(schema.additionalProperties)) {
-          validateValueAgainstSchema(
-            rootSchema,
-            schema.additionalProperties,
-            entry,
-            `${path}.${key}`,
-            depth + 1,
-            activeRefs,
-            budget,
-            errors,
-          );
-          if (budget.limitExceeded) return;
         }
+      } else if (isPlainObject(schema.additionalProperties) && !deferAdditionalSchema) {
+        validateValueAgainstSchema(
+          rootSchema,
+          schema.additionalProperties,
+          entry,
+          `${path}.${key}`,
+          depth + 1,
+          activeRefs,
+          budget,
+          errors,
+        );
+        if (hasValidationAbort(budget)) return;
       }
     }
   }
@@ -1621,7 +2057,7 @@ function validateValueAgainstSchema(
         budget,
         errors,
       );
-      if (budget.limitExceeded) return;
+      if (hasValidationAbort(budget)) return;
     }
   }
 
@@ -1639,7 +2075,7 @@ function validateValueAgainstSchema(
         budget,
         branchErrors,
       );
-      if (budget.limitExceeded) return;
+      if (hasValidationAbort(budget)) return;
       if (branchErrors.length === 0) {
         matched = true;
         break;
@@ -1664,7 +2100,7 @@ function validateValueAgainstSchema(
         budget,
         branchErrors,
       );
-      if (budget.limitExceeded) return;
+      if (hasValidationAbort(budget)) return;
       if (branchErrors.length === 0) {
         matchCount++;
         if (matchCount > 1) break;
@@ -1691,7 +2127,7 @@ function validateValueAgainstSchema(
       budget,
       branchErrors,
     );
-    if (budget.limitExceeded) return;
+    if (hasValidationAbort(budget)) return;
     if (branchErrors.length === 0) {
       errors.push(`${path}: value must not match schema in not`);
     }
@@ -1709,7 +2145,7 @@ function validateValueAgainstSchema(
       budget,
       ifErrors,
     );
-    if (budget.limitExceeded) return;
+    if (hasValidationAbort(budget)) return;
     if (ifErrors.length === 0) {
       if (schema.then !== undefined) {
         validateValueAgainstSchema(
@@ -1722,7 +2158,7 @@ function validateValueAgainstSchema(
           budget,
           errors,
         );
-        if (budget.limitExceeded) return;
+        if (hasValidationAbort(budget)) return;
       }
     } else if (schema.else !== undefined) {
       validateValueAgainstSchema(
@@ -1735,7 +2171,7 @@ function validateValueAgainstSchema(
         budget,
         errors,
       );
-      if (budget.limitExceeded) return;
+      if (hasValidationAbort(budget)) return;
     }
   }
 }
@@ -1752,12 +2188,17 @@ export function validateMcpArguments(
   const budget: ValidationBudget = {
     steps: 0,
     maxSteps: MAX_VALIDATION_STEPS,
+    bytes: 0,
+    maxBytes: MAX_VALIDATION_BYTES,
     limitExceeded: false,
     limitPath: "$",
   };
   const rootSchema =
     Object.keys(inputSchema).length === 0 ? { type: "object", properties: {} } : inputSchema;
   validateValueAgainstSchema(rootSchema, rootSchema, args, "$", 0, new Set(), budget, errors);
+  if (budget.fatalError !== undefined) {
+    return { ok: false, errors: [budget.fatalError] };
+  }
   if (budget.limitExceeded) {
     return {
       ok: false,
