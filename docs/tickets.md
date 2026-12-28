@@ -2193,3 +2193,68 @@ The count is an estimate bounded to `1..50`. The Worker requires a successful re
 - Wear OS emulator (`Wear_OS_Large_Round`, API 37.2, SwiftShader, `-PincludeX86_64=true`). Run `AnswerReadingScreenTest` via `adb install` and `am instrument` with `adb shell wm size 480x480` at 320 dpi. The parent commit `c451fc7` reproduced all five earlier failures at the default 454×454 and passed **11/11** at 480×480. The updated suite passed **16/16** at 480×480. Use `adb shell wm size reset` after testing.
 - The two-digit badge test also passed independently at 384×384. Screenshots at both sizes showed the memory and source counts clear of the Back button and round bezel at 1.4× font scale. The finished header moves both badges down by 6 scaled dp and allows up to 1.5× the base text height. The streaming dot retains its original position.
 - Known design tradeoff / pending checks: per ticket spec, a successful read-only Calendar/Tasks call alongside a failed web lookup can still qualify for `source_count` in history even if `outcome === "failed"` (live watch enters `CaptureState.Error`). Physical-watch verification and a live Gemini `source_count` emission smoke check remain pending.
+
+---
+
+## Wave 29 — Encrypt MCP integration data in one release
+
+Deliver WKR-096 through WKR-100 together on `fix/integration_encryption`. Use one maintenance window for the existing single-user deployment. After cutover, the Worker reads and writes only encrypted records. Exclude dual writes, lazy upgrades, scheduled scans and additional secrets.
+
+### `WKR-096` — Define encrypted row payloads and replacement D1 schema
+
+- **Status:** `TODO`
+- **Depends on:** None
+- **Files:** `worker/src/types/integrations.ts`, `worker/src/integrations/crypto.ts`, `worker/migrations/`, crypto and schema tests.
+- Reuse the AES-256-GCM JSON helpers, `INTEGRATION_ENCRYPTION_KEY` and rotation keyring `INTEGRATION_ENCRYPTION_KEYS`. Version each payload and bind it to the user, table, stable record identity and key version through authenticated additional data.
+- Default every field to encrypted. Document each plaintext exception needed for relationships, lookups, expiry, atomic state transitions or concurrency. Keep the envelope and key version readable. Replace the tool-name primary key with an opaque identity and preserve per-connection uniqueness across refresh and key rotation.
+- Define replacement tables, indexes and migration completion tracking. Keep destructive changes out of the automatic pre-deploy SQL step.
+- **Acceptance:** Test round trips, rotation, missing keys, tampering and ciphertext swaps across users, tables and records. Local D1 tests prove uniqueness, foreign keys and cascades survive the schema change.
+
+### `WKR-097` — Encrypt integration reads and writes across all six tables
+
+- **Status:** `TODO`
+- **Depends on:** WKR-096
+- **Files:** `worker/src/integrations/`, related D1 callers, `worker/src/types/`, registry, auth and dispatcher tests.
+- Centralize encryption and decryption in the storage layer. Validate decrypted payloads and fail closed. Replace plaintext SQL comparisons such as `endpoint_url = ?` with conditional updates using record revisions.
+- Cover every field outside the WKR-096 allowlist, including the following data.
+
+  | Table | Payload contents |
+  |---|---|
+  | `mcp_connections` | Name, full endpoint and host, auth settings, discovery URLs, scopes, headers, protocol and errors |
+  | `oauth_profiles` | Name, issuer, client identifiers and credentials |
+  | `mcp_connection_secrets` | Token and OAuth grants, issuer, scopes and credential metadata |
+  | `mcp_oauth_transactions` | Issuer, redirect URI, scopes and PKCE data |
+  | `mcp_connection_tools` | Tool name, title, description, schema, annotations and permissions |
+  | `mcp_execution_invocations` | Connection and tool names, arguments, elicitation, results and errors |
+
+- Audit `mcp_invocation_approvals` and `mcp_grant_rotations` against the same allowlist. Preserve approval references, rotation lineage and atomic invocation claims.
+- **Acceptance:** Verify connection CRUD, stale update rejection, OAuth callbacks, refresh and revocation, catalog refresh with retained permissions, approval recovery and replay without duplicate execution. Inspect raw rows after creates and updates for plaintext fixtures.
+
+### `WKR-098` — Treat the full MCP endpoint as a secret
+
+- **Status:** `TODO`
+- **Depends on:** WKR-097
+- **Files:** Integration routes, dashboard templates, OAuth discovery, outbound transport, diagnostics and `worker/test/integrationsDashboard.test.ts`.
+- Show a saved-endpoint indicator and an empty replacement input. A blank edit retains the saved URL. Require a URL on creation. Validate replacements and preserve credential invalidation when the endpoint changes.
+- Keep saved URLs out of HTML, hidden inputs, API responses, validation errors, logs, history and model context. Audit redirects and discovery requests for unintended forwarding of endpoint credentials.
+- **Acceptance:** Use distinct secrets in path segments and query parameters. Mock transport proves the intended MCP server receives the complete URL. Check successful and failed edits, probes, redirects and dispatch for leakage. Editing only the name preserves the URL and grant.
+
+### `WKR-099` — Migrate existing records once during maintenance
+
+- **Status:** `TODO`
+- **Depends on:** WKR-096, WKR-097, WKR-098
+- **Files:** `worker/migrations/`, migration command and Worker-side migration logic, `worker/test/e2e/migrationRollout.e2e.test.ts`.
+- Provide one operator command for the coordinated cutover. Pause and drain all affected writers, including background work. Establish a recoverable backup and validate access to all required key versions before copying data.
+- Copy existing rows in bounded, resumable batches using the Worker keyring. Convert existing encrypted credentials without persisting intermediate plaintext. Preserve IDs, associations, timestamps, permissions, grants, pending approvals and replay state.
+- Compare every decrypted destination payload with its source, reconcile record counts and check foreign keys. Abort before replacement on any mismatch. Keep source tables recoverable and prevent stale staged data from being reused after writes resume.
+- Switch tables, remove legacy plaintext storage and record completion as one atomic D1 operation. Resume traffic only after the encrypted Worker passes smoke checks. A completed run exits without scanning records. Fresh databases initialize directly to the final state.
+- **Acceptance:** Upgrade a populated schema through migration 0021. Test interruption, retry, wrong keys, verification failure and a second invocation. Confirm valid integrations work without re-entry or reauthorization and no legacy tables or temporary plaintext copies remain.
+
+### `WKR-100` — Verify and document the single-release rollout
+
+- **Status:** `TODO`
+- **Depends on:** WKR-096, WKR-097, WKR-098, WKR-099
+- **Files:** `.github/workflows/cd.yml`, `worker/test/`, `README.md`, `docs/design-doc.md`.
+- Coordinate the existing migrations-before-deploy pipeline with WKR-099. Document the exact maintenance, backup, migration, deployment, smoke test and recovery commands. Cover failure on either side of cutover and historical plaintext backup retention.
+- Rehearse fresh installation and upgrade locally with mocked external calls. Seed distinctive values in all six tables and inspect the final D1 schema and raw rows for leaks. Check dashboard output, errors, logs and model requests for endpoint secrets.
+- **Acceptance:** Run `cd worker && npm run typecheck && npm test`. Record results for the migration rehearsal, rollback drill, key rotation, OAuth, token and unauthenticated connections, tool permissions, approvals and replay. Verify normal requests and scheduled jobs perform no legacy migration work.
